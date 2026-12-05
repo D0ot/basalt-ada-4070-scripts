@@ -10,15 +10,16 @@ usage() {
   cat <<'EOF'
 Usage: ./run-qwen4.sh [MODE] [extra basalt serve args...]
 
-Available modes (default: 256k):
-  256k | mtp-256k | default   256K int8 KV + MTP spec=8 + RAM PLE + RAM/disk conversation cache (recommended)
-  512k | mtp-512k | agent     512K k8v4 KV + YaRN 2x + MTP spec=8 + 32 GiB disk conversation cache (lossless)
-  512k-fast | fast-512k       512K k8v4 KV + vram-reserve 450 + relaxed-drafting 0.3 (high-TPS interactive)
-  parallel | p2               2 concurrent slots (subagents) + 256K int8 KV + MTP spec=8
-  dual-cache | dual           2 concurrent slots + 256K int8 KV + relaxed-drafting 0.3 + top-k 20 + 3-tier .bcs cache
-  64k | mtp-64k | fast        64K int8 KV + MTP spec=8 (lightweight / max VRAM expert cache)
-  direct | lowram             256K int8 KV + NVMe Direct I/O PLE (~19 GiB RAM, template for UD-Q6_K_XL)
-  nomtp | no-mtp              256K int8 KV + spec=0 + suffix-draft=0 (baseline / debugging)
+Available modes (default: 256k-fast):
+  256k-fast | fast-256k | default  256K int8 KV + vram-reserve 450 + rd=0.3 + top-k 20 + 3-tier .bcs cache (Iter 3 best)
+  256k | 256k-strict | mtp-256k    256K int8 KV + vram-reserve 450 + top-k 20 + 3-tier .bcs cache (strict lossless)
+  512k-fast | fast-512k            512K k8v4 KV + vram-reserve 450 + rd=0.3 + top-k 20 + 3-tier .bcs cache
+  512k | mtp-512k | agent          512K k8v4 KV + YaRN 2x + MTP spec=8 + 32 GiB disk cache (strict lossless)
+  dual-cache | dual                2 concurrent slots + 256K int8 KV + rd=0.3 + top-k 20 + 3-tier .bcs cache (193.6 t/s)
+  parallel | p2                    2 concurrent slots + 256K int8 KV + MTP spec=8 (strict lossless)
+  64k | mtp-64k | fast             64K int8 KV + MTP spec=8 (lightweight / max VRAM expert cache)
+  direct | lowram                  256K int8 KV + NVMe Direct I/O PLE (~19 GiB RAM, template for UD-Q6_K_XL)
+  nomtp | no-mtp                   256K int8 KV + spec=0 + suffix-draft=0 (baseline / debugging)
 
 Common override flags (passed directly to `basalt serve`, overriding JSON values):
   --port 8081                 Bind alternate port (e.g., side-by-side with Strata on 8080)
@@ -50,16 +51,19 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "--list" ]]; then
   exit 0
 fi
 
-# Default: 256K balanced profile (if no args or first arg starts with '-')
+# Default: 256K fast Iteration 3 champion (if no args or first arg starts with '-')
 if [[ $# -eq 0 || "${1:-}" == -* ]]; then
-  MODE="256k"
+  MODE="256k-fast"
 else
   MODE="$1"
   shift
 fi
 
 case "$MODE" in
-  256k|mtp-256k|default)
+  256k-fast|fast-256k|default)
+    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-256k-fast.json"
+    ;;
+  256k|256k-strict|mtp-256k)
     CFG="$ROOT/basalt-qwen4-ud-iq4-xs-256k.json"
     ;;
   512k|mtp-512k|agent)

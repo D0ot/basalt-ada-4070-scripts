@@ -12,7 +12,7 @@
 ```bash
 cd /home/doot/repo/basalt-ada
 
-# 默认启动 256K 主力配置（监听 127.0.0.1:8080）
+# 默认启动 256k-fast 单流综合最优配置（监听 127.0.0.1:8080）
 ./run-qwen4.sh
 
 # 查看全部预设模式与覆盖选项
@@ -36,7 +36,8 @@ curl -s http://127.0.0.1:8080/v1/status
 
 | 模式别名 | 对应配置文件 | 核心配置 | 适用场景 |
 | :--- | :--- | :--- | :--- |
-| **`256k`** / `mtp-256k` / `default`（默认） | `basalt-qwen4-ud-iq4-xs-256k.json` | 256K `int8` 无损 KV、`spec=8`、`ple-io=ram`、`prefill-cpu-share=0.5`、4G RAM + 16G SSD 会话缓存 | **日常主力推荐**：无损 256K 窗口 + 高速解码 + 跨回合前缀复用 |
+| **`256k-fast`** / `fast-256k` / `default`（默认） | `basalt-qwen4-ud-iq4-xs-256k-fast.json` | 256K `int8` KV、`vram-reserve=450`、`rd=0.3`、`top-k=20`、6G RAM + 32G NVMe `.bcs` 缓存 | **Iteration 3 单流综合最优**：`5,192 tok/s` Prefill + `179.6 tok/s` struct + `160.9–169.7 tok/s` 11K 代码 |
+| **`256k`** / `256k-strict` / `mtp-256k` | `basalt-qwen4-ud-iq4-xs-256k.json` | 256K `int8` KV、`vram-reserve=450`、`top-k=20`、6G RAM + 32G NVMe `.bcs` 缓存（无 `rd`） | **256K 严格无损档**：全温度 100% 无损采样 + 跨重启 `.bcs` 缓存 |
 | **`512k`** / `mtp-512k` / `agent` | `basalt-qwen4-ud-iq4-xs-512k.json` | 512K `k8v4` 弹性 KV、`YaRN 2x`、`spec=8`、`ple-io=ram`、4G RAM + 32G SSD 会话缓存 | **超长上下文 Coding Agent（无损采样）**：大仓库长对话与深度代码分析 |
 | **`512k-fast`** / `fast-512k` | `basalt-qwen4-ud-iq4-xs-512k-fast.json` | 512K `k8v4`、`vram-reserve=450`、`relaxed-drafting=0.3`、`spec=8`、32G SSD 会话缓存 | **极速 512K 交互编码档**：显存常驻 5,105 专家槽（50%），采样对话解码再提速 +6%（`temp=0` 与工具调用仍 100% 精确） |
 | **`parallel`** / `p2` | `basalt-qwen4-ud-iq4-xs-parallel.json` | `parallel=2` 双并发槽位、256K `int8` KV、`spec=8`、`ple-io=ram`、RAM/SSD 会话缓存 | **多并发 Agent（无损采样）**：Claude Code / OpenCode 并行子任务 |

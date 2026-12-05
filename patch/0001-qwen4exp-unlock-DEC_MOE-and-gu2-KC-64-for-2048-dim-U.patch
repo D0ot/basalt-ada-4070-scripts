@@ -1,0 +1,162 @@
+From c2afaf58be8e1c35f2dfe47f2a537add900dfc87 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 5 Dec 2026 13:40:51 +0800
+Subject: [PATCH 1/3] qwen4exp: unlock DEC_MOE and gu2 (KC=64) for 2048-dim
+ UD-IQ4_XS experts
+
+Qwen4-35B-A3B uses n_embd=2048 (KC=64 q8_1 blocks per row) and n_ff=512
+(divisible by 256), so Unsloth's UD-IQ4_XS quantizes all 40 trunk layers
+with gate/up=IQ4_XS (type 23) and down=Q4_K (type 12). Previously:
+1. dec_moe.cuh omitted X(12) from DM_D_FMTS and X(23, 12) / X(12, 12)
+   from DM_PAIRS, disabling the device-planned MoE tail ("warning: the
+   device-planned MoE tail is off") and falling back to per-layer host
+   synchronization.
+2. gu2.cuh restricted rows2() to KC == 80 || KC == 160 and omitted
+   TG == 23 from kGu2 despite Fmt2<23> and stage_grid<23> already being
+   implemented, while launch_gu, dm_glue_gu_kernel, dm_experts, and
+   dec_moe_glue_ok did not dispatch gu2_usable(L, 64).
+
+Extend only the template/macro dispatch (no kernel arithmetic changes):
+- src/kernels/cuda/gu2.cuh: allow KC == 64 in rows2() static_assert and
+  add TG == 23 to kGu2.
+- src/kernels/cuda/iq_kernels.cu: dispatch native_gu2_kernel<TG, TG, 64>
+  in launch_gu() when gu2_usable(L, 64).
+- src/models/qwen4exp/kernels/dec_moe.cuh: dispatch gu2::pair_gu<..., 64>
+  when L.n_embd == 2048 in dm_glue_gu_kernel() and dm_experts(), accept
+  gu2_usable(L, 64), and add X(12) to DM_D_FMTS and X(23, 12) X(12, 12)
+  to DM_PAIRS.
+- src/models/qwen4exp/kernels/dec_moe_host.cuh: accept gu2_usable(L, 64)
+  in dec_moe_glue_ok().
+
+Verification (RTX 4070 sm_89, CUDA 13.2.51, gcc-15):
+- native_grouped_parity --glue: 0 failures (all bitwise equal).
+- dec_moe_parity on real UD-IQ4_XS layers 0,1: all bitwise equal
+  (T=3 fused VRAM MoE 76.7 us -> 67.7 us, 377 -> 428 GB/s, +13.3%).
+- basalt-bench UD-IQ4_XS (256K int8, rd=0.3): tg struct 159.8 -> 179.6
+  tok/s, tg conv 133.0 -> 147.0 tok/s, pcie=0.0%.
+---
+ src/kernels/cuda/gu2.cuh                     |  4 +--
+ src/kernels/cuda/iq_kernels.cu               |  3 ++-
+ src/models/qwen4exp/kernels/dec_moe.cuh      | 28 +++++++++++++-------
+ src/models/qwen4exp/kernels/dec_moe_host.cuh |  2 +-
+ 4 files changed, 24 insertions(+), 13 deletions(-)
+
+diff --git a/src/kernels/cuda/gu2.cuh b/src/kernels/cuda/gu2.cuh
+index f834b116bbc3..f8b6c5aecf2c 100644
+--- a/src/kernels/cuda/gu2.cuh
++++ b/src/kernels/cuda/gu2.cuh
+@@ -328,7 +328,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
+     float sA[NC], sB[NC];
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
+-    static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
++    static_assert(KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
+ #pragma unroll
+     for (int it = 0; it < KC / 32; ++it) {
+         const int k = lane + 32 * it;
+@@ -419,7 +419,7 @@ __device__ __forceinline__ void pair_gu(const uint8_t* blob, int row, int e0, in
+ 
+ }  // namespace gu2
+ 
+-template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 || TG == 22;
++template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 || TG == 22 || TG == 23;
+ // the grid formats and Q2_0 (the grouped launch and the peer kernel's Q2_0 build)
+ template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
+ constexpr int GU2_ROWS = 16;   // rows per block: two a warp
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index 8a07c4e14a5d..2894a4c03b8f 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -3183,9 +3183,10 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
+         }
+     }
+     if constexpr (kGu2Q2<TG>) {
+-        if (allow_mma && g_gu2 && !g_old_kernels && (gu2_usable(L) || gu2_usable(L, 160))) {
++        if (allow_mma && g_gu2 && !g_old_kernels && (gu2_usable(L) || gu2_usable(L, 64) || gu2_usable(L, 160))) {
+             const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), grid.y);
+             if (gu2_usable(L)) native_gu2_kernel<TG><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++            else if (gu2_usable(L, 64)) native_gu2_kernel<TG, TG, 64><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+             else native_gu2_kernel<TG, TG, 160><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+             return;
+         }
+diff --git a/src/models/qwen4exp/kernels/dec_moe.cuh b/src/models/qwen4exp/kernels/dec_moe.cuh
+index dd43974add43..66e86421dd4d 100644
+--- a/src/models/qwen4exp/kernels/dec_moe.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe.cuh
+@@ -521,9 +521,14 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
+     for (int it = blockIdx.x; it < items; it += nwork) {
+         const int bx = it % nx, g = it / nx;
+         const int row = bx * GU2_ROWS + 2 * warp;   // rows row, row + 1: both gate or both up
+-        if (row < 2 * L.n_ff)
+-            gu2::pair_gu<TG, TU>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up,
+-                                 s_grid, lane);
++        if (row < 2 * L.n_ff) {
++            if (L.n_embd == 2048)
++                gu2::pair_gu<TG, TU, 64>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up,
++                                         s_grid, lane);
++            else
++                gu2::pair_gu<TG, TU>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up,
++                                     s_grid, lane);
++        }
+     }
+ }
+ 
+@@ -997,7 +1002,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
+     constexpr bool SG = kStageIqGrid<TG>;
+     // gu2: gate/up items of GU2_ROWS rows, two a warp (native_gu2_kernel's rows, the same bits); Q2: Q2_0's too
+     constexpr bool K2 = Q2 ? kGu2Q2<TG> : kGu2<TG>;
+-    const bool g2 = K2 && gu2 && gu2_usable(L);
++    const bool g2 = K2 && gu2 && (gu2_usable(L) || gu2_usable(L, 64));
+     const uint32_t* s_grid;
+     if constexpr (K2) s_grid = g2 ? gu2::stage_grid<TG>(sm.grid, tid) : stage_iq_grid<TG, SG>(sm.grid, tid, kDmThreads);
+     else s_grid = stage_iq_grid<TG, SG>(sm.grid, tid, kDmThreads);
+@@ -1010,9 +1015,14 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
+         if constexpr (K2) {
+             const int row = rb * GU2_ROWS + 2 * warp;
+             if (g2) {
+-                if (row < 2 * L.n_ff)
+-                    gu2::pair_gu<TG, TU>((const uint8_t*) sm.gptr[g], row, sm.start[g], sm.start[g + 1], sm.tok, xq, L,
+-                                         gate, up, s_grid, lane);
++                if (row < 2 * L.n_ff) {
++                    if (L.n_embd == 2048)
++                        gu2::pair_gu<TG, TU, 64>((const uint8_t*) sm.gptr[g], row, sm.start[g], sm.start[g + 1], sm.tok, xq, L,
++                                                 gate, up, s_grid, lane);
++                    else
++                        gu2::pair_gu<TG, TU>((const uint8_t*) sm.gptr[g], row, sm.start[g], sm.start[g + 1], sm.tok, xq, L,
++                                             gate, up, s_grid, lane);
++                }
+             } else {
+                 dm_gu_item<TG, SG, TU>((const uint8_t*) sm.gptr[g], sm.start[g], sm.start[g + 1], sm.tok, xq, L, rb,
+                                        gate, up, s_grid, warp, lane);
+@@ -1063,13 +1073,13 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
+ }
+ 
+ #define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
+-#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(13) X(14)
++#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(12) X(13) X(14)
+ #define DM_PAIRS(X) \
+     X(16, 20) X(17, 20) X(18, 20) X(21, 20) X(22, 20) X(23, 20) X(29, 20) X(42, 20) \
+     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
+     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
+     X(22, 7) X(18, 7) X(21, 7) \
+-    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8)
++    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8) X(23, 12) X(12, 12)
+ // the mixed gate/up layers (GU_MIX) as (gate, up, down)
+ #define DM_MIX(X) X(22, 16, 42)
+ 
+diff --git a/src/models/qwen4exp/kernels/dec_moe_host.cuh b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+index 53fde474b01e..f35c05d37fd1 100644
+--- a/src/models/qwen4exp/kernels/dec_moe_host.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+@@ -47,7 +47,7 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
+         default: break;
+     }
+     const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
+-    return (tg || t1) && td && (t1 || gu2_usable(L)) && (L.n_ff == 640 || L.n_ff == 512) && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
++    return (tg || t1) && td && (t1 || gu2_usable(L) || gu2_usable(L, 64)) && (L.n_ff == 640 || L.n_ff == 512) && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
+            native_expert_phase() == 0;
+ }
+ 
+-- 
+2.56.1
+

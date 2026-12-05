@@ -22,9 +22,11 @@
 
 | 路径 | 角色与状态 |
 | :--- | :--- |
-| `run-qwen4.sh` | 统一启动脚本（默认 `256k`，支持模式切换、参数透传、`BASALT_MODEL` / `PORT` / `LOG_FILE` 覆盖） |
-| `basalt-qwen4-ud-iq4-xs-*.json` | 8 套生产预设配置（`256k` / `512k` / `512k-fast` / `parallel` / `dual-cache` / `64k` / `direct` / `nomtp`），v2 格式 |
-| `Basalt-Ada/configs/iq4xs_512k_fast.json` | Iteration 3 极速 512K 配置档（含 `top-k: 20` 与 32G `.bcs` 落盘，同步覆盖 `Basalt-Ada/basalt_config.json`） |
+| `run-qwen4.sh` | 统一启动脚本（默认 `256k-fast`，支持模式切换、参数透传、`BASALT_MODEL` / `PORT` / `LOG_FILE` 覆盖） |
+| `patch/0001..0003-*.patch` | 3 份可重放 `git format-patch` 补丁（`DEC_MOE+gu2 KC=64`、`qsa_dec_attn G=8`、`dec_moe_parity sm_89/geometry`），上游升级后可在 `Basalt-Ada/` 内 `git am ../patch/*.patch` 复现 |
+| `basalt-qwen4-ud-iq4-xs-*.json` | 9 套生产预设配置（`256k-fast` / `256k` / `512k-fast` / `512k` / `dual-cache` / `parallel` / `64k` / `direct` / `nomtp`），v2 格式 |
+| `Basalt-Ada/configs/iq4xs_256k_fast.json` | Iteration 3 单流综合最优档（`256K int8 + rd=0.3 + top-k=20 + .bcs`，同步覆盖 `Basalt-Ada/basalt_config.json`） |
+| `Basalt-Ada/configs/iq4xs_512k_fast.json` | Iteration 3 极速 512K 配置档（`512K k8v4 + rd=0.3 + top-k=20 + .bcs`） |
 | `Basalt-Ada/configs/iq4xs_256k_dual_cache.json` | Iteration 3 双流并发（`parallel: 2`）+ 三级 `.bcs` 缓存生产配置（对应 `./run-qwen4.sh dual-cache`） |
 | `Basalt-Ada/` | 上游源码仓库与构建产物（已在 `.gitignore` 中忽略，由其自身 Git 管理） |
 | `Basalt-Ada/bin/basalt` | 主推理引擎与 `serve` 启动入口（141 MB） |
