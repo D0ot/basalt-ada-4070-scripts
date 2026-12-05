@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKSPACE="${WORKSPACE:-/home/doot/repo/basalt-ada}"
+BASALT_DIR="${BASALT_DIR:-$WORKSPACE/Basalt-Ada}"
+CONTAINER_DIR="${CONTAINER_DIR:-$WORKSPACE/container}"
+RUNTIME_DIR="${RUNTIME_DIR:-$CONTAINER_DIR/runtime}"
+BIN="$BASALT_DIR/bin/basalt"
+PY="${BASALT_PYTHON:-/opt/basalt-venv/bin/python}"
+
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-8080}"
+
+usage() {
+  cat <<'EOF'
+Usage: basalt-serve [MODE] [extra basalt serve args...]
+
+Run Basalt-Ada server inside the container:
+  - Listens on 0.0.0.0:8080 by default (for rootless Podman host port forwarding)
+  - Uses container venv (/opt/basalt-venv/bin/python)
+  - Keeps /mnt/storage/doot/models strictly read-only by redirecting writable
+    conv_cache, expert-profile-save, and totals files into ./container/runtime/
+
+Available modes (default: 256k):
+  256k | 256k-fast | dflash2 | default   basalt-qwen4-ud-iq4-xs-256k.json
+  256k-lossy | lossy | lossy-exp         basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json
+  256k-mtp | mtp-fast                    basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json
+  512k | mtp-512k | agent                basalt-qwen4-ud-iq4-xs-512k.json
+  512k-fast | fast-512k                  basalt-qwen4-ud-iq4-xs-512k-fast.json
+  dual-cache | dual                      basalt-qwen4-ud-iq4-xs-dual-cache.json
+  parallel | p2                          basalt-qwen4-ud-iq4-xs-parallel.json
+  64k | mtp-64k | fast                   basalt-qwen4-ud-iq4-xs-64k.json
+  direct | lowram                        basalt-qwen4-ud-iq4-xs-direct.json
+  nomtp | no-mtp                         basalt-qwen4-ud-iq4-xs-nomtp.json
+
+Optional environment variables:
+  HOST=0.0.0.0                           Bind address inside container
+  PORT=8080                              Bind port inside container
+  BASALT_MODEL=/mnt/storage/doot/models/basalt/xxx.basalt
+  LOG_FILE=./container/runtime/serve.log Tee stdout/stderr to a log file
+
+Examples:
+  basalt-serve
+  basalt-serve 512k-fast --request-lines
+  basalt-serve dual-cache --debug
+  basalt-serve 256k --api-key "your-secret-key"
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "--list" ]]; then
+  usage
+  exit 0
+fi
+
+if [[ ! -x "$BIN" ]]; then
+  echo "[basalt-serve] Binary not found: $BIN" >&2
+  echo "[basalt-serve] Run 'basalt-build' inside the container first." >&2
+  exit 1
+fi
+
+# Catch host Arch glibc-2.43 binary before launching server
+if ! "$BIN" --version >/dev/null 2>&1; then
+  echo "[basalt-serve] '$BIN' cannot execute in this container (likely built on host Arch glibc)." >&2
+  echo "[basalt-serve] Run 'basalt-build' inside the container first to compile a container-compatible binary." >&2
+  exit 1
+fi
+
+if [[ $# -eq 0 || "${1:-}" == -* ]]; then
+  MODE="256k"
+else
+  MODE="$1"
+  shift
+fi
+
+case "$MODE" in
+  256k|256k-strict|256k-fast|dflash2|dflash2-fast|dflash2-strict|fast-256k|default|mtp-256k)
+    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-256k.json"
+    CANON_MODE="256k"
+    ;;
+  256k-lossy|lossy|lossy-exp)
+    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json"
+    CANON_MODE="256k-lossy"
+    ;;
+  256k-mtp|256k-mtp-fast|mtp-fast)
+    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json"
+    CANON_MODE="256k-mtp"
+    ;;
+  512k|mtp-512k|agent)
+    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-512k.json"
+    CANON_MODE="512k"
+    ;;
+  512k-fast|fast-512k)
+    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-512k-fast.json"
+    CANON_MODE="512k-fast"
+    ;;
+  parallel|p2)
+    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-parallel.json"
+    CANON_MODE="parallel"
+    ;;
+  dual-cache|dual)
+    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-dual-cache.json"
+    CANON_MODE="dual-cache"
+    ;;
+  64k|mtp-64k|fast)
+    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-64k.json"
+    CANON_MODE="64k"
+    ;;
+  direct|lowram)
+    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-direct.json"
+    CANON_MODE="direct"
+    ;;
+  nomtp|no-mtp)
+    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-nomtp.json"
+    CANON_MODE="nomtp"
+    ;;
+  *)
+    echo "[basalt-serve] Unknown mode: $MODE" >&2
+    echo >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
+if [[ ! -f "$CFG" ]]; then
+  echo "[basalt-serve] Config file not found: $CFG" >&2
+  exit 1
+fi
+
+CONV_CACHE_DIR="$RUNTIME_DIR/conv_cache"
+PROFILE_DIR="$RUNTIME_DIR/profiles"
+TOTALS_DIR="$RUNTIME_DIR/totals"
+mkdir -p "$CONV_CACHE_DIR" "$PROFILE_DIR" "$TOTALS_DIR" "${HOME:-$RUNTIME_DIR/home}"
+
+PROFILE_SAVE="$PROFILE_DIR/qwen4exp-41x256.prof"
+TOTALS_FILE="$TOTALS_DIR/${CANON_MODE}.totals.json"
+
+TMP_CFG=""
+cleanup() {
+  [[ -n "$TMP_CFG" && -f "$TMP_CFG" ]] && rm -f "$TMP_CFG"
+}
+
+if [[ -n "${BASALT_MODEL:-}" ]]; then
+  if [[ ! -f "$BASALT_MODEL" ]]; then
+    echo "[basalt-serve] BASALT_MODEL not found: $BASALT_MODEL" >&2
+    exit 1
+  fi
+  MODEL_BASE="$(basename "$BASALT_MODEL")"
+  PROFILE_SAVE="$PROFILE_DIR/${MODEL_BASE}.prof"
+  TMP_CFG="$(mktemp /tmp/basalt-container-config-XXXXXX.json)"
+  trap cleanup EXIT INT TERM
+  "$PY" - "$CFG" "$TMP_CFG" "$BASALT_MODEL" "$PROFILE_SAVE" <<'PYEOF'
+import json, sys
+src, dst, model, prof_save = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+with open(src, "r", encoding="utf-8") as f:
+    data = json.load(f)
+data["models"][0]["model"] = model
+if "expert-profile-save" in data["models"][0]:
+    data["models"][0]["expert-profile-save"] = prof_save
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
+PYEOF
+  CFG="$TMP_CFG"
+fi
+
+# Container defaults come BEFORE "$@", so any explicit CLI flags from the caller win.
+CMD=(
+  "$BIN" serve
+  --python "$PY"
+  --config "$CFG"
+  --host "$HOST"
+  --port "$PORT"
+  --totals-file "$TOTALS_FILE"
+  --conversation-cache-dir "$CONV_CACHE_DIR"
+  --expert-profile-save "$PROFILE_SAVE"
+  "$@"
+)
+
+echo "[basalt-serve] mode=$MODE config=$CFG listen=${HOST}:${PORT}" >&2
+echo "[basalt-serve] writable runtime: cache=$CONV_CACHE_DIR profile_save=$PROFILE_SAVE" >&2
+
+if [[ -n "${LOG_FILE:-}" ]]; then
+  mkdir -p "$(dirname "$LOG_FILE")"
+  "${CMD[@]}" 2>&1 | tee -a "$LOG_FILE"
+  exit "${PIPESTATUS[0]}"
+fi
+
+if [[ -n "$TMP_CFG" ]]; then
+  "${CMD[@]}"
+else
+  exec "${CMD[@]}"
+fi

@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKSPACE="${WORKSPACE:-/home/doot/repo/basalt-ada}"
+SRC_DIR="${BASALT_DIR:-$WORKSPACE/Basalt-Ada}"
+CONTAINER_DIR="${CONTAINER_DIR:-$WORKSPACE/container}"
+BUILD_DIR="${BUILD_DIR:-$CONTAINER_DIR/build-ada}"
+PY="${BASALT_PYTHON:-/opt/basalt-venv/bin/python}"
+
+CUDA_ARCH="${CUDA_ARCH:-89}"
+BASALT_MODELS="${BASALT_MODELS:-qwen4exp;inkling2}"
+BUILD_TYPE="${BUILD_TYPE:-Release}"
+BUILD_TESTING="${BUILD_TESTING:-OFF}"
+USE_CCACHE="${USE_CCACHE:-0}"
+JOBS="${JOBS:-$(nproc)}"
+
+CLEAN=0
+RECONFIGURE=0
+SELFTEST=0
+TARGETS=()
+
+usage() {
+  cat <<'EOF'
+Usage: basalt-build [OPTIONS] [ninja targets...]
+
+Configure (when needed) and incrementally build Basalt-Ada inside the container.
+Build artifacts live in ./container/build-ada; shipped binaries output to ./Basalt-Ada/bin/.
+
+Options:
+  --clean                 Delete ./container/build-ada and rebuild from scratch
+  --reconfigure           Re-run CMake configure before building
+  --tests                 Enable BUILD_TESTING=ON (build parity & unit tests)
+  --no-tests              Set BUILD_TESTING=OFF
+  --all-models            Build all supported models (BASALT_MODELS=all)
+  --models LIST           Custom BASALT_MODELS list (default: "qwen4exp;inkling2")
+  --arch CC               CUDA architecture (default: 89)
+  --build-type TYPE       Release | RelWithDebInfo | Debug (default: Release)
+  --ccache                Enable ccache for C/C++ host compilation
+  --selftest              Run basalt-device --selftest after build
+  -j, --jobs N            Parallel build jobs (default: nproc)
+  -h, --help              Show this help
+
+Examples:
+  basalt-build                                # Incremental Release build (sm_89)
+  basalt-build basalt                         # Rebuild only the main basalt binary
+  basalt-build --tests dec_moe_parity basalt  # Build parity test + engine
+  basalt-build --selftest                     # Build and verify CUDA device selftest
+  basalt-build --clean --all-models           # Clean full build for all models
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --clean) CLEAN=1; RECONFIGURE=1; shift ;;
+    --reconfigure) RECONFIGURE=1; shift ;;
+    --tests) BUILD_TESTING=ON; RECONFIGURE=1; shift ;;
+    --no-tests) BUILD_TESTING=OFF; RECONFIGURE=1; shift ;;
+    --all-models) BASALT_MODELS="all"; RECONFIGURE=1; shift ;;
+    --models) BASALT_MODELS="${2:?--models requires a value}"; RECONFIGURE=1; shift 2 ;;
+    --arch) CUDA_ARCH="${2:?--arch requires a value}"; RECONFIGURE=1; shift 2 ;;
+    --build-type) BUILD_TYPE="${2:?--build-type requires a value}"; RECONFIGURE=1; shift 2 ;;
+    --ccache) USE_CCACHE=1; RECONFIGURE=1; shift ;;
+    --selftest) SELFTEST=1; shift ;;
+    -j|--jobs) JOBS="${2:?--jobs requires a value}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; TARGETS+=("$@"); break ;;
+    -*)
+      echo "[basalt-build] Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *) TARGETS+=("$1"); shift ;;
+  esac
+done
+
+if [[ ! -f "$SRC_DIR/CMakeLists.txt" ]]; then
+  echo "[basalt-build] Basalt-Ada source not found at: $SRC_DIR" >&2
+  exit 1
+fi
+
+# Prevent git dubious-ownership warnings in rootless container during git_stamp.cmake
+if command -v git >/dev/null 2>&1; then
+  mkdir -p "${HOME:-$CONTAINER_DIR/runtime/home}"
+  git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*' || \
+    git config --global --add safe.directory '*'
+fi
+
+if [[ "$CLEAN" -eq 1 ]]; then
+  echo "[basalt-build] Cleaning $BUILD_DIR ..."
+  rm -rf "$BUILD_DIR"
+fi
+
+if [[ ! -f "$BUILD_DIR/build.ninja" || "$RECONFIGURE" -eq 1 ]]; then
+  CMAKE_ARGS=(
+    -S "$SRC_DIR"
+    -B "$BUILD_DIR"
+    -G Ninja
+    "-DCMAKE_BUILD_TYPE=$BUILD_TYPE"
+    "-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH"
+    "-DPython3_EXECUTABLE=$PY"
+    -DWERROR=OFF
+    "-DBUILD_TESTING=$BUILD_TESTING"
+    "-DBASALT_MODELS=$BASALT_MODELS"
+  )
+  if [[ "$USE_CCACHE" -eq 1 ]] && command -v ccache >/dev/null 2>&1; then
+    mkdir -p "${CCACHE_DIR:-$CONTAINER_DIR/ccache}"
+    CMAKE_ARGS+=(
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache
+      -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+    )
+  fi
+  echo "[basalt-build] Configuring CMake in $BUILD_DIR (arch=sm_${CUDA_ARCH}, models=${BASALT_MODELS}, tests=${BUILD_TESTING}) ..."
+  cmake "${CMAKE_ARGS[@]}"
+fi
+
+BUILD_CMD=(cmake --build "$BUILD_DIR" -j "$JOBS")
+if [[ ${#TARGETS[@]} -gt 0 ]]; then
+  BUILD_CMD+=(--target "${TARGETS[@]}")
+fi
+
+echo "[basalt-build] Building (${TARGETS[*]:-all default targets}, -j $JOBS) ..."
+"${BUILD_CMD[@]}"
+
+if [[ "$SELFTEST" -eq 1 ]]; then
+  if [[ ! -x "$BUILD_DIR/basalt-device" ]]; then
+    echo "[basalt-build] Building basalt-device for selftest ..."
+    cmake --build "$BUILD_DIR" -j "$JOBS" --target basalt-device
+  fi
+  echo "[basalt-build] Running basalt-device --selftest ..."
+  "$BUILD_DIR/basalt-device" --selftest
+fi
+
+echo "[basalt-build] Done. Shipped binaries: $SRC_DIR/bin/"

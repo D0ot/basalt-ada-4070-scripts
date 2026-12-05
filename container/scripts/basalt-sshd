@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKSPACE="${WORKSPACE:-/workspace}"
+MODELS_DIR="${MODELS_DIR:-/mnt/storage/doot/models}"
+SSH_DIR="${SSH_DIR:-/etc/basalt-ssh}"
+HOST_KEY_DIR="$SSH_DIR/host_keys"
+AUTH_KEYS="$SSH_DIR/authorized_keys"
+SSH_INTERNAL_PORT="${SSH_INTERNAL_PORT:-2222}"
+SSH_PERMIT_OPEN="${SSH_PERMIT_OPEN:-127.0.0.1:8080 localhost:8080 [::1]:8080}"
+SSHD_CFG="/tmp/basalt-sshd_config"
+
+mkdir -p /run/sshd
+chmod 0755 /run/sshd
+
+if [[ ! -f "$HOST_KEY_DIR/ssh_host_ed25519_key" || ! -f "$HOST_KEY_DIR/ssh_host_rsa_key" ]]; then
+  if [[ -w "$SSH_DIR" ]]; then
+    mkdir -p "$HOST_KEY_DIR"
+    chmod 0700 "$SSH_DIR" "$HOST_KEY_DIR"
+    [[ -f "$HOST_KEY_DIR/ssh_host_ed25519_key" ]] || \
+      ssh-keygen -q -t ed25519 -N "" -f "$HOST_KEY_DIR/ssh_host_ed25519_key"
+    [[ -f "$HOST_KEY_DIR/ssh_host_rsa_key" ]] || \
+      ssh-keygen -q -t rsa -b 4096 -N "" -f "$HOST_KEY_DIR/ssh_host_rsa_key"
+    chmod 0600 "$HOST_KEY_DIR"/ssh_host_*_key
+    chmod 0644 "$HOST_KEY_DIR"/ssh_host_*_key.pub
+  else
+    echo "[basalt-sshd] ERROR: Missing host keys in read-only $HOST_KEY_DIR." >&2
+    echo "[basalt-sshd] Start via './container/dev.sh guest-up' so host pre-generates them." >&2
+    exit 1
+  fi
+fi
+
+if [[ ! -f "$AUTH_KEYS" ]]; then
+  if [[ -w "$SSH_DIR" ]]; then
+    : > "$AUTH_KEYS"
+    chmod 0600 "$AUTH_KEYS"
+  else
+    echo "[basalt-sshd] ERROR: Missing $AUTH_KEYS in read-only $SSH_DIR." >&2
+    exit 1
+  fi
+fi
+
+ALLOW_TCP_LINE="AllowTcpForwarding local"
+PERMIT_OPEN_LINE="PermitOpen ${SSH_PERMIT_OPEN}"
+if [[ "$SSH_PERMIT_OPEN" == "none" ]]; then
+  ALLOW_TCP_LINE="AllowTcpForwarding no"
+  PERMIT_OPEN_LINE="# PermitOpen disabled"
+fi
+
+CONTAINER_PATH="/opt/basalt-venv/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+cat <<EOF > "$SSHD_CFG"
+# Hardened in-container sshd (key-only, read-only keys mount, restricted forwarding)
+Port ${SSH_INTERNAL_PORT}
+ListenAddress 0.0.0.0
+
+HostKey ${HOST_KEY_DIR}/ssh_host_ed25519_key
+HostKey ${HOST_KEY_DIR}/ssh_host_rsa_key
+
+# Key-only authentication (passwords strictly disabled)
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+AuthorizedKeysFile ${AUTH_KEYS}
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+UsePAM no
+StrictModes yes
+MaxAuthTries 4
+LoginGraceTime 30
+
+# Restrict forwarding so SSH users cannot pivot/SOCKS-proxy onto the host LAN
+${ALLOW_TCP_LINE}
+${PERMIT_OPEN_LINE}
+GatewayPorts no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+
+# Keep reverse tunnels alive cleanly
+ClientAliveInterval 60
+ClientAliveCountMax 3
+TCPKeepAlive yes
+PrintMotd no
+
+# Clean guest environment (no host repo paths leaked)
+SetEnv WORKSPACE=${WORKSPACE} MODELS_DIR=${MODELS_DIR} BASALT_VENV=/opt/basalt-venv BASALT_PYTHON=/opt/basalt-venv/bin/python CUDA_HOME=/usr/local/cuda PATH=${CONTAINER_PATH} LD_LIBRARY_PATH=/usr/local/cuda/lib64 PYTHONUNBUFFERED=1
+
+Subsystem sftp internal-sftp
+EOF
+
+if ! grep -Eq '^[[:space:]]*(ssh-|ecdsa-sha2-|sk-)' "$AUTH_KEYS"; then
+  echo "[basalt-sshd] NOTICE: No public keys in $AUTH_KEYS yet." >&2
+  echo "[basalt-sshd] Add a key from host: ./container/dev.sh ssh-add-key <friend.pub>" >&2
+fi
+
+/usr/sbin/sshd -t -f "$SSHD_CFG"
+echo "[basalt-sshd] Listening on container :${SSH_INTERNAL_PORT} (key-only, ro keys, host 127.0.0.1 only)" >&2
+exec /usr/sbin/sshd -D -e -f "$SSHD_CFG"

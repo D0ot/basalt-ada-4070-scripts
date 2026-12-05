@@ -1,0 +1,109 @@
+# syntax=docker/dockerfile:1
+#
+# Interactive NVIDIA CUDA 13 development container for Basalt-Ada (rootless Podman).
+# Designed for incremental in-container C++/CUDA builds against the :rw mounted
+# workspace at /home/doot/repo/basalt-ada while keeping /mnt/storage/doot/models :ro.
+#
+# Build via:
+#   ./container/dev.sh build
+#   CUDA_TAG=13.2.0 ./container/dev.sh build
+
+ARG CUDA_TAG=13.4.3
+
+FROM docker.io/nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash-completion \
+        build-essential \
+        ca-certificates \
+        ccache \
+        cmake \
+        curl \
+        fd-find \
+        gdb \
+        git \
+        htop \
+        iproute2 \
+        jq \
+        less \
+        ninja-build \
+        openssh-client \
+        openssh-server \
+        pkg-config \
+        procps \
+        python3 \
+        python3-dev \
+        python3-pip \
+        python3-venv \
+        ripgrep \
+        tmux \
+        vim \
+    && rm -rf /var/lib/apt/lists/*
+
+# Dedicated container Python venv (avoids host Arch/uv absolute symlinks in Basalt-Ada/.venv)
+COPY Basalt-Ada/requirements.txt /opt/basalt-requirements.txt
+RUN python3 -m venv /opt/basalt-venv \
+    && /opt/basalt-venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/basalt-venv/bin/pip install --no-cache-dir -r /opt/basalt-requirements.txt pytest
+
+# Interactive shell defaults: clear prompt, dev tools on PATH when present, CUDA libs ready
+RUN cat <<'EOF' > /etc/profile.d/basalt-dev.sh
+export WORKSPACE="${WORKSPACE:-/home/doot/repo/basalt-ada}"
+export BASALT_VENV="/opt/basalt-venv"
+export BASALT_PYTHON="${BASALT_VENV}/bin/python"
+export CUDA_HOME="/usr/local/cuda"
+export PYTHONUNBUFFERED=1
+
+if [ -d "${WORKSPACE}/Basalt-Ada" ]; then
+    export BASALT_DIR="${WORKSPACE}/Basalt-Ada"
+    export CONTAINER_DIR="${WORKSPACE}/container"
+    export CCACHE_DIR="${CONTAINER_DIR}/ccache"
+    export PATH="${CONTAINER_DIR}/scripts:${BASALT_DIR}/bin:${BASALT_VENV}/bin:${CUDA_HOME}/bin:${PATH}"
+else
+    export PATH="${BASALT_VENV}/bin:${CUDA_HOME}/bin:${PATH}"
+fi
+export LD_LIBRARY_PATH="${CUDA_HOME}/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+if [ -n "${PS1:-}" ]; then
+    PS1='\[\e[1;36m\][\h \W]\[\e[0m\]\$ '
+fi
+EOF
+
+RUN printf '\n[ -f /etc/profile.d/basalt-dev.sh ] && . /etc/profile.d/basalt-dev.sh\n' >> /etc/bash.bashrc \
+    && mkdir -p /run/sshd \
+    && chmod 0755 /run/sshd \
+    && sed -i 's/^\(session\s\+required\s\+pam_loginuid\.so\)/# \1/' /etc/pam.d/sshd \
+    && usermod -p '$6$disabled$disabled' root \
+    && cat <<'EOF' >> /root/.bashrc
+
+# Interactive SSH login: load env and start in the container workspace
+case "$-" in
+    *i*)
+        [ -f /etc/profile.d/basalt-dev.sh ] && . /etc/profile.d/basalt-dev.sh
+        if [ "$PWD" = "/root" ] && [ -d "${WORKSPACE:-/workspace}" ]; then
+            cd "${WORKSPACE:-/workspace}"
+        fi
+        ;;
+esac
+EOF
+
+ENV WORKSPACE=/home/doot/repo/basalt-ada \
+    BASALT_DIR=/home/doot/repo/basalt-ada/Basalt-Ada \
+    CONTAINER_DIR=/home/doot/repo/basalt-ada/container \
+    BASALT_VENV=/opt/basalt-venv \
+    BASALT_PYTHON=/opt/basalt-venv/bin/python \
+    CUDA_HOME=/usr/local/cuda \
+    CCACHE_DIR=/home/doot/repo/basalt-ada/container/ccache \
+    HOME=/home/doot/repo/basalt-ada/container/runtime/home \
+    PYTHONUNBUFFERED=1 \
+    PATH=/home/doot/repo/basalt-ada/container/scripts:/home/doot/repo/basalt-ada/Basalt-Ada/bin:/opt/basalt-venv/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LD_LIBRARY_PATH=/usr/local/cuda/lib64
+
+WORKDIR /home/doot/repo/basalt-ada
+
+EXPOSE 8080 2222
+
+CMD ["bash", "-l"]

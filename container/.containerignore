@@ -1,0 +1,3 @@
+# Minimal build context for container/Containerfile (used via podman build --ignorefile)
+*
+!Basalt-Ada/requirements.txt

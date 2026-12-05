@@ -1,0 +1,6 @@
+# Container incremental build tree, ccache, SSH keys, guest sandbox, and runtime state
+build-ada/
+ccache/
+guest-workspace/
+runtime/
+ssh/
