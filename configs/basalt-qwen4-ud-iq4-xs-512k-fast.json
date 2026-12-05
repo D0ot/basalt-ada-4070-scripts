@@ -3,7 +3,7 @@
   "models": [
     {
       "model": "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt",
-      "alias": "qwen4-35b-a3b",
+      "alias": "qwen4-35b-a3b-ud-iq4_xs",
       "gpu": "0",
       "parallel": 1,
       "max-context": 524288,
