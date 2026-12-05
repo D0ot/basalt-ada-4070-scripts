@@ -284,8 +284,20 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   -DBUILD_TESTING="$TESTING_FLAG" \
   "-DBASALT_MODELS=${MODELS}"
 
-echo "[build-basalt] Compiling in $BUILD_DIR (-j $JOBS)"
-cmake --build "$BUILD_DIR" -j "$JOBS"
+# When BUILD_TESTING=ON, upstream CMakeLists.txt omits model_qwen4exp_engine on two 2560-dim-only
+# prefill_fused_*_test targets under Linux GNU ld (unresolved active_geometry()). Build shipped
+# binaries + Qwen4-35B-A3B's actual unit, MMQ prefill, and CUDA decode parity suite explicitly.
+BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
+if [[ "$TESTING_FLAG" == "ON" ]]; then
+  BUILD_TARGETS+=(
+    draft_policy_test platform_system_test tokenizer_test prefill_mmq_kq_test
+    route_window_parity q6k_head_parity q80_vhead_parity
+    native_grouped_parity qsa_dec_attn_parity ple_q5_1_parity dec_moe_parity
+  )
+fi
+
+echo "[build-basalt] Compiling targets (${#BUILD_TARGETS[@]}) in $BUILD_DIR (-j $JOBS)"
+cmake --build "$BUILD_DIR" --target "${BUILD_TARGETS[@]}" -j "$JOBS"
 
 # Archive shipped executables directly inside Basalt-Ada/build-v<N>/
 for exe in "${SHIPPED_EXES[@]}"; do

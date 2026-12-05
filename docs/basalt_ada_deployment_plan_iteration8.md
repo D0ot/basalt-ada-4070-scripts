@@ -102,7 +102,8 @@ cd /home/doot/repo/basalt-ada/Basalt-Ada
 export LD_LIBRARY_PATH="/opt/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # 1. CTest 主机单元测试（含 draft_policy_test、system_test 等）
-ctest --test-dir build-v8 --output-on-failure -R "draft_policy_test|system_test|tokenizer_test"
+ctest --test-dir build-v8 --output-on-failure -R "^(draft_policy_test|system_test|tokenizer_test)$"
+./build-v8/prefill_mmq_kq_test
 
 # 2. 【本轮重点门禁 A】256-CTA 权重共享 Verify Router 宽度不变性与 40 层冷 L2 微基准
 ./build-v8/route_window_parity
