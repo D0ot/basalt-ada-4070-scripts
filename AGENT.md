@@ -22,6 +22,11 @@
      - `basalt-bench` 与 `basalt-probe` 的 `default_engine()` 原生优先查找同目录 `basalt`，因此直接运行 `./Basalt-Ada/build-v7/basalt-bench` 与 `./Basalt-Ada/build-v8/basalt-bench` 即可随时进行零重编 A/B 回归对比。
      - `./run-qwen4.sh` 支持 `--build v7` / `--build v8`（或环境变量 `BASALT_BUILD=v8`），未显式指定时自动匹配当前 `iter/v<N>` 对应的 `Basalt-Ada/build-v<N>/basalt`。
 
+3. **人工与本地 Agent 执行等价性红线（每轮必须交付确定性一键测试脚本 `./test-iter<N>.sh`）**：
+   - 本地测试同时面向**用户手动运行**（当本地 Agent 不可用或忙碌时）与**本地 Agent 自动运行**，执行主体不同**绝不能影响任何测试指标或结论**。
+   - 每一轮 `iter/v<N>` 必须在仓库根目录配套提供自包含、固定随机种子（`--seed 42`）、固定上下文提示词与采样温度（`0.6` / `1.0`）、自动启停服务并自动产出完整 Markdown 结果表的脚本 `./test-iter<N>.sh`（例如 `./test-iter8.sh` -> 自动生成 `docs/basalt_ada_test_results_iteration8.md`）。
+   - 严禁依赖口头临时拼凑的不同 Prompt 或未固定种子的散乱手工 curl 命令做跨版本对比。
+
 ### 当前版本映射表
 
 | 迭代版本 | 外层仓库 `basalt-ada-4070-scripts` | 内层引擎仓库 `Basalt-Ada` | 本地隔离构建目录 | 状态与核心内容 |
