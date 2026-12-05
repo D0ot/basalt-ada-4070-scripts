@@ -1,7 +1,7 @@
 From a25deaf92590bc999a5127b5b45b158a71e20c52 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 22:49:19 +0000
-Subject: [PATCH 15/15] qwen4exp: map null stream to cudaStreamLegacy in
+Subject: [PATCH 15/16] qwen4exp: map null stream to cudaStreamLegacy in
  fused_gr xq fallback and hc8_parity
 
 ---

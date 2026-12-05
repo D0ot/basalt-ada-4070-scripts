@@ -140,18 +140,21 @@ if parity_tsv.exists() and parity_tsv.stat().st_size > 0:
     gdn_log = work / "parity_dec_gdn_parity.log"
     if gdn_log.exists():
         gdn_txt = gdn_log.read_text(encoding="utf-8", errors="replace")
-        gdn_rows = re.findall(
-            r"\[2048/16/32\].*?T=(\d+)\s+gdnf=0 \(separate\):\s*([\d.]+)\s*ms.*?gdnf=2 \(split\):\s*([\d.]+)\s*ms\s*\(([\d.]+)x\)",
-            gdn_txt
-        )
-        if gdn_rows:
-            lines.append("### `dec_gdn_parity --bench` 30 层 GDN 解码递推微基准（`N=2048, HK=16, HV=32`，CUDA Graph）")
-            lines.append("")
-            lines.append("| 窗口宽度 `T` | 旧路径 `gdnf=0` 串行 5 算子 (ms / 30L) | 新路径 `gdnf=2/3` 融合 `split+norm` (ms / 30L) | 加速比 |")
-            lines.append("| :---: | ---: | ---: | ---: |")
-            for t, ms0, ms2, sp in gdn_rows:
-                lines.append(f"| `T={t}` | {ms0} ms | **{ms2} ms** | **{sp}x** |")
-            lines.append("")
+        m_sec = re.search(r"bench \[N=2048 HV=32\]:.*?(?=bench \[N=2560|$)", gdn_txt, re.S)
+        if m_sec:
+            gdn_rows = re.findall(
+                r"T=(\d+)\s+whole\s+ref\s+([\d.]+)\s+us\s*\(\s*(\d+)\s+GB/s\)\s+gdnf1\s+[\d.]+\s+gdnf2\s+([\d.]+)\s+gdnf3\s+([\d.]+)\s+us\s*\(\s*(\d+)\s+GB/s\)",
+                m_sec.group(0)
+            )
+            if gdn_rows:
+                lines.append("### `dec_gdn_parity --bench` 单层 GDN 全链路微基准（`N=2048, HK=16, HV=32`，CUDA Graph）")
+                lines.append("")
+                lines.append("| 窗口宽度 `T` | 旧路径 `ref` (`gdnf=0`, us/L) | `gdnf=2` 融合 (us/L) | 默认 `gdnf=3` 融合+侧流 `z` (us/L) | 30 层累计节省 |")
+                lines.append("| :---: | ---: | ---: | ---: | ---: |")
+                for t, u_ref, bw_r, u_g2, u_g3, bw_3 in gdn_rows:
+                    save_ms = (float(u_ref) - float(u_g3)) * 30.0 / 1000.0
+                    lines.append(f"| `T={t}` | {u_ref} us (`{bw_r} GB/s`) | {u_g2} us | **{u_g3} us** (`{bw_3} GB/s`) | `{save_ms:+.2f} ms` |")
+                lines.append("")
 
     hc8_log = work / "parity_hc8_parity.log"
     if hc8_log.exists():
@@ -670,7 +673,7 @@ for lpath, off in ((eng_log_path, eng_before), (srv_log, srv_before)):
         continue
     try:
         with open(lpath, "rb") as lf:
-            full_head += lf.read(65536).decode("utf-8", errors="replace") + "\n"
+            full_head += lf.read(max(off, 524288)).decode("utf-8", errors="replace") + "\n"
             lf.seek(off)
             new_log += lf.read().decode("utf-8", errors="replace") + "\n"
     except OSError:

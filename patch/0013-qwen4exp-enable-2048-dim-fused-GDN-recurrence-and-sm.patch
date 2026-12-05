@@ -1,7 +1,7 @@
 From 316763bbcc19d617db3f2c92417f63e5e142f182 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 22:03:02 +0000
-Subject: [PATCH 13/15] qwen4exp: enable 2048-dim fused GDN recurrence and
+Subject: [PATCH 13/16] qwen4exp: enable 2048-dim fused GDN recurrence and
  sm_89 parity suite
 
 ---
