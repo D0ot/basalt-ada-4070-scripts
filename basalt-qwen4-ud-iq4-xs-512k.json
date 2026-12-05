@@ -1,0 +1,35 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt",
+      "alias": "qwen4-35b-a3b",
+      "gpu": "0",
+      "max-context": 524288,
+      "kv": "k8v4",
+      "rope-scaling": "yarn",
+      "rope-scale": 2,
+      "vision": "off",
+      "spec": 8,
+      "ple-io": "ram",
+      "prefill-cpu-share": 0.5,
+      "fit-max-tokens": true,
+      "idle-sleep": 1800,
+      "conversation-cache-mib": 4096,
+      "conversation-cache-disk-mib": 32768,
+      "conversation-cache-dir": "/mnt/storage/doot/models/basalt/conversation-cache",
+      "expert-profile-save": "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt.prof",
+      "expert-profile-save-every": 10
+    }
+  ],
+  "engine": {
+    "resident-experts": true,
+    "ram-reserve-mib": 6144,
+    "vram-reserve-mib": 700,
+    "prefill": "auto"
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

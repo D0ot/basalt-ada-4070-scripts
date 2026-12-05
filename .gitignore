@@ -1,0 +1,12 @@
+# Upstream Basalt-Ada checkout (managed by its own git repo, contains build-ada/ and .venv/)
+Basalt-Ada/
+
+# Runtime logs and server accounting files
+*.log
+*.totals.json
+*.prof
+
+# Temporary / editor files
+*.tmp
+*.swp
+.DS_Store
