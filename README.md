@@ -38,6 +38,7 @@ curl -s http://127.0.0.1:8080/v1/status
 | :--- | :--- | :--- | :--- |
 | **`q5`** / `q5-256k` / `q5kxl` | `configs/basalt-qwen4-ud-q5-k-xl-256k.json` | `UD-Q5_K_XL` 256K `int8` KV、`DFlash2`、`spec=8`、`ple-io=ram`、独立 `conv_cache_q5` | **5-bit 高精度无损单流**：`266 tok/s` struct / `177.5 tok/s` 11K 代码 |
 | **`q5-lowram`** / `q5-direct` | `configs/basalt-qwen4-ud-q5-k-xl-256k-lowram.json` | 同 `q5`，`ple-io=direct`（NVMe 直读 PLE） | **5-bit 日常桌面推荐**：立省 `14.3 GiB` 内存，Prefill/Decode 近零损耗 |
+| **`q5-512k`** / `q5-agent` | `configs/basalt-qwen4-ud-q5-k-xl-512k.json` | `UD-Q5_K_XL` 512K `k8v4` 弹性 KV + `YaRN 2x` + `DFlash2` + `ple-io=direct` | **5-bit 超长上下文（512K 无损）**：大仓库长会话，弹性 KV 不占日常槽位 |
 | **`q5-dual`** / `q5-p2` | `configs/basalt-qwen4-ud-q5-k-xl-256k-dual-cache.json` | `UD-Q5_K_XL` `parallel=2`、131K `int8`、`MTP`、紧致 RAM 缓存 | **5-bit 64 GB 安全双并发**：双路 `11K` 聚合 `175–177 tok/s` |
 | **`iq4`** / `256k` / `256k-fast` / `default`（默认） | `configs/basalt-qwen4-ud-iq4-xs-256k.json` | 256K `int8` KV、`DFlash2`、`vram-reserve=450`、`top-k=20`、6G RAM + 32G NVMe `.bcs` 缓存 | **UD-IQ4_XS 100% 严格无损**：`337.6 tok/s` struct / `201.5 tok/s` 11K 代码 |
 | **`256k-mtp`** / `mtp-fast` | `configs/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json` | 256K `int8` KV、`drafter=mtp`、`spec=8`、`.bcs` 缓存 | **无损 MTP 对照档** |

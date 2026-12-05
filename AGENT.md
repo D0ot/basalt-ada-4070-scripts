@@ -24,7 +24,7 @@
 | :--- | :--- |
 | `run-qwen4.sh` | 统一启动脚本（默认 `256k-fast`，支持模式切换、参数透传、`BASALT_MODEL` / `PORT` / `LOG_FILE` 覆盖） |
 | `patch/0001..0003-*.patch` | 3 份可重放 `git format-patch` 补丁（`DEC_MOE+gu2 KC=64`、`qsa_dec_attn G=8`、`dec_moe_parity sm_89/geometry`），上游升级后可在 `Basalt-Ada/` 内 `git am ../patch/*.patch` 复现 |
-| `configs/basalt-qwen4-*.json` | 15 套生产预设配置（`UD-IQ4_XS` 12 套 + `UD-Q5_K_XL` 3 套），统一归档于 `configs/`，v2 格式 |
+| `configs/basalt-qwen4-*.json` | 16 套生产预设配置（`UD-IQ4_XS` 12 套 + `UD-Q5_K_XL` 4 套，含 `512K`），统一归档于 `configs/`，v2 格式 |
 | `Basalt-Ada/` | 上游源码仓库与构建产物（已在 `.gitignore` 中忽略，由其自身 Git 管理） |
 | `Basalt-Ada/bin/basalt` | 主推理引擎与 `serve` 启动入口（141 MB） |
 | `Basalt-Ada/bin/basalt-bench` / `basalt-probe` / `basalt-vision` | 基准测试、硬件探测与视觉辅助二进制 |

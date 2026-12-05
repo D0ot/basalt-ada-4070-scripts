@@ -15,6 +15,7 @@ Available modes (default: 256k — 100% strict lossless):
   q5 | q5-256k | q5kxl             [UD-Q5_K_XL] 256K int8 KV + drafter=auto (DFlash2) + spec=8 + 64 GB RAM-safe .bcs cache (100% lossless)
   q5-dual | q5-p2 | q5-parallel    [UD-Q5_K_XL] 2 concurrent slots + 131K int8 KV + drafter=auto (MTP) + tight RAM cache (100% lossless)
   q5-lowram | q5-direct            [UD-Q5_K_XL] 256K int8 KV + NVMe Direct I/O PLE (saves ~14.3 GiB mlock RAM, 100% lossless)
+  q5-512k | q5-agent               [UD-Q5_K_XL] 512K k8v4 elastic KV + YaRN 2x + DFlash2 + NVMe Direct I/O PLE (100% lossless)
   iq4 | 256k | 256k-fast | dflash2 | default
                                    [UD-IQ4_XS] 256K int8 KV + drafter=auto (DFlash2) + spec=8 + top-k 20 + 41x256 prof + .bcs cache (100% lossless)
   256k-lossy | lossy | lossy-exp   [LOSSY EXP] Same as 256k + relaxed-drafting=0.3 (faster sampled/<think> decode; tool-calls & T=0 remain exact)
@@ -78,6 +79,9 @@ case "$MODE" in
     ;;
   q5-lowram|q5-direct)
     CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k-lowram.json"
+    ;;
+  q5-512k|q5-agent)
+    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-512k.json"
     ;;
   iq4|256k|256k-strict|256k-fast|dflash2|dflash2-fast|dflash2-strict|fast-256k|default|mtp-256k)
     CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k.json"

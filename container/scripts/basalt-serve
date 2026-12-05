@@ -26,6 +26,7 @@ Available modes (default: 256k):
   q5 | q5-256k | q5kxl                   configs/basalt-qwen4-ud-q5-k-xl-256k.json
   q5-dual | q5-p2 | q5-parallel          configs/basalt-qwen4-ud-q5-k-xl-256k-dual-cache.json
   q5-lowram | q5-direct                  configs/basalt-qwen4-ud-q5-k-xl-256k-lowram.json
+  q5-512k | q5-agent                     configs/basalt-qwen4-ud-q5-k-xl-512k.json
   iq4 | 256k | 256k-fast | dflash2 | default
                                          configs/basalt-qwen4-ud-iq4-xs-256k.json
   256k-lossy | lossy | lossy-exp         configs/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json
@@ -92,6 +93,11 @@ case "$MODE" in
   q5-lowram|q5-direct)
     CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k-lowram.json"
     CANON_MODE="q5-lowram"
+    IS_Q5=1
+    ;;
+  q5-512k|q5-agent)
+    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-512k.json"
+    CANON_MODE="q5-512k"
     IS_Q5=1
     ;;
   iq4|256k|256k-strict|256k-fast|dflash2|dflash2-fast|dflash2-strict|fast-256k|default|mtp-256k)
