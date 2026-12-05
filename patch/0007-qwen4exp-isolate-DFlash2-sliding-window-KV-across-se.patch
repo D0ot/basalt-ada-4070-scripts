@@ -1,28 +1,28 @@
-From f7633299e3cc05ff4667457ca40e2bfa69efc0a7 Mon Sep 17 00:00:00 2001
+From 4914023199349dae2bfb4e1b39d14778e94b765b Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 15:18:48 +0800
-Subject: [PATCH 7/8] qwen4exp: isolate DFlash2 sliding-window KV across
+Subject: [PATCH 7/9] qwen4exp: isolate DFlash2 sliding-window KV across
  session restores and pin host I/O
 
 ---
- .../basalt/models/qwen4exp/decode/dflash2.hpp | 12 ++-
- src/models/qwen4exp/decode/dflash2.cpp        | 91 +++++++++++++++----
+ .../basalt/models/qwen4exp/decode/dflash2.hpp | 11 ++-
+ src/models/qwen4exp/decode/dflash2.cpp        | 95 +++++++++++++------
  src/models/qwen4exp/serve/qfn_restore.cpp     |  4 +
- 3 files changed, 87 insertions(+), 20 deletions(-)
+ 3 files changed, 77 insertions(+), 33 deletions(-)
 
 diff --git a/include/basalt/models/qwen4exp/decode/dflash2.hpp b/include/basalt/models/qwen4exp/decode/dflash2.hpp
-index 8f4ad0d5fec4..ea794ed99e9d 100644
+index 4a92e85a8ac6..2c511727aa38 100644
 --- a/include/basalt/models/qwen4exp/decode/dflash2.hpp
 +++ b/include/basalt/models/qwen4exp/decode/dflash2.hpp
-@@ -55,6 +55,7 @@ public:
-     bool draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, float* out_probs,
-                cudaStream_t stream, std::string& err, float temp = 0.0f, uint64_t seed = 0);
+@@ -67,6 +67,7 @@ public:
+                       float temp = 0.0f, uint64_t seed = 0);
+     bool draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err);
  
 +    void invalidate();
      void reset(int64_t resume_pos = 0);
  
      uint64_t vram_bytes() const { return vram_bytes_; }
-@@ -81,7 +82,7 @@ private:
+@@ -93,7 +94,7 @@ private:
  
      void release();
      void* dev_alloc(size_t bytes, std::string& err);
@@ -31,7 +31,7 @@ index 8f4ad0d5fec4..ea794ed99e9d 100644
  
      bool loaded_ = false;
      const NativeHead* head_ = nullptr;
-@@ -147,6 +148,7 @@ private:
+@@ -159,6 +160,7 @@ private:
      float* d_h_ = nullptr;
      float* d_attn_scratch_ = nullptr;
      void* d_head_xq_ = nullptr;
@@ -39,19 +39,21 @@ index 8f4ad0d5fec4..ea794ed99e9d 100644
      float* d_logits_ = nullptr;
      float* d_sel_h_ = nullptr;
      float* d_lp_ = nullptr;
-@@ -156,11 +158,19 @@ private:
+@@ -168,9 +170,11 @@ private:
      int32_t* d_out_ids_ = nullptr;
      float* d_out_probs_ = nullptr;
  
+-    // Pinned host staging for zero-alloc async H2D/D2H in draft_launch/draft_wait.
++    // Unified resident pinned host I/O slices for both commit_kv_from_acc and async draft_launch/draft_wait.
 +    void* host_io_ = nullptr;
 +    int32_t* h_commit_pos_ = nullptr;
 +    int32_t* h_draft_pos_ = nullptr;
-+    int32_t* h_tok_ = nullptr;
-+    int32_t* h_out_ids_ = nullptr;
-+    float* h_out_probs_ = nullptr;
-+
-     basalt::kernels::wgemm::Workspace wg_ws_;
-     std::vector<void*> owned_dev_;
+     int32_t* h_tok_ = nullptr;
+-    int32_t* h_pos_ = nullptr;
+     int32_t* h_out_ids_ = nullptr;
+     float* h_out_probs_ = nullptr;
+ 
+@@ -188,6 +192,7 @@ private:
      uint64_t vram_bytes_ = 0;
      uint64_t host_bytes_ = 0;
  
@@ -60,7 +62,7 @@ index 8f4ad0d5fec4..ea794ed99e9d 100644
      int64_t kv_start_ = 0;
  };
 diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
-index e75d0d9e53f5..1ca274c5c52f 100644
+index 4d9fd8b86722..3c2d4166aeb6 100644
 --- a/src/models/qwen4exp/decode/dflash2.cpp
 +++ b/src/models/qwen4exp/decode/dflash2.cpp
 @@ -3,6 +3,7 @@
@@ -71,7 +73,7 @@ index e75d0d9e53f5..1ca274c5c52f 100644
  #include "basalt/log.hpp"
  
  #include <algorithm>
-@@ -31,8 +32,7 @@ int env_shift() {
+@@ -45,8 +46,7 @@ bool env_head_whole() {
  #endif
  }
  
@@ -81,7 +83,18 @@ index e75d0d9e53f5..1ca274c5c52f 100644
      for (int i = 0; i < n; ++i) {
          const int32_t p = (int32_t) (pos0 + i);
          out[(size_t) i * 3 + 0] = p;
-@@ -52,7 +52,14 @@ void QfnDflash2::release() {
+@@ -62,10 +62,6 @@ QfnDflash2::~QfnDflash2() { release(); }
+ void QfnDflash2::release() {
+     if (ctx_ev_) { cudaEventDestroy(ctx_ev_); ctx_ev_ = nullptr; }
+     if (ctx_stage_) { cudaFreeHost(ctx_stage_); ctx_stage_ = nullptr; }
+-    if (h_tok_) { cudaFreeHost(h_tok_); h_tok_ = nullptr; }
+-    if (h_pos_) { cudaFreeHost(h_pos_); h_pos_ = nullptr; }
+-    if (h_out_ids_) { cudaFreeHost(h_out_ids_); h_out_ids_ = nullptr; }
+-    if (h_out_probs_) { cudaFreeHost(h_out_probs_); h_out_probs_ = nullptr; }
+     d_row_ids_ = nullptr;
+     head_mode_ = Dflash2Head::Whole;
+     n_base_ = n_scored_ = 0;
+@@ -75,7 +71,14 @@ void QfnDflash2::release() {
      owned_dev_.clear();
      if (pred_host_) { cudaFreeHost(pred_host_); pred_host_ = nullptr; }
      if (succ_host_) { cudaFreeHost(succ_host_); succ_host_ = nullptr; }
@@ -96,7 +109,7 @@ index e75d0d9e53f5..1ca274c5c52f 100644
      loaded_ = false;
  }
  
-@@ -84,9 +91,22 @@ float* QfnDflash2::verify_tap_ptr(int slot) {
+@@ -165,9 +168,22 @@ float* QfnDflash2::verify_tap_ptr(int slot) {
      return verify_tap_[(size_t) slot];
  }
  
@@ -121,21 +134,35 @@ index e75d0d9e53f5..1ca274c5c52f 100644
  }
  
  bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeHead* head,
-@@ -319,6 +339,13 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
+@@ -441,6 +457,13 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
      const size_t attn_sc = basalt::kernels::gqa_decode_scratch_floats(ring_cap_, block_size_, n_head_, head_dim_);
      d_attn_scratch_ = (float*) dev_alloc(attn_sc * sizeof(float), err);
      d_head_xq_ = dev_alloc(basalt::kernels::native_q8_1_bytes(hidden_size_, block_size_), err);
 +    d_vhead_scratch_ = nullptr;
-+    if (head_->vproxy() != nullptr) {
++    if (head_mode_ == Dflash2Head::Whole && head_->vproxy() != nullptr) {
 +        const size_t vsc = basalt::kernels::q6k_vhead_scratch_bytes();
 +        d_vhead_scratch_ = dev_alloc(vsc, err);
 +        if (!d_vhead_scratch_) return false;
 +        cudaMemset(d_vhead_scratch_, 0, vsc);
 +    }
-     d_logits_ = (float*) dev_alloc((size_t) (block_size_ - 1) * (size_t) n_vocab_ * sizeof(float), err);
+     d_logits_ = (float*) dev_alloc((size_t) (block_size_ - 1) * (size_t) n_scored_ * sizeof(float), err);
      d_sel_h_ = (float*) dev_alloc((size_t) (block_size_ - 1) * (size_t) selector_rank_ * sizeof(float), err);
      d_lp_ = (float*) dev_alloc((size_t) (block_size_ - 1) * (size_t) basalt::kernels::kLogprobStride * sizeof(float), err);
-@@ -334,6 +361,27 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
+@@ -450,20 +473,33 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
+     d_out_ids_ = (int32_t*) dev_alloc((size_t) (block_size_ - 1) * sizeof(int32_t), err);
+     d_out_probs_ = (float*) dev_alloc((size_t) (block_size_ - 1) * sizeof(float), err);
+ 
+-    if (cudaHostAlloc((void**) &h_tok_, (size_t) block_size_ * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+-        cudaHostAlloc((void**) &h_pos_, (size_t) block_size_ * 3 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+-        cudaHostAlloc((void**) &h_out_ids_, (size_t) (block_size_ - 1) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+-        cudaHostAlloc((void**) &h_out_probs_, (size_t) (block_size_ - 1) * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+-        err = "dflash2: cudaHostAlloc staging failed";
+-        return false;
+-    }
+-
+     if (!d_act_ || !d_acc_ || !d_x_ || !d_xn_ || !d_bh_ || !d_tmp_ || !d_dyn_ || !d_q_ || !d_qo_ ||
+         !d_k_ || !d_v_ || !d_ao_ || !d_gate_ || !d_up_ || !d_h_ || !d_attn_scratch_ || !d_head_xq_ ||
+         !d_logits_ || !d_sel_h_ || !d_lp_ || !d_lp_scratch_ || !d_tok_ || !d_pos_ || !d_out_ids_ || !d_out_probs_) {
          return false;
      }
  
@@ -163,7 +190,7 @@ index e75d0d9e53f5..1ca274c5c52f 100644
      // Size wgemm workspace across all calls QfnDflash2 makes.
      namespace wg = basalt::kernels::wgemm;
      size_t max_p = 0, max_t = 0;
-@@ -366,7 +414,7 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
+@@ -496,7 +532,7 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
      rope_.rot = head_dim_;
      rope_.theta = rope_theta_;
  
@@ -172,7 +199,7 @@ index e75d0d9e53f5..1ca274c5c52f 100644
      return true;
  }
  
-@@ -411,11 +459,11 @@ bool QfnDflash2::finish(std::string& err) {
+@@ -541,11 +577,11 @@ bool QfnDflash2::finish(std::string& err) {
      return true;
  }
  
@@ -188,7 +215,7 @@ index e75d0d9e53f5..1ca274c5c52f 100644
  
      wg::norm_pack(d_acc_, hidden_norm_, eps_, hidden_size_, n, d_act_, d_xn_, stream);
      const int kv = n_kv_ * head_dim_;
-@@ -432,8 +480,12 @@ bool QfnDflash2::commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, st
+@@ -562,8 +598,12 @@ bool QfnDflash2::commit_kv_from_acc(int n, int64_t pos0, cudaStream_t stream, st
                                           nullptr, dk_[(size_t) l], dv_[(size_t) l], pos0, stream, head_dim_, false,
                                           ring_cap_);
      }
@@ -201,7 +228,7 @@ index e75d0d9e53f5..1ca274c5c52f 100644
      const cudaError_t e = cudaPeekAtLastError();
      if (e != cudaSuccess) {
          err = std::string("dflash2 commit_kv: ") + cudaGetErrorString(e);
-@@ -516,7 +568,7 @@ bool QfnDflash2::commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaS
+@@ -646,7 +686,7 @@ bool QfnDflash2::commit_prefill(int64_t p0, int64_t T, int64_t prompt_end, cudaS
              call.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
              wg::gemm(call, d_act_, c, wg_ws_, stream);
          }
@@ -210,54 +237,35 @@ index e75d0d9e53f5..1ca274c5c52f 100644
      }
      return true;
  }
-@@ -542,13 +594,12 @@ bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out
-     const int groups = H / conv_group_;
-     const int dyn_rows = 2 * 2 * groups;
+@@ -674,15 +714,10 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
  
--    std::vector<int32_t> tok((size_t) B, mask_token_id_);
--    tok[0] = anchor;
--    std::vector<int32_t> p3;
--    build_pos3(p3, B, pos);
-+    h_tok_[0] = anchor;
-+    for (int i = 1; i < B; ++i) h_tok_[i] = mask_token_id_;
+     h_tok_[0] = anchor;
+     for (int i = 1; i < B; ++i) h_tok_[i] = mask_token_id_;
+-    for (int i = 0; i < B; ++i) {
+-        const int32_t p = (int32_t) (pos + i);
+-        h_pos_[i * 3 + 0] = p;
+-        h_pos_[i * 3 + 1] = p;
+-        h_pos_[i * 3 + 2] = p;
+-    }
 +    fill_pos3(h_draft_pos_, B, pos);
  
--    cudaMemcpyAsync(d_tok_, tok.data(), (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
--    cudaMemcpyAsync(d_pos_, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-+    cudaMemcpyAsync(d_tok_, h_tok_, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+     cudaMemcpyAsync(d_tok_, h_tok_, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+-    cudaMemcpyAsync(d_pos_, h_pos_, (size_t) B * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 +    cudaMemcpyAsync(d_pos_, h_draft_pos_, (size_t) B * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
  
      emb->gather_dev(d_tok_, B, d_x_, stream);
  
-@@ -641,7 +692,7 @@ bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out
- 
-     // Score only rows 1..n_draft (skip anchor row 0).
-     wg::norm_pack(d_x_ + H, norm_, eps_, H, n_draft, d_act_, d_xn_, stream);
--    if (!head_->run_rows(d_xn_, n_draft, d_head_xq_, d_logits_, stream, err)) return false;
-+    if (!head_->run_rows_approx(d_xn_, n_draft, d_head_xq_, d_vhead_scratch_, d_logits_, stream, err)) return false;
+@@ -800,7 +835,7 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
+             return false;
+         }
+     } else {
+-        if (!head_->run_rows(d_xn_, n_draft, d_head_xq_, d_logits_, stream, err)) return false;
++        if (!head_->run_rows_approx(d_xn_, n_draft, d_head_xq_, d_vhead_scratch_, d_logits_, stream, err)) return false;
+     }
  
      {
-         wg::Call c;
-@@ -662,13 +713,15 @@ bool QfnDflash2::draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out
-                                     d_pred_, d_succ_, selector_rank_, d_tok_, n_draft,
-                                     d_out_ids_, d_out_probs_, draw, stream);
- 
--    cudaMemcpyAsync(out_ids, d_out_ids_, (size_t) n_draft * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
--    cudaMemcpyAsync(out_probs, d_out_probs_, (size_t) n_draft * sizeof(float), cudaMemcpyDeviceToHost, stream);
-+    cudaMemcpyAsync(h_out_ids_, d_out_ids_, (size_t) n_draft * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-+    cudaMemcpyAsync(h_out_probs_, d_out_probs_, (size_t) n_draft * sizeof(float), cudaMemcpyDeviceToHost, stream);
-     const cudaError_t e = cudaStreamSynchronize(stream);
-     if (e != cudaSuccess) {
-         err = std::string("dflash2 draft sync: ") + cudaGetErrorString(e);
-         return false;
-     }
-+    std::memcpy(out_ids, h_out_ids_, (size_t) n_draft * sizeof(int32_t));
-+    std::memcpy(out_probs, h_out_probs_, (size_t) n_draft * sizeof(float));
-     return true;
- }
- 
 diff --git a/src/models/qwen4exp/serve/qfn_restore.cpp b/src/models/qwen4exp/serve/qfn_restore.cpp
-index c315a8a6c66f..4c862ab36906 100644
+index 6b26d031de0c..38dff4308c50 100644
 --- a/src/models/qwen4exp/serve/qfn_restore.cpp
 +++ b/src/models/qwen4exp/serve/qfn_restore.cpp
 @@ -17,6 +17,7 @@ bool QfnRequest::slot_draft_in(int slot) {
