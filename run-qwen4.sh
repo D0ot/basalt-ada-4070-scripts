@@ -15,6 +15,7 @@ Available modes (default: 256k):
   512k | mtp-512k | agent     512K k8v4 KV + YaRN 2x + MTP spec=8 + 32 GiB disk conversation cache (lossless)
   512k-fast | fast-512k       512K k8v4 KV + vram-reserve 450 + relaxed-drafting 0.3 (high-TPS interactive)
   parallel | p2               2 concurrent slots (subagents) + 256K int8 KV + MTP spec=8
+  dual-cache | dual           2 concurrent slots + 256K int8 KV + relaxed-drafting 0.3 + top-k 20 + 3-tier .bcs cache
   64k | mtp-64k | fast        64K int8 KV + MTP spec=8 (lightweight / max VRAM expert cache)
   direct | lowram             256K int8 KV + NVMe Direct I/O PLE (~19 GiB RAM, template for UD-Q6_K_XL)
   nomtp | no-mtp              256K int8 KV + spec=0 + suffix-draft=0 (baseline / debugging)
@@ -69,6 +70,9 @@ case "$MODE" in
     ;;
   parallel|p2)
     CFG="$ROOT/basalt-qwen4-ud-iq4-xs-parallel.json"
+    ;;
+  dual-cache|dual)
+    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-dual-cache.json"
     ;;
   64k|mtp-64k|fast)
     CFG="$ROOT/basalt-qwen4-ud-iq4-xs-64k.json"

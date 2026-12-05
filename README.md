@@ -3,7 +3,7 @@
 本目录为本地工作站（**RTX 4070 12 GB + AMD Ryzen 9 9950X + 64 GB DDR5**）部署的 [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada)（`sm_89` / CUDA 13.2）启动脚本与场景化配置集合，当前默认加载本地打包的 `Qwen4-35B-A3B`（Unsloth `UD-IQ4_XS` + `Q8_0` MTP）。
 
 - 开发构建、权重转换、约束红线与维护指南请见：[AGENT.md](./AGENT.md)
-- 部署计划与实测验收报告：[basalt_ada_deployment_plan.md](./basalt_ada_deployment_plan.md)、[basalt_ada_implementation_report.md](./basalt_ada_implementation_report.md)、[basalt_ada_implementation_report_iteration2.md](./basalt_ada_implementation_report_iteration2.md)
+- 部署计划与实测验收报告：[basalt_ada_deployment_plan.md](./basalt_ada_deployment_plan.md)、[basalt_ada_implementation_report.md](./basalt_ada_implementation_report.md)、[basalt_ada_implementation_report_iteration2.md](./basalt_ada_implementation_report_iteration2.md)、[basalt_ada_implementation_report_iteration3.md](./basalt_ada_implementation_report_iteration3.md)
 
 ---
 
@@ -39,7 +39,8 @@ curl -s http://127.0.0.1:8080/v1/status
 | **`256k`** / `mtp-256k` / `default`（默认） | `basalt-qwen4-ud-iq4-xs-256k.json` | 256K `int8` 无损 KV、`spec=8`、`ple-io=ram`、`prefill-cpu-share=0.5`、4G RAM + 16G SSD 会话缓存 | **日常主力推荐**：无损 256K 窗口 + 高速解码 + 跨回合前缀复用 |
 | **`512k`** / `mtp-512k` / `agent` | `basalt-qwen4-ud-iq4-xs-512k.json` | 512K `k8v4` 弹性 KV、`YaRN 2x`、`spec=8`、`ple-io=ram`、4G RAM + 32G SSD 会话缓存 | **超长上下文 Coding Agent（无损采样）**：大仓库长对话与深度代码分析 |
 | **`512k-fast`** / `fast-512k` | `basalt-qwen4-ud-iq4-xs-512k-fast.json` | 512K `k8v4`、`vram-reserve=450`、`relaxed-drafting=0.3`、`spec=8`、32G SSD 会话缓存 | **极速 512K 交互编码档**：显存常驻 5,105 专家槽（50%），采样对话解码再提速 +6%（`temp=0` 与工具调用仍 100% 精确） |
-| **`parallel`** / `p2` | `basalt-qwen4-ud-iq4-xs-parallel.json` | `parallel=2` 双并发槽位、256K `int8` KV、`spec=8`、`ple-io=ram`、RAM/SSD 会话缓存 | **多并发 Agent / Subagent**：Claude Code / OpenCode 并行子任务 |
+| **`parallel`** / `p2` | `basalt-qwen4-ud-iq4-xs-parallel.json` | `parallel=2` 双并发槽位、256K `int8` KV、`spec=8`、`ple-io=ram`、RAM/SSD 会话缓存 | **多并发 Agent（无损采样）**：Claude Code / OpenCode 并行子任务 |
+| **`dual-cache`** / `dual` | `basalt-qwen4-ud-iq4-xs-dual-cache.json` | `parallel=2`、256K `int8`、`rd=0.3`、`top-k=20`、6G RAM + 32G NVMe `.bcs` 三级缓存 | **生产级双流 + 跨重启缓存**：聚合批解码 **193.6 tok/s**，跨重启 10K 上下文 **49 ms** 恢复 |
 | **`64k`** / `mtp-64k` / `fast` | `basalt-qwen4-ud-iq4-xs-64k.json` | 64K `int8` KV、`spec=8`、`ple-io=ram`、2G RAM + 16G SSD 会话缓存 | **轻量极速**：降低 KV 显存占用，留出更多专家缓存槽位 |
 | **`direct`** / `lowram` | `basalt-qwen4-ud-iq4-xs-direct.json` | 256K `int8` KV、`spec=8`、`ple-io=direct`、16G SSD 会话缓存 | **低内存 / NVMe 直读**：PLE 表不常驻内存（RAM 降至 ~19 GiB），可直接作为后续 `UD-Q6_K_XL` 模板 |
 | **`nomtp`** / `no-mtp` | `basalt-qwen4-ud-iq4-xs-nomtp.json` | 256K `int8` KV、`spec=0`、`suffix-draft=0`、`ple-io=ram` | **基准对照 / 排障**：关闭投机解码与后缀草稿 |
@@ -126,13 +127,13 @@ curl -s http://127.0.0.1:8080/v1/messages \
 
 ---
 
-## 5. 本机实测性能速览（`UD-IQ4_XS` + `256k int8`）
+## 5. 本机实测性能速览（`UD-IQ4_XS` · Iteration 3 补丁后）
 
 | 指标 | 实测数据 | 备注 |
 | :--- | :--- | :--- |
-| **Prefill (`pp16384`)** | **5,193 tok/s** | `basalt-bench`（wall 5,138 tok/s） |
-| **Decode (`tg conv`)** | **127.1 tok/s** | MTP 接受率 75.6%，VRAM 专家命中率 95.3% |
-| **Decode (`tg struct`)** | **157.5 tok/s** | MTP 接受率 83.2%，VRAM 专家命中率 98.9% |
-| **Decode (`tg prose`)** | **125.1 tok/s** | MTP 接受率 67.4%，VRAM 专家命中率 97.7% |
-| **显存 / 内存占用** | 峰值 **11,384 MiB** VRAM / **30.1 GiB** RAM | RTX 4070 常驻 4,904 专家槽位，零 SSD 专家读取 |
-| **功耗 / 温度** | 峰值 **155.75 W** / **65 °C** | 均值 99.2 W / 55.0 °C（功耗墙 200 W） |
+| **Prefill (`pp16384`)** | **5,192 tok/s** | `256K int8`（`512K k8v4` 为 `4,321 tok/s`） |
+| **Decode (`tg struct`)** | **179.6 tok/s** | `DEC_MOE` + `gu2 KC=64` + `rd=0.3`（`dl=2.69`） |
+| **Decode (`tg conv` / `tg prose`)** | **147.0 / 136.2 tok/s** | 零 PCIe 尾阻塞（`pcie=0.0%`），零 SSD 专家读取 |
+| **11K 真实 C++ 代码上下文** | **160.9 tok/s**（多轮追问 **169.7 tok/s**，峰值 **178.1**） | 叠加 `qsa_dec_attn (G=8)` 融合注意力，11K 冷启动 TTFT `2.2 s` |
+| **双流并发 (`dual-cache`)** | 聚合批解码 **193.6 tok/s** | `parallel=2`，常驻 4,637 专家槽；冷重启恢复 10.4K 上下文仅 **49.0 ms**（TTFT `0.4 s`） |
+| **功耗 / 温度** | 峰值 **145.1 W** / **66 °C** | 均值 88.8 W / 54.4 °C（用户 NVML 显存偏移 `11,651 MHz`） |

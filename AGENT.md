@@ -14,7 +14,7 @@
 | **CPU / RAM** | AMD Ryzen 9 9950X（16C/32T，`avx512f/bw/vl/dq/vnni/vbmi/bf16 + bmi2`，RAM 读速 `76.6 GB/s`）/ 64 GB DDR5-6000（可用 59.4 GiB） |
 | **CUDA / 编译器** | CUDA Toolkit `13.2.51`（`/opt/cuda/bin/nvcc`）+ `gcc-15` / `g++-15`（`15.3.0`，规避系统 GCC 16 不兼容）+ `cmake 4.5.1` + `ninja 1.13.2` |
 | **Python 环境** | `uv 0.13.10` + 独立虚拟环境 `Basalt-Ada/.venv`（`CPython 3.12.12`，已装 `requirements.txt` 全部 9 个锁版本依赖） |
-| **引擎基线** | `Basalt-Ada/` 检出 `f6b27767fd4d04d6336fcb8596477fc5be25007d`（零源码补丁，干净工作树） |
+| **引擎基线** | `Basalt-Ada/` 检出 `f6b27767fd4d04d6336fcb8596477fc5be25007d` + **Iteration 3 本地 `sm_89` 性能补丁**（解锁 `DEC_MOE`、`gu2 KC=64`、`qsa_dec_attn G=8`，全部通过比特级 Parity 验证） |
 
 ---
 
@@ -23,8 +23,9 @@
 | 路径 | 角色与状态 |
 | :--- | :--- |
 | `run-qwen4.sh` | 统一启动脚本（默认 `256k`，支持模式切换、参数透传、`BASALT_MODEL` / `PORT` / `LOG_FILE` 覆盖） |
-| `basalt-qwen4-ud-iq4-xs-*.json` | 7 套生产预设配置（`256k` / `512k` / `512k-fast` / `parallel` / `64k` / `direct` / `nomtp`），v2 格式 |
-| `Basalt-Ada/configs/iq4xs_512k_fast.json` | Iteration 2 极速 512K 配置档（同步覆盖为 `Basalt-Ada/basalt_config.json`） |
+| `basalt-qwen4-ud-iq4-xs-*.json` | 8 套生产预设配置（`256k` / `512k` / `512k-fast` / `parallel` / `dual-cache` / `64k` / `direct` / `nomtp`），v2 格式 |
+| `Basalt-Ada/configs/iq4xs_512k_fast.json` | Iteration 3 极速 512K 配置档（含 `top-k: 20` 与 32G `.bcs` 落盘，同步覆盖 `Basalt-Ada/basalt_config.json`） |
+| `Basalt-Ada/configs/iq4xs_256k_dual_cache.json` | Iteration 3 双流并发（`parallel: 2`）+ 三级 `.bcs` 缓存生产配置（对应 `./run-qwen4.sh dual-cache`） |
 | `Basalt-Ada/` | 上游源码仓库与构建产物（已在 `.gitignore` 中忽略，由其自身 Git 管理） |
 | `Basalt-Ada/bin/basalt` | 主推理引擎与 `serve` 启动入口（141 MB） |
 | `Basalt-Ada/bin/basalt-bench` / `basalt-probe` / `basalt-vision` | 基准测试、硬件探测与视觉辅助二进制 |
@@ -32,11 +33,14 @@
 | `Basalt-Ada/basalt_config.json` | 阶段一原始测试配置（保留兼容；日常统一以根目录预设 JSON 为准） |
 | `/mnt/storage/doot/models/unsloth/` | **只读原始权重**（`UD-IQ4_XS` shard1/shard2、`mtp-Qwen4-35B-A3B-Q8_0.gguf` 等） |
 | `/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt` | 阶段一已校验 15 段 `.basalt` v2 单文件包（30.689 GiB，含 `Q8_0` MTP，无视觉） |
-| `/mnt/storage/doot/models/basalt/conversation-cache/` | Basalt-Ada 专用磁盘会话缓存目录（与 Strata 的 `/mnt/storage/doot/conversation-spill` 隔离） |
+| `/mnt/storage/doot/models/basalt/conv_cache/` | Basalt-Ada 三级 NVMe `.bcs` 块级去重会话缓存目录（跨重启 49 ms 恢复 10K+ 上下文） |
+| `/mnt/storage/doot/models/basalt/conversation-cache/` | 旧版预设会话缓存目录（兼容保留） |
 | `basalt_ada_deployment_plan.md` | 初始部署执行方案（归档参考） |
 | `basalt_ada_deployment_plan_iteration2.md` | Iteration 2 深度调优与对标方案（归档参考） |
+| `basalt_ada_deployment_plan_iteration3.md` | Iteration 3 源码级 `DEC_MOE` 解锁与双流缓存方案（归档参考） |
 | `basalt_ada_implementation_report.md` | 阶段一完整实施报告与实测数据归档 |
 | `basalt_ada_implementation_report_iteration2.md` | Iteration 2 调优对标与 10K 代码实测报告 |
+| `basalt_ada_implementation_report_iteration3.md` | Iteration 3 源码补丁、Parity 校验、179.6 tok/s 突破与 `.bcs` 落盘实测报告 |
 
 ---
 
@@ -170,10 +174,13 @@ cd /home/doot/repo/basalt-ada/Basalt-Ada
 6. **`prefill-cpu-share` 调优依据**：
    - 控制长 Prompt 预填充期间未命中 VRAM 的流式冷专家交由 CPU（AVX-512）计算的比例，保持固定值以确保确定性输出。
    - 本机 9950X + RTX 4070（PCIe 4.0 x16）实测 `0.5` 为平衡点（`5,042 tok/s`，较默认 `0.6` 提升 `+3.8%`），已写入全部预设 JSON。
-7. **Iteration 2 关键调优发现**：
-   - `--vram-reserve-mib 450` + `--kv k8v4` 将 12 GB RTX 4070 的常驻专家槽位从 4,904 扩充至 **5,105**（整模型 50% 专家常驻显存），并完整支持 524,288 cells 弹性 KV；代价是 `k8v4` 预填充 `pp16384` 从 5,193 降至 4,321 tok/s（约 -17%）。
-   - `--relaxed-drafting 0.3` 为采样模式最佳甜点（`tg conv` +6.1% 至 133.0 tok/s，`tg struct` 159.8 tok/s），优于 `0.5`（128.1 tok/s），且贪婪解码（`temp=0`）与 `json_schema`/工具调用自动保持 100% 精确。
-   - `UD-IQ4_XS` 存在混合专家量化格式，触发 `device-planned MoE tail is off`，单流纯解码峰值在显存超频至 11,651 MHz 下仍受限于主机侧层同步与 Q2_0 MTP 草稿步长（10K 代码上下文代码段实测 136.7–144.3 tok/s，整体含思考 127.2–132.4 tok/s）。
+7. **Iteration 2 & 3 关键源码补丁与调优结论**：
+   - **本地 CUDA 补丁（`Basalt-Ada/` 共 7 文件，切勿在未评估前 `git reset --hard`）**：
+     - `gu2.cuh` / `iq_kernels.cu` / `dec_moe.cuh` / `dec_moe_host.cuh`：补齐 `KC=64`（2048 维）、`DM_D_FMTS X(12)`、`DM_PAIRS X(23,12) X(12,12)`，彻底解锁 `DEC_MOE`（`the device-planned MoE tail is off` 告警归零，`pcie=0.0%`）。
+     - `qsa_dec_attn.cu`：将硬编码 `G=12` 模板化支持 `G=8`（Qwen4-35B-A3B `16 Q / 2 KV`）与 `G=12`，同时解锁 `parallel: 2`（`qsa_dec_attn_seg`）与 3.13x 融合 QSA 注意力。
+     - 三项 Parity 门禁（`native_grouped_parity --glue`、`dec_moe_parity ... 0,1 --bench`、`qsa_dec_attn_parity 5`）全部 100% 比特级通过。
+   - **实测极值**：`256K int8 + rd=0.3` 达 `pp16384 = 5,192 tok/s`、`tg struct = 179.6 tok/s`、`11K 纯代码直出 = 160.9 tok/s`、`10.8K 追问 = 169.7 tok/s`（峰值 `178.1 tok/s`）；`parallel: 2` 聚合批解码达 `193.6 tok/s`，跨重启 `.bcs` 恢复 10,411 tokens 仅需 `49.0 ms`（TTFT `0.4 s`）。
+   - **不要开启 `--route-tail-skip 8`**：在高显存命中率（94–99%）下会削弱 MTP 步长（`tg struct` 反降 8.7 tok/s）。
 8. **Git 仓库边界**：
    - 外层 `/home/doot/repo/basalt-ada` 仅跟踪本工作区的脚本、预设 JSON、文档与配置；上游源码目录 `Basalt-Ada/` 保持在 `.gitignore` 中，避免嵌套仓库与大体积编译产物污染提交。
 
