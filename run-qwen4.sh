@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="/home/doot/repo/basalt-ada"
+CFG_DIR="$ROOT/configs"
 BASALT_DIR="$ROOT/Basalt-Ada"
 BIN="$BASALT_DIR/bin/basalt"
 PY="$BASALT_DIR/.venv/bin/python"
@@ -70,43 +71,43 @@ fi
 
 case "$MODE" in
   q5|q5-256k|q5kxl|q5-fast|q5-dflash2)
-    CFG="$ROOT/basalt-qwen4-ud-q5-k-xl-256k.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k.json"
     ;;
   q5-dual|q5-dual-cache|q5-p2|q5-parallel)
-    CFG="$ROOT/basalt-qwen4-ud-q5-k-xl-256k-dual-cache.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k-dual-cache.json"
     ;;
   q5-lowram|q5-direct)
-    CFG="$ROOT/basalt-qwen4-ud-q5-k-xl-256k-lowram.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k-lowram.json"
     ;;
   iq4|256k|256k-strict|256k-fast|dflash2|dflash2-fast|dflash2-strict|fast-256k|default|mtp-256k)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-256k.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k.json"
     ;;
   256k-lossy|lossy|lossy-exp)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json"
     ;;
   256k-mtp|256k-mtp-fast|mtp-fast)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json"
     ;;
   512k|mtp-512k|agent)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-512k.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-512k.json"
     ;;
   512k-fast|fast-512k)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-512k-fast.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-512k-fast.json"
     ;;
   parallel|p2)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-parallel.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-parallel.json"
     ;;
   dual-cache|dual)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-dual-cache.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-dual-cache.json"
     ;;
   64k|mtp-64k|fast)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-64k.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-64k.json"
     ;;
   direct|lowram)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-direct.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-direct.json"
     ;;
   nomtp|no-mtp)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-nomtp.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-nomtp.json"
     ;;
   *)
     echo "Unknown mode: $MODE" >&2

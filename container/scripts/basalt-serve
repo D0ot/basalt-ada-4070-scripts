@@ -2,6 +2,7 @@
 set -euo pipefail
 
 WORKSPACE="${WORKSPACE:-/home/doot/repo/basalt-ada}"
+CFG_DIR="${CFG_DIR:-$WORKSPACE/configs}"
 BASALT_DIR="${BASALT_DIR:-$WORKSPACE/Basalt-Ada}"
 CONTAINER_DIR="${CONTAINER_DIR:-$WORKSPACE/container}"
 RUNTIME_DIR="${RUNTIME_DIR:-$CONTAINER_DIR/runtime}"
@@ -22,16 +23,20 @@ Run Basalt-Ada server inside the container:
     conv_cache, expert-profile-save, and totals files into ./container/runtime/
 
 Available modes (default: 256k):
-  256k | 256k-fast | dflash2 | default   basalt-qwen4-ud-iq4-xs-256k.json
-  256k-lossy | lossy | lossy-exp         basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json
-  256k-mtp | mtp-fast                    basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json
-  512k | mtp-512k | agent                basalt-qwen4-ud-iq4-xs-512k.json
-  512k-fast | fast-512k                  basalt-qwen4-ud-iq4-xs-512k-fast.json
-  dual-cache | dual                      basalt-qwen4-ud-iq4-xs-dual-cache.json
-  parallel | p2                          basalt-qwen4-ud-iq4-xs-parallel.json
-  64k | mtp-64k | fast                   basalt-qwen4-ud-iq4-xs-64k.json
-  direct | lowram                        basalt-qwen4-ud-iq4-xs-direct.json
-  nomtp | no-mtp                         basalt-qwen4-ud-iq4-xs-nomtp.json
+  q5 | q5-256k | q5kxl                   configs/basalt-qwen4-ud-q5-k-xl-256k.json
+  q5-dual | q5-p2 | q5-parallel          configs/basalt-qwen4-ud-q5-k-xl-256k-dual-cache.json
+  q5-lowram | q5-direct                  configs/basalt-qwen4-ud-q5-k-xl-256k-lowram.json
+  iq4 | 256k | 256k-fast | dflash2 | default
+                                         configs/basalt-qwen4-ud-iq4-xs-256k.json
+  256k-lossy | lossy | lossy-exp         configs/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json
+  256k-mtp | mtp-fast                    configs/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json
+  512k | mtp-512k | agent                configs/basalt-qwen4-ud-iq4-xs-512k.json
+  512k-fast | fast-512k                  configs/basalt-qwen4-ud-iq4-xs-512k-fast.json
+  dual-cache | dual                      configs/basalt-qwen4-ud-iq4-xs-dual-cache.json
+  parallel | p2                          configs/basalt-qwen4-ud-iq4-xs-parallel.json
+  64k | mtp-64k | fast                   configs/basalt-qwen4-ud-iq4-xs-64k.json
+  direct | lowram                        configs/basalt-qwen4-ud-iq4-xs-direct.json
+  nomtp | no-mtp                         configs/basalt-qwen4-ud-iq4-xs-nomtp.json
 
 Optional environment variables:
   HOST=0.0.0.0                           Bind address inside container
@@ -72,45 +77,61 @@ else
   shift
 fi
 
+IS_Q5=0
 case "$MODE" in
-  256k|256k-strict|256k-fast|dflash2|dflash2-fast|dflash2-strict|fast-256k|default|mtp-256k)
-    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-256k.json"
+  q5|q5-256k|q5kxl|q5-fast|q5-dflash2)
+    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k.json"
+    CANON_MODE="q5"
+    IS_Q5=1
+    ;;
+  q5-dual|q5-dual-cache|q5-p2|q5-parallel)
+    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k-dual-cache.json"
+    CANON_MODE="q5-dual"
+    IS_Q5=1
+    ;;
+  q5-lowram|q5-direct)
+    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k-lowram.json"
+    CANON_MODE="q5-lowram"
+    IS_Q5=1
+    ;;
+  iq4|256k|256k-strict|256k-fast|dflash2|dflash2-fast|dflash2-strict|fast-256k|default|mtp-256k)
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k.json"
     CANON_MODE="256k"
     ;;
   256k-lossy|lossy|lossy-exp)
-    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json"
     CANON_MODE="256k-lossy"
     ;;
   256k-mtp|256k-mtp-fast|mtp-fast)
-    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json"
     CANON_MODE="256k-mtp"
     ;;
   512k|mtp-512k|agent)
-    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-512k.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-512k.json"
     CANON_MODE="512k"
     ;;
   512k-fast|fast-512k)
-    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-512k-fast.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-512k-fast.json"
     CANON_MODE="512k-fast"
     ;;
   parallel|p2)
-    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-parallel.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-parallel.json"
     CANON_MODE="parallel"
     ;;
   dual-cache|dual)
-    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-dual-cache.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-dual-cache.json"
     CANON_MODE="dual-cache"
     ;;
   64k|mtp-64k|fast)
-    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-64k.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-64k.json"
     CANON_MODE="64k"
     ;;
   direct|lowram)
-    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-direct.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-direct.json"
     CANON_MODE="direct"
     ;;
   nomtp|no-mtp)
-    CFG="$WORKSPACE/basalt-qwen4-ud-iq4-xs-nomtp.json"
+    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-nomtp.json"
     CANON_MODE="nomtp"
     ;;
   *)
@@ -126,12 +147,17 @@ if [[ ! -f "$CFG" ]]; then
   exit 1
 fi
 
-CONV_CACHE_DIR="$RUNTIME_DIR/conv_cache"
 PROFILE_DIR="$RUNTIME_DIR/profiles"
 TOTALS_DIR="$RUNTIME_DIR/totals"
+if [[ "$IS_Q5" == "1" ]]; then
+  CONV_CACHE_DIR="$RUNTIME_DIR/conv_cache_q5"
+  PROFILE_SAVE="$PROFILE_DIR/qwen4exp-q5kxl-41x256.prof"
+else
+  CONV_CACHE_DIR="$RUNTIME_DIR/conv_cache"
+  PROFILE_SAVE="$PROFILE_DIR/qwen4exp-41x256.prof"
+fi
 mkdir -p "$CONV_CACHE_DIR" "$PROFILE_DIR" "$TOTALS_DIR" "${HOME:-$RUNTIME_DIR/home}"
 
-PROFILE_SAVE="$PROFILE_DIR/qwen4exp-41x256.prof"
 TOTALS_FILE="$TOTALS_DIR/${CANON_MODE}.totals.json"
 
 TMP_CFG=""

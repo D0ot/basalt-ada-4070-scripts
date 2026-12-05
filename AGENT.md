@@ -24,7 +24,7 @@
 | :--- | :--- |
 | `run-qwen4.sh` | 统一启动脚本（默认 `256k-fast`，支持模式切换、参数透传、`BASALT_MODEL` / `PORT` / `LOG_FILE` 覆盖） |
 | `patch/0001..0003-*.patch` | 3 份可重放 `git format-patch` 补丁（`DEC_MOE+gu2 KC=64`、`qsa_dec_attn G=8`、`dec_moe_parity sm_89/geometry`），上游升级后可在 `Basalt-Ada/` 内 `git am ../patch/*.patch` 复现 |
-| `basalt-qwen4-ud-iq4-xs-*.json` | 9 套生产预设配置（`256k-fast` / `256k` / `512k-fast` / `512k` / `dual-cache` / `parallel` / `64k` / `direct` / `nomtp`），v2 格式 |
+| `configs/basalt-qwen4-*.json` | 15 套生产预设配置（`UD-IQ4_XS` 12 套 + `UD-Q5_K_XL` 3 套），统一归档于 `configs/`，v2 格式 |
 | `Basalt-Ada/configs/iq4xs_256k_fast.json` | Iteration 3 单流综合最优档（`256K int8 + rd=0.3 + top-k=20 + .bcs`，同步覆盖 `Basalt-Ada/basalt_config.json`） |
 | `Basalt-Ada/configs/iq4xs_512k_fast.json` | Iteration 3 极速 512K 配置档（`512K k8v4 + rd=0.3 + top-k=20 + .bcs`） |
 | `Basalt-Ada/configs/iq4xs_256k_dual_cache.json` | Iteration 3 双流并发（`parallel: 2`）+ 三级 `.bcs` 缓存生产配置（对应 `./run-qwen4.sh dual-cache`） |
@@ -130,7 +130,7 @@ import sys, glob
 sys.path.insert(0, '/home/doot/repo/basalt-ada/Basalt-Ada')
 from serve.config import build_parser, check_engine_flags, engine_flags_of, model_settings
 known = engine_flags_of('/home/doot/repo/basalt-ada/Basalt-Ada/bin/basalt')
-for p in [x for x in sorted(glob.glob('/home/doot/repo/basalt-ada/basalt-qwen4-*.json') + glob.glob('/home/doot/repo/basalt-ada/Basalt-Ada/configs/*.json')) if not x.endswith('.totals.json')]:
+for p in [x for x in sorted(glob.glob('/home/doot/repo/basalt-ada/configs/basalt-qwen4-*.json') + glob.glob('/home/doot/repo/basalt-ada/Basalt-Ada/configs/*.json')) if not x.endswith('.totals.json')]:
     ap = build_parser()
     a, extra, file_eng, cli_eng = model_settings(ap, ['--config', p])[0]
     check_engine_flags(file_eng, known, p)

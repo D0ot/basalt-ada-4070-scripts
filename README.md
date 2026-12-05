@@ -34,17 +34,21 @@ curl -s http://127.0.0.1:8080/v1/status
 
 通过 `./run-qwen4.sh [MODE] [extra basalt serve args...]` 切换：
 
-| 模式别名 | 对应配置文件 | 核心配置 | 适用场景 |
+| 模式别名 | 对应配置文件（位于 `configs/`） | 核心配置 | 适用场景 |
 | :--- | :--- | :--- | :--- |
-| **`256k-fast`** / `fast-256k` / `default`（默认） | `basalt-qwen4-ud-iq4-xs-256k-fast.json` | 256K `int8` KV、`vram-reserve=450`、`rd=0.3`、`top-k=20`、6G RAM + 32G NVMe `.bcs` 缓存 | **Iteration 3 单流综合最优**：`5,192 tok/s` Prefill + `179.6 tok/s` struct + `160.9–169.7 tok/s` 11K 代码 |
-| **`256k`** / `256k-strict` / `mtp-256k` | `basalt-qwen4-ud-iq4-xs-256k.json` | 256K `int8` KV、`vram-reserve=450`、`top-k=20`、6G RAM + 32G NVMe `.bcs` 缓存（无 `rd`） | **256K 严格无损档**：全温度 100% 无损采样 + 跨重启 `.bcs` 缓存 |
-| **`512k`** / `mtp-512k` / `agent` | `basalt-qwen4-ud-iq4-xs-512k.json` | 512K `k8v4` 弹性 KV、`YaRN 2x`、`spec=8`、`ple-io=ram`、4G RAM + 32G SSD 会话缓存 | **超长上下文 Coding Agent（无损采样）**：大仓库长对话与深度代码分析 |
-| **`512k-fast`** / `fast-512k` | `basalt-qwen4-ud-iq4-xs-512k-fast.json` | 512K `k8v4`、`vram-reserve=450`、`relaxed-drafting=0.3`、`spec=8`、32G SSD 会话缓存 | **极速 512K 交互编码档**：显存常驻 5,105 专家槽（50%），采样对话解码再提速 +6%（`temp=0` 与工具调用仍 100% 精确） |
-| **`parallel`** / `p2` | `basalt-qwen4-ud-iq4-xs-parallel.json` | `parallel=2` 双并发槽位、256K `int8` KV、`spec=8`、`ple-io=ram`、RAM/SSD 会话缓存 | **多并发 Agent（无损采样）**：Claude Code / OpenCode 并行子任务 |
-| **`dual-cache`** / `dual` | `basalt-qwen4-ud-iq4-xs-dual-cache.json` | `parallel=2`、256K `int8`、`rd=0.3`、`top-k=20`、6G RAM + 32G NVMe `.bcs` 三级缓存 | **生产级双流 + 跨重启缓存**：聚合批解码 **193.6 tok/s**，跨重启 10K 上下文 **49 ms** 恢复 |
-| **`64k`** / `mtp-64k` / `fast` | `basalt-qwen4-ud-iq4-xs-64k.json` | 64K `int8` KV、`spec=8`、`ple-io=ram`、2G RAM + 16G SSD 会话缓存 | **轻量极速**：降低 KV 显存占用，留出更多专家缓存槽位 |
-| **`direct`** / `lowram` | `basalt-qwen4-ud-iq4-xs-direct.json` | 256K `int8` KV、`spec=8`、`ple-io=direct`、16G SSD 会话缓存 | **低内存 / NVMe 直读**：PLE 表不常驻内存（RAM 降至 ~19 GiB），可直接作为后续 `UD-Q6_K_XL` 模板 |
-| **`nomtp`** / `no-mtp` | `basalt-qwen4-ud-iq4-xs-nomtp.json` | 256K `int8` KV、`spec=0`、`suffix-draft=0`、`ple-io=ram` | **基准对照 / 排障**：关闭投机解码与后缀草稿 |
+| **`q5`** / `q5-256k` / `q5kxl` | `configs/basalt-qwen4-ud-q5-k-xl-256k.json` | `UD-Q5_K_XL` 256K `int8` KV、`DFlash2`、`spec=8`、`ple-io=ram`、独立 `conv_cache_q5` | **5-bit 高精度无损单流**：`266 tok/s` struct / `177.5 tok/s` 11K 代码 |
+| **`q5-lowram`** / `q5-direct` | `configs/basalt-qwen4-ud-q5-k-xl-256k-lowram.json` | 同 `q5`，`ple-io=direct`（NVMe 直读 PLE） | **5-bit 日常桌面推荐**：立省 `14.3 GiB` 内存，Prefill/Decode 近零损耗 |
+| **`q5-dual`** / `q5-p2` | `configs/basalt-qwen4-ud-q5-k-xl-256k-dual-cache.json` | `UD-Q5_K_XL` `parallel=2`、131K `int8`、`MTP`、紧致 RAM 缓存 | **5-bit 64 GB 安全双并发**：双路 `11K` 聚合 `175–177 tok/s` |
+| **`iq4`** / `256k` / `256k-fast` / `default`（默认） | `configs/basalt-qwen4-ud-iq4-xs-256k.json` | 256K `int8` KV、`DFlash2`、`vram-reserve=450`、`top-k=20`、6G RAM + 32G NVMe `.bcs` 缓存 | **UD-IQ4_XS 100% 严格无损**：`337.6 tok/s` struct / `201.5 tok/s` 11K 代码 |
+| **`256k-mtp`** / `mtp-fast` | `configs/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json` | 256K `int8` KV、`drafter=mtp`、`spec=8`、`.bcs` 缓存 | **无损 MTP 对照档** |
+| **`256k-lossy`** / `lossy-exp` | `configs/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json` | 同 `256k` + `relaxed-drafting=0.3` | **有损实验档**（仅离线跑分参考） |
+| **`512k`** / `mtp-512k` / `agent` | `configs/basalt-qwen4-ud-iq4-xs-512k.json` | 512K `k8v4` 弹性 KV、`YaRN 2x`、`spec=8`、`ple-io=ram`、4G RAM + 32G SSD 会话缓存 | **超长上下文 Coding Agent（无损）** |
+| **`512k-fast`** / `fast-512k` | `configs/basalt-qwen4-ud-iq4-xs-512k-fast.json` | 512K `k8v4`、`vram-reserve=450`、`DFlash2`、`spec=8`、32G SSD 会话缓存 | **极速 512K 交互编码档（无损）** |
+| **`parallel`** / `p2` | `configs/basalt-qwen4-ud-iq4-xs-parallel.json` | `parallel=2` 双并发槽位、256K `int8` KV、`spec=8`、`ple-io=ram` | **多并发 Agent（无损）** |
+| **`dual-cache`** / `dual` | `configs/basalt-qwen4-ud-iq4-xs-dual-cache.json` | `parallel=2`、256K `int8`、`top-k=20`、6G RAM + 32G NVMe `.bcs` 三级缓存 | **UD-IQ4_XS 双流 + 跨重启缓存（无损）** |
+| **`64k`** / `mtp-64k` / `fast` | `configs/basalt-qwen4-ud-iq4-xs-64k.json` | 64K `int8` KV、`spec=8`、`ple-io=ram`、2G RAM + 16G SSD 会话缓存 | **轻量极速** |
+| **`direct`** / `lowram` | `configs/basalt-qwen4-ud-iq4-xs-direct.json` | 256K `int8` KV、`spec=8`、`ple-io=direct`、16G SSD 会话缓存 | **UD-IQ4_XS 低内存 / NVMe 直读** |
+| **`nomtp`** / `no-mtp` | `configs/basalt-qwen4-ud-iq4-xs-nomtp.json` | 256K `int8` KV、`spec=0`、`suffix-draft=0`、`ple-io=ram` | **纯自回归基准 / 排障** |
 
 所有预设均默认开启：
 - `resident-experts: true`（非显存专家 100% 锁页常驻系统内存，零 SSD 读取）
