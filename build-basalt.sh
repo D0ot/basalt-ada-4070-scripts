@@ -107,12 +107,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     --use)
       ACTION="use"
-      VER="$(normalize_ver "${2:?--use requires a version like v7 or v8}")"
+      VER="$(normalize_ver "${2:?--use requires a version like v8 or v9}")"
       shift 2
       ;;
     --snapshot-bin)
       ACTION="snapshot"
-      VER="$(normalize_ver "${2:?--snapshot-bin requires a version like v7}")"
+      VER="$(normalize_ver "${2:?--snapshot-bin requires a version like v8}")"
       shift 2
       ;;
     --from-build)
@@ -217,7 +217,7 @@ if [[ -z "$VER" ]]; then
   if [[ -n "$ENGINE_VER" ]]; then
     VER="$ENGINE_VER"
   else
-    echo "ERROR: Basalt-Ada is on '$ENGINE_BR' (not iter/v<N>); pass explicit version (e.g. ./build-basalt.sh v8)" >&2
+    echo "ERROR: Basalt-Ada is on '$ENGINE_BR' (not iter/v<N>); pass explicit version (e.g. ./build-basalt.sh v9)" >&2
     exit 2
   fi
 fi
@@ -263,7 +263,6 @@ if [[ -d "$BIN_DIR" ]]; then
   for exe in "${SHIPPED_EXES[@]}" BUILD_INFO.txt; do
     [[ -f "$BIN_DIR/$exe" ]] && cp -fp "$BIN_DIR/$exe" "$BACKUP_DIR/$exe"
   done
-  # Seed bin/ from existing BUILD_DIR if available so Ninja incremental mtimes match
   if [[ -d "$BUILD_DIR" ]]; then
     for exe in "${SHIPPED_EXES[@]}"; do
       [[ -f "$BUILD_DIR/$exe" ]] && cp -fp "$BUILD_DIR/$exe" "$BIN_DIR/$exe"
@@ -286,12 +285,12 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
 
 # When BUILD_TESTING=ON, upstream CMakeLists.txt omits model_qwen4exp_engine on two 2560-dim-only
 # prefill_fused_*_test targets under Linux GNU ld (unresolved active_geometry()). Build shipped
-# binaries + Qwen4-35B-A3B's actual unit, MMQ prefill, and CUDA decode parity suite explicitly.
+# binaries + Qwen4-35B-A3B's unit, MMQ prefill, and CUDA decode parity suite explicitly.
 BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
 if [[ "$TESTING_FLAG" == "ON" ]]; then
   BUILD_TARGETS+=(
     draft_policy_test platform_system_test tokenizer_test prefill_mmq_kq_test
-    route_window_parity q6k_head_parity q80_vhead_parity
+    route_window_parity dec_gdn_parity hc8_parity q6k_head_parity q80_vhead_parity
     native_grouped_parity qsa_dec_attn_parity ple_q5_1_parity dec_moe_parity
   )
 fi
@@ -299,7 +298,6 @@ fi
 echo "[build-basalt] Compiling targets (${#BUILD_TARGETS[@]}) in $BUILD_DIR (-j $JOBS)"
 cmake --build "$BUILD_DIR" --target "${BUILD_TARGETS[@]}" -j "$JOBS"
 
-# Archive shipped executables directly inside Basalt-Ada/build-v<N>/
 for exe in "${SHIPPED_EXES[@]}"; do
   if [[ ! -f "$BIN_DIR/$exe" ]]; then
     echo "ERROR: Expected linked output $BIN_DIR/$exe not found" >&2

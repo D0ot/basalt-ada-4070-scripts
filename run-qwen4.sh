@@ -5,62 +5,65 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CFG_DIR="$ROOT/configs"
 BASALT_DIR="$ROOT/Basalt-Ada"
 PY="$BASALT_DIR/.venv/bin/python"
+[[ -x "$PY" ]] || PY="python3"
 
 usage() {
   cat <<'EOF'
-Usage: ./run-qwen4.sh [--build <v8|v7|build-v8|bin>] [MODE] [extra basalt serve args...]
+Usage: ./run-qwen4.sh [--build <v9|v8|build-v9|bin>] [MODE] [extra basalt serve args...]
 
-Available modes (default: 256k — 100% strict lossless):
-  q5 | q5-256k | q5kxl             [UD-Q5_K_XL] 256K int8 KV + drafter=auto (DFlash2) + spec=8 + 64 GB RAM-safe .bcs cache (100% lossless)
-  q5-dual | q5-p2 | q5-parallel    [UD-Q5_K_XL] 2 concurrent slots + 131K int8 KV + drafter=auto (MTP) + tight RAM cache (100% lossless)
-  q5-lowram | q5-direct            [UD-Q5_K_XL] 256K int8 KV + NVMe Direct I/O PLE (saves ~14.3 GiB mlock RAM, 100% lossless)
-  q5-512k | q5-agent               [UD-Q5_K_XL] 512K k8v4 elastic KV + YaRN 2x + DFlash2 + NVMe Direct I/O PLE (100% lossless)
-  iq4 | 256k | 256k-fast | dflash2 | default
-                                   [UD-IQ4_XS] 256K int8 KV + drafter=auto (DFlash2) + spec=8 + top-k 20 + 41x256 prof + .bcs cache (100% lossless)
-  256k-lossy | lossy | lossy-exp   [LOSSY EXP] Same as 256k + relaxed-drafting=0.3 (faster sampled/<think> decode; tool-calls & T=0 remain exact)
-  256k-mtp | mtp-fast              256K int8 KV + drafter=mtp + spec=8 + top-k 20 + 41x256 prof + .bcs cache (100% lossless MTP baseline)
-  512k-fast | fast-512k            512K k8v4 KV + drafter=auto (DFlash2) + spec=8 + top-k 20 + 41x256 prof + .bcs cache (100% lossless)
-  512k | mtp-512k | agent          512K k8v4 KV + YaRN 2x + spec=8 + 32 GiB disk cache (100% lossless)
-  dual-cache | dual                2 concurrent slots + 256K int8 KV + drafter=auto (MTP) + top-k 20 + 41x256 prof + .bcs cache (100% lossless)
-  parallel | p2                    2 concurrent slots + 256K int8 KV + MTP spec=8 (100% lossless)
-  64k | mtp-64k | fast             64K int8 KV + spec=8 (lightweight / max VRAM expert cache, 100% lossless)
-  direct | lowram                  256K int8 KV + NVMe Direct I/O PLE (~19 GiB RAM, template for UD-Q6_K_XL)
-  nomtp | no-mtp                   256K int8 KV + spec=0 + suffix-draft=0 (pure AR baseline / debugging)
+Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (6 JSON configs):
+
+  1. Coding Agent (UD-IQ4_XS · alias: qwen4-35b-a3b-ud-iq4_xs):
+     iq4 | code               [DEFAULT] 256K int8 KV + DFlash2 Listed + spec=8 + 4,941 VRAM slots (qwen4-iq4-256k.json)
+     iq4-512k | 512k          512K k8v4 KV + YaRN 2x + DFlash2 Listed + spec=8 for full-repo audits (qwen4-iq4-512k.json)
+
+  2. Technical Research & Deep Learning (UD-Q5_K_XL · alias: qwen4-35b-a3b-ud-q5_k_xl):
+     q5 | research            256K int8 KV + DFlash2 Listed + spec=8 + RAM PLE (qwen4-q5-256k.json)
+     q5-lowram | q5-direct    Same as q5 + `--ple-io direct` (saves ~14.3 GiB RAM alongside IDE/containers)
+     q5-512k                  512K k8v4 KV + YaRN 2x + DFlash2 Listed + NVMe Direct PLE (qwen4-q5-512k.json)
+
+  3. Daily Multi-Task Agent / Hermes Agent (parallel=2 · kv-pool=true):
+     iq4-dual | hermes | dual 2 concurrent slots up to 256K int8 KV + lossless MTP spec=8 (qwen4-iq4-dual.json)
+     q5-dual | q5-hermes      2 concurrent slots up to 256K int8 KV + lossless MTP + Direct PLE (qwen4-q5-dual.json)
+
+  4. Zero-file CLI diagnostic overlays (reuse qwen4-iq4-256k.json):
+     iq4-lowram               UD-IQ4_XS 256K + `--ple-io direct`
+     iq4-mtp                  UD-IQ4_XS 256K + `--drafter mtp` (lossless MTP comparison)
+     iq4-nomtp                UD-IQ4_XS 256K + `--spec 0 --suffix-draft 0` (pure AR baseline)
 
 Wrapper flags:
-  --build <v8|v7|build-v8|bin>     Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
+  --build <v9|v8|build-v9|bin>  Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
 
-Common override flags (passed directly to `basalt serve`, overriding JSON values):
-  --port 8081                 Bind alternate port (e.g., side-by-side with Strata on 8080)
-  --host 0.0.0.0 --api-key K  Listen on LAN (requires --api-key or --api-key-file)
-  --drafter auto|dflash2|mtp  Override speculative drafter (auto: DFlash2 for p=1, MTP for p>1)
-  --reasoning-effort high     Default effort: none|low|medium|high|xhigh|max
-  --ple-io direct|ram         Override Engram/PLE table I/O mode
-  --parallel 2                Override concurrent request slots (needs int8 KV)
-  --spec 0|8                  Override MTP verify window size
-  --idle-sleep 1800           Seconds before releasing VRAM while keeping RAM experts (0=off)
-  --request-lines             Print one summary line per request to stdout
-  --debug                     Verbose request and raw output logging
+Common CLI override flags (passed directly to `basalt serve`, overriding JSON values):
+  --port 8081                   Bind alternate port
+  --host 0.0.0.0 --api-key K    Listen on LAN (requires --api-key or --api-key-file)
+  --drafter auto|dflash2|mtp    Override speculative drafter
+  --reasoning-effort high       Default effort: none|low|medium|high|xhigh|max
+  --ple-io direct|ram           Override Engram/PLE table I/O mode
+  --temperature 0.6             Override default temperature when client omits it
+  --idle-sleep 1800             Seconds before releasing VRAM while keeping RAM experts (0=off)
+  --request-lines               Print one summary line per request to stdout
+  --debug                       Verbose request and raw output logging
 
-Optional environment variables:
-  BASALT_BUILD=v8             Same as --build v8 (selects Basalt-Ada/build-v8/basalt)
-  PORT=8081                   Shortcut for --port 8081
-  HOST=127.0.0.1              Shortcut for --host 127.0.0.1
+Environment variables:
+  BASALT_BUILD=v9               Same as --build v9
+  PORT=8081                     Shortcut for --port 8081
+  HOST=127.0.0.1                Shortcut for --host 127.0.0.1
   BASALT_MODEL=/path/to.basalt  Run the chosen preset with a different .basalt model file
-  LOG_FILE=/path/to.log       Tee stdout/stderr to a log file
+  LOG_FILE=/path/to.log         Tee stdout/stderr to a log file
 
 Examples:
   ./run-qwen4.sh
-  ./run-qwen4.sh --build v8 q5
-  ./run-qwen4.sh --build v7 iq4 --port 8081 --request-lines
-  ./run-qwen4.sh q5-dual --request-lines
-  BASALT_BUILD=v8 ./run-qwen4.sh 256k
+  ./run-qwen4.sh q5
+  ./run-qwen4.sh q5-lowram --request-lines
+  ./run-qwen4.sh hermes --port 8081
+  ./run-qwen4.sh --build v8 iq4 --port 8081
 EOF
 }
 
 BUILD_SEL="${BASALT_BUILD:-}"
 if [[ "${1:-}" == "--build" ]]; then
-  BUILD_SEL="${2:?--build requires a version or directory (e.g. v8, v7, bin)}"
+  BUILD_SEL="${2:?--build requires a version or directory (e.g. v9, v8, bin)}"
   shift 2
 elif [[ "${1:-}" == --build=* ]]; then
   BUILD_SEL="${1#--build=}"
@@ -102,60 +105,52 @@ BIN_DIR="$(resolve_bin_dir "$BUILD_SEL")"
 BIN="$BIN_DIR/basalt"
 if [[ ! -x "$BIN" ]]; then
   echo "ERROR: Engine binary not found or not executable: $BIN" >&2
-  echo "       Run './build-basalt.sh ${BUILD_SEL:-v8}' first or check './build-basalt.sh --list'." >&2
+  echo "       Run './build-basalt.sh ${BUILD_SEL:-v9}' first or check './build-basalt.sh --list'." >&2
   exit 1
 fi
 
-# Default: 256K 100% lossless preset (if no args or first arg starts with '-')
 if [[ $# -eq 0 || "${1:-}" == -* ]]; then
-  MODE="256k"
+  MODE="iq4"
 else
   MODE="$1"
   shift
 fi
 
+MODE_OVERRIDES=()
 case "$MODE" in
-  q5|q5-256k|q5kxl|q5-fast|q5-dflash2)
-    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k.json"
+  iq4|code|iq4-256k)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"
     ;;
-  q5-dual|q5-dual-cache|q5-p2|q5-parallel)
-    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k-dual-cache.json"
+  iq4-512k|512k)
+    CFG="$CFG_DIR/qwen4-iq4-512k.json"
+    ;;
+  iq4-dual|hermes|dual)
+    CFG="$CFG_DIR/qwen4-iq4-dual.json"
+    ;;
+  q5|research|q5-256k)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"
     ;;
   q5-lowram|q5-direct)
-    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k-lowram.json"
+    CFG="$CFG_DIR/qwen4-q5-256k.json"
+    MODE_OVERRIDES+=(--ple-io direct)
     ;;
-  q5-512k|q5-agent)
-    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-512k.json"
+  q5-512k)
+    CFG="$CFG_DIR/qwen4-q5-512k.json"
     ;;
-  iq4|256k|256k-strict|256k-fast|dflash2|dflash2-fast|dflash2-strict|fast-256k|default|mtp-256k)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k.json"
+  q5-dual|q5-hermes)
+    CFG="$CFG_DIR/qwen4-q5-dual.json"
     ;;
-  256k-lossy|lossy|lossy-exp)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json"
+  iq4-lowram|iq4-direct)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"
+    MODE_OVERRIDES+=(--ple-io direct)
     ;;
-  256k-mtp|256k-mtp-fast|mtp-fast)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json"
+  iq4-mtp)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"
+    MODE_OVERRIDES+=(--drafter mtp)
     ;;
-  512k|mtp-512k|agent)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-512k.json"
-    ;;
-  512k-fast|fast-512k)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-512k-fast.json"
-    ;;
-  parallel|p2)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-parallel.json"
-    ;;
-  dual-cache|dual)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-dual-cache.json"
-    ;;
-  64k|mtp-64k|fast)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-64k.json"
-    ;;
-  direct|lowram)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-direct.json"
-    ;;
-  nomtp|no-mtp)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-nomtp.json"
+  iq4-nomtp)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"
+    MODE_OVERRIDES+=(--spec 0 --suffix-draft 0)
     ;;
   *)
     echo "Unknown mode: $MODE" >&2
@@ -170,7 +165,7 @@ if [[ ! -f "$CFG" ]]; then
   exit 1
 fi
 
-EXTRA_ARGS=()
+EXTRA_ARGS=("${MODE_OVERRIDES[@]}")
 [[ -n "${HOST:-}" ]] && EXTRA_ARGS+=(--host "$HOST")
 [[ -n "${PORT:-}" ]] && EXTRA_ARGS+=(--port "$PORT")
 
@@ -202,7 +197,7 @@ PYEOF
   CFG="$TMP_CFG"
 fi
 
-echo "[run-qwen4] mode=$MODE build=$(basename "$BIN_DIR") bin=$BIN config=$CFG" >&2
+echo "[run-qwen4] mode=$MODE build=$(basename "$BIN_DIR") bin=$BIN config=$CFG ${MODE_OVERRIDES[*]:+overrides=(${MODE_OVERRIDES[*]})}" >&2
 
 if [[ -n "${LOG_FILE:-}" ]]; then
   mkdir -p "$(dirname "$LOG_FILE")"

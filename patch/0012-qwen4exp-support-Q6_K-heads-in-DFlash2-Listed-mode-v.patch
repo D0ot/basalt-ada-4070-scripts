@@ -1,7 +1,7 @@
 From f530d79f170c9625016dba966b5949f79fdd4acb Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 19:48:10 +0000
-Subject: [PATCH 12/12] qwen4exp: support Q6_K heads in DFlash2 Listed mode via
+Subject: [PATCH 12/14] qwen4exp: support Q6_K heads in DFlash2 Listed mode via
  q6k_head_mmvq_rows_multi
 
 ---
@@ -13,7 +13,7 @@ Subject: [PATCH 12/12] qwen4exp: support Q6_K heads in DFlash2 Listed mode via
  5 files changed, 188 insertions(+), 14 deletions(-)
 
 diff --git a/include/basalt/models/qwen4exp/kernels/q6k_head.hpp b/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
-index c090141..f467013 100644
+index c0901416..f4670136 100644
 --- a/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
 +++ b/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
 @@ -12,6 +12,10 @@ namespace basalt::kernels {
@@ -28,7 +28,7 @@ index c090141..f467013 100644
  /// One column: the logits as above, and in the same launch the first row of the largest logit (through `map` when
  /// non-null; rows with a negative id are skipped, their logits set to -inf) and its softmax probability over the
 diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
-index b7e8ac3..f398ee3 100644
+index b7e8ac31..f398ee32 100644
 --- a/src/models/qwen4exp/decode/dflash2.cpp
 +++ b/src/models/qwen4exp/decode/dflash2.cpp
 @@ -426,10 +426,11 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
@@ -71,7 +71,7 @@ index b7e8ac3..f398ee3 100644
          }
      } else {
 diff --git a/src/models/qwen4exp/kernels/q6k_head.cu b/src/models/qwen4exp/kernels/q6k_head.cu
-index 34d6e62..0b98ec5 100644
+index 34d6e623..0b98ec51 100644
 --- a/src/models/qwen4exp/kernels/q6k_head.cu
 +++ b/src/models/qwen4exp/kernels/q6k_head.cu
 @@ -293,6 +293,119 @@ void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s
@@ -217,7 +217,7 @@ index 34d6e62..0b98ec5 100644
      if (!q6k_head_supported(n_in, ncols) || n_out <= 0 || !weights || !x_q8_1 || !y) {
          basalt::log::error("basalt", "q6k_head_mmvq: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
 diff --git a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
-index d58a4e7..b752310 100644
+index d58a4e7e..b752310e 100644
 --- a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
 +++ b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
 @@ -497,6 +497,45 @@ int run_width(int n_in, int rows, int iters) {
@@ -267,7 +267,7 @@ index d58a4e7..b752310 100644
              cudaFree(p);
      }
 diff --git a/tests/models/qwen4exp/kernels/route_window_parity.cpp b/tests/models/qwen4exp/kernels/route_window_parity.cpp
-index 2d18e05..7c27f33 100644
+index 2d18e054..7c27f332 100644
 --- a/tests/models/qwen4exp/kernels/route_window_parity.cpp
 +++ b/tests/models/qwen4exp/kernels/route_window_parity.cpp
 @@ -136,8 +136,7 @@ int main() {

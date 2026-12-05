@@ -1,7 +1,7 @@
 From c3b1bff65a599cc765722a9f756af89c751f48bc Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 19:48:10 +0000
-Subject: [PATCH 11/12] qwen4exp: order DFlash2 stream behind async commit
+Subject: [PATCH 11/14] qwen4exp: order DFlash2 stream behind async commit
  graph while preserving host overlap
 
 ---
@@ -12,7 +12,7 @@ Subject: [PATCH 11/12] qwen4exp: order DFlash2 stream behind async commit
  4 files changed, 32 insertions(+), 3 deletions(-)
 
 diff --git a/include/basalt/models/qwen4exp/decode/verify.hpp b/include/basalt/models/qwen4exp/decode/verify.hpp
-index 4881cd2..d5487cd 100644
+index 4881cd23..d5487cd9 100644
 --- a/include/basalt/models/qwen4exp/decode/verify.hpp
 +++ b/include/basalt/models/qwen4exp/decode/verify.hpp
 @@ -335,6 +335,9 @@ public:
@@ -26,7 +26,7 @@ index 4881cd2..d5487cd 100644
      /// address (its graphs are keyed by it).  Back to init's session: bind_session(&ss).  No copy of any state; a
      /// session's graphs are captured on its first use, or ahead of it by warm_session.
 diff --git a/src/models/qwen4exp/decode/verify/commit.cpp b/src/models/qwen4exp/decode/verify/commit.cpp
-index 7429b27..ae4691e 100644
+index 7429b27c..ae4691e2 100644
 --- a/src/models/qwen4exp/decode/verify/commit.cpp
 +++ b/src/models/qwen4exp/decode/verify/commit.cpp
 @@ -93,6 +93,13 @@ void Verifier::order_after_commit(bool solo) {
@@ -44,7 +44,7 @@ index 7429b27..ae4691e 100644
  // blocks that claim them one at a time (the next window's finisher claims what is left).
  bool Verifier::capture_commit(std::string& err) {
 diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
-index 4fee715..0a4255b 100644
+index 4fee715d..0a4255b9 100644
 --- a/src/models/qwen4exp/serve/qfn_decode.cpp
 +++ b/src/models/qwen4exp/serve/qfn_decode.cpp
 @@ -448,8 +448,16 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx,
@@ -66,7 +66,7 @@ index 4fee715..0a4255b 100644
                        runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
                                                      runtime_.main_stream, runtime_.err,
 diff --git a/src/models/qwen4exp/serve/qfn_request.hpp b/src/models/qwen4exp/serve/qfn_request.hpp
-index 3fa94d8..7b66ea5 100644
+index 3fa94d8d..7b66ea50 100644
 --- a/src/models/qwen4exp/serve/qfn_request.hpp
 +++ b/src/models/qwen4exp/serve/qfn_request.hpp
 @@ -68,8 +68,17 @@ public:

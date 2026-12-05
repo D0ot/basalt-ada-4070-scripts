@@ -1,7 +1,7 @@
 From a9cb99455c7fbd2137f3aa47838a9f87a4705dad Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 19:48:10 +0000
-Subject: [PATCH 10/12] qwen4exp: replace single-CTA verify router with 256-CTA
+Subject: [PATCH 10/14] qwen4exp: replace single-CTA verify router with 256-CTA
  weight-shared BF16 router
 
 ---
@@ -11,7 +11,7 @@ Subject: [PATCH 10/12] qwen4exp: replace single-CTA verify router with 256-CTA
  3 files changed, 219 insertions(+), 95 deletions(-)
 
 diff --git a/include/basalt/models/qwen4exp/kernels/native_router.hpp b/include/basalt/models/qwen4exp/kernels/native_router.hpp
-index 7421cc9..2567942 100644
+index 7421cc97..25679427 100644
 --- a/include/basalt/models/qwen4exp/kernels/native_router.hpp
 +++ b/include/basalt/models/qwen4exp/kernels/native_router.hpp
 @@ -23,9 +23,9 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
@@ -28,7 +28,7 @@ index 7421cc9..2567942 100644
                                        int32_t* ids, float* weights, int n_tok, void* stream);
  }
 diff --git a/src/models/qwen4exp/kernels/native_router.cu b/src/models/qwen4exp/kernels/native_router.cu
-index 67ea7e3..6ecd222 100644
+index 67ea7e35..6ecd222a 100644
 --- a/src/models/qwen4exp/kernels/native_router.cu
 +++ b/src/models/qwen4exp/kernels/native_router.cu
 @@ -247,118 +247,102 @@ void route_prior_top10(const float* logits, const ResidentTabs& held, float lamb
@@ -227,7 +227,7 @@ index 67ea7e3..6ecd222 100644
      if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
  }
 diff --git a/tests/models/qwen4exp/kernels/route_window_parity.cpp b/tests/models/qwen4exp/kernels/route_window_parity.cpp
-index cd5a78e..2d18e05 100644
+index cd5a78ee..2d18e054 100644
 --- a/tests/models/qwen4exp/kernels/route_window_parity.cpp
 +++ b/tests/models/qwen4exp/kernels/route_window_parity.cpp
 @@ -6,6 +6,7 @@

@@ -1,7 +1,7 @@
 From 3d2d653bc77814fd4c21b63d1ef462a36c5a4539 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 23:25:56 +0800
-Subject: [PATCH 09/12] qwen4exp: support q80p bit-plane heads in DFlash2
+Subject: [PATCH 09/14] qwen4exp: support q80p bit-plane heads in DFlash2
  Listed mode and note all accepted tokens
 
 ---
@@ -14,7 +14,7 @@ Subject: [PATCH 09/12] qwen4exp: support q80p bit-plane heads in DFlash2
  6 files changed, 145 insertions(+), 4 deletions(-)
 
 diff --git a/include/basalt/models/qwen4exp/decode/dflash2.hpp b/include/basalt/models/qwen4exp/decode/dflash2.hpp
-index 2c51172..738f464 100644
+index 2c511727..738f464c 100644
 --- a/include/basalt/models/qwen4exp/decode/dflash2.hpp
 +++ b/include/basalt/models/qwen4exp/decode/dflash2.hpp
 @@ -38,6 +38,7 @@ public:
@@ -26,7 +26,7 @@ index 2c51172..738f464 100644
      bool loaded() const { return loaded_; }
      int block_size() const { return block_size_; }
 diff --git a/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp b/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
-index f0f4918..510b646 100644
+index f0f49184..510b6467 100644
 --- a/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
 +++ b/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
 @@ -28,6 +28,10 @@ void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int
@@ -41,7 +41,7 @@ index f0f4918..510b646 100644
  /// The two-stage head over 1..8 columns.  `k` (device): the exact list's length, 1..64; 0 runs every row exactly.
  /// `scratch`: q80p_vhead_scratch_bytes(), zeroed once before first use (each call leaves it zeroed).
 diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
-index 429e707..b7e8ac3 100644
+index 429e7070..b7e8ac31 100644
 --- a/src/models/qwen4exp/decode/dflash2.cpp
 +++ b/src/models/qwen4exp/decode/dflash2.cpp
 @@ -4,6 +4,7 @@
@@ -92,7 +92,7 @@ index 429e707..b7e8ac3 100644
          }
      } else {
 diff --git a/src/models/qwen4exp/kernels/q80_vhead.cu b/src/models/qwen4exp/kernels/q80_vhead.cu
-index faa54a2..b445400 100644
+index faa54a20..b4454006 100644
 --- a/src/models/qwen4exp/kernels/q80_vhead.cu
 +++ b/src/models/qwen4exp/kernels/q80_vhead.cu
 @@ -305,6 +305,50 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_rows_kernel(const uint8_t* __
@@ -203,7 +203,7 @@ index faa54a2..b445400 100644
  
  void q80p_vhead(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, const int* k,
 diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
-index 6e28381..4fee715 100644
+index 6e283817..4fee715d 100644
 --- a/src/models/qwen4exp/serve/qfn_decode.cpp
 +++ b/src/models/qwen4exp/serve/qfn_decode.cpp
 @@ -448,6 +448,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx,
@@ -215,7 +215,7 @@ index 6e28381..4fee715 100644
              drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
                        runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
 diff --git a/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp b/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
-index 626f87c..8bbb4c7 100644
+index 626f87ca..8bbb4c72 100644
 --- a/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
 +++ b/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
 @@ -210,6 +210,38 @@ static int run_width(int kNin, int rows, int iters) {

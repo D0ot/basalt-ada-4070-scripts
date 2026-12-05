@@ -1,7 +1,7 @@
 From a0e3b54c6a7a0afe7074e2ed8301898e099a1709 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 13:41:06 +0800
-Subject: [PATCH 03/12] tests: fix dec_moe_parity linking, sm_89 TMA guard, and
+Subject: [PATCH 03/14] tests: fix dec_moe_parity linking, sm_89 TMA guard, and
  GGUF geometry
 
 Enable running dec_moe_parity end-to-end on real Qwen4-35B-A3B GGUF
@@ -27,7 +27,7 @@ Verification (RTX 4070 sm_89, CUDA 13.2.51, gcc-15):
  2 files changed, 16 insertions(+), 4 deletions(-)
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e04ae60..635c44a 100644
+index e04ae60a..635c44af 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -2192,7 +2192,7 @@ if(BUILD_TESTING)
@@ -40,7 +40,7 @@ index e04ae60..635c44a 100644
    basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
    endif()
 diff --git a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
-index 7c5fd1e..f7726b4 100644
+index 7c5fd1e4..f7726b4d 100644
 --- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
 +++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
 @@ -51,7 +51,8 @@ namespace K = basalt::kernels;
