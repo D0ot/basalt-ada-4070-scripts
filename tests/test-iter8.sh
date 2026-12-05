@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # Self-contained, deterministic Iteration 8 verification & A/B benchmark runner.
-# Produces identical results whether invoked manually by the user or by a local agent.
+# Uses fixed seeds (--seed 42) and fixed prompts so manual or agent runs execute the same workload.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "$(basename "$SCRIPT_DIR")" == "tests" ]]; then
+  ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+else
+  ROOT="$SCRIPT_DIR"
+fi
 BASALT_DIR="$ROOT/Basalt-Ada"
 PY="$BASALT_DIR/.venv/bin/python"
 [[ -x "$PY" ]] || PY="python3"
@@ -15,6 +20,7 @@ Q5_GGUF="${Q5_GGUF:-/mnt/storage/doot/models/unsloth/Qwen4-35B-A3B-UD-Q5_K_XL-00
 
 REPS=2
 SEED=42
+RUNNER="${RUNNER:-manual}"
 TEST_PORT="${TEST_PORT:-18089}"
 ONLY_MODEL="all"      # all | iq4 | q5
 SKIP_V7=0
@@ -22,15 +28,16 @@ SKIP_PARITY=0
 SKIP_BENCH=0
 SKIP_HTTP=0
 QUICK=0
+REPARSE_DIR=""
 OUT_MD="$ROOT/docs/basalt_ada_test_results_iteration8.md"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/tmp/basalt-iter8-results-$STAMP"
 
 usage() {
   cat <<'EOF'
-Usage: ./test-iter8.sh [options]
+Usage: ./tests/test-iter8.sh [options]
 
-Self-contained Iteration 8 test & A/B benchmark suite (human- & agent-agnostic).
+Self-contained Iteration 8 test & A/B benchmark suite.
 Runs deterministic unit/CUDA parity gates, seeded basalt-bench (-o json --seed 42),
 and real ~11K-context HTTP <think>+C++20 benchmarks across build-v7 and build-v8,
 then writes a complete Markdown report to docs/basalt_ada_test_results_iteration8.md.
@@ -38,20 +45,16 @@ then writes a complete Markdown report to docs/basalt_ada_test_results_iteration
 Options:
   --quick             Fast pass (-r 1 for basalt-bench, T=0.6 only for HTTP test)
   -r, --reps <N>      basalt-bench repetitions per run (default: 2; 1st=cold, 2nd=warm)
+  --runner <WHO>      Record who invoked this single run: manual (default) or agent
   --only <iq4|q5>     Benchmark only UD-IQ4_XS or only UD-Q5_K_XL (default: both)
   --skip-v7           Run only build-v8 (skip build-v7 baseline runs)
   --skip-parity       Skip Stage 1 unit & CUDA parity gates
   --skip-bench        Skip Stage 2 basalt-bench suite
   --skip-http         Skip Stage 3 live HTTP <think>+C++20 suite
+  --reparse <DIR>     Re-generate Markdown report from an existing /tmp/basalt-iter8-results-* dir
   --port <PORT>       Temporary local port for Stage 3 HTTP server (default: 18089)
   --out <FILE.md>     Output Markdown report path (default: docs/basalt_ada_test_results_iteration8.md)
   -h, --help          Show this help
-
-Examples:
-  ./test-iter8.sh                    # Full v7 vs v8 suite + Markdown report
-  ./test-iter8.sh --quick            # Quick end-to-end check (~8-10 min)
-  ./test-iter8.sh --only iq4         # Only UD-IQ4_XS v7 vs v8 (Whole & Listed)
-  ./test-iter8.sh --skip-v7 --quick  # Only verify build-v8 quickly
 EOF
 }
 
@@ -60,11 +63,13 @@ while [[ $# -gt 0 ]]; do
     -h|--help) usage; exit 0 ;;
     --quick) QUICK=1; REPS=1; shift ;;
     -r|--reps) REPS="${2:?--reps requires an integer}"; shift 2 ;;
+    --runner) RUNNER="${2:?--runner requires manual or agent}"; shift 2 ;;
     --only) ONLY_MODEL="${2:?--only requires iq4 or q5}"; shift 2 ;;
     --skip-v7) SKIP_V7=1; shift ;;
     --skip-parity) SKIP_PARITY=1; shift ;;
     --skip-bench) SKIP_BENCH=1; shift ;;
     --skip-http) SKIP_HTTP=1; shift ;;
+    --reparse) REPARSE_DIR="${2:?--reparse requires an existing workdir}"; shift 2 ;;
     --port) TEST_PORT="${2:?--port requires a port number}"; shift 2 ;;
     --out) OUT_MD="${2:?--out requires a path}"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -72,7 +77,202 @@ while [[ $# -gt 0 ]]; do
 done
 
 export LD_LIBRARY_PATH="/opt/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-mkdir -p "$WORK_DIR" "$(dirname "$OUT_MD")"
+mkdir -p "$(dirname "$OUT_MD")"
+
+synthesize_report() {
+  local src_dir="$1"
+  local dst_md="$2"
+  local runner_tag="$3"
+  "$PY" - "$src_dir" "$dst_md" "$runner_tag" <<'PYEOF'
+import json, re, sys
+from pathlib import Path
+
+work = Path(sys.argv[1])
+out_md = Path(sys.argv[2])
+runner_override = sys.argv[3]
+
+env = {}
+if (work / "env_info.txt").exists():
+    for line in (work / "env_info.txt").read_text(encoding="utf-8").splitlines():
+        if "=" in line and not line.startswith("zram:"):
+            k, v = line.split("=", 1)
+            env[k] = v
+
+runner = env.get("runner") or runner_override or "manual"
+
+lines = []
+lines.append("# Basalt-Ada Iteration 8 自动化测试与 A/B 对标结果报告")
+lines.append("")
+lines.append(f"- **生成时间**：`{env.get('timestamp', '')}`")
+lines.append(f"- **本次运行记录**：单次实测（触发主体：`{runner}`，固定随机种子 `seed=42`，全程 `relaxed-drafting = 0.0` 严格无损）")
+lines.append(f"- **双仓分支与提交**：scripts `{env.get('scripts_branch', '')}@{env.get('scripts_head', '')}` | Basalt-Ada `{env.get('engine_branch', '')}@{env.get('engine_head', '')}`")
+lines.append(f"- **GPU / 系统基线**：`{env.get('gpu_csv', '')}` | `{env.get('uname', '')}` | `ulimit -l = {env.get('ulimit_l', '')}`")
+lines.append(f"- **原始日志与 JSON 归档目录**：`{work}`")
+lines.append("")
+
+# 1. Parity section
+parity_tsv = work / "parity_results.tsv"
+if parity_tsv.exists() and parity_tsv.stat().st_size > 0:
+    lines.append("## 1. 单元测试与 CUDA 算子 Parity 门禁（`build-v8`）")
+    lines.append("")
+    lines.append("| 测试目标 | 退出码 | 耗时 | 末尾输出摘要 |")
+    lines.append("| :--- | :---: | ---: | :--- |")
+    for row in parity_tsv.read_text(encoding="utf-8").splitlines():
+        name, rc, dur, summary = (row.split("\t") + ["", "", "", ""])[:4]
+        status = "**PASS (`0`)**" if rc == "0" else f"**FAIL (`{rc}`)**"
+        lines.append(f"| `{name}` | {status} | {dur} | `{summary}` |")
+    lines.append("")
+
+    rw_log = work / "parity_route_window_parity.log"
+    if rw_log.exists():
+        rw_txt = rw_log.read_text(encoding="utf-8", errors="replace")
+        benches = re.findall(
+            r"cold-40L bench T=(\d+): fused_router ([\d.]+) ms/40L \(([\d.]+) us/L\) \| mmvf\+top8 ([\d.]+) ms/40L \(([\d.]+) us/L\)",
+            rw_txt
+        )
+        if benches:
+            lines.append("### `route_window_parity` 40 层冷 L2 微基准（`40 x 1 MiB > 32 MiB L2`）")
+            lines.append("")
+            lines.append("| 窗口宽度 `T` | 新版 256-CTA `fused_router` (ms / 40L) | 单层耗时 (us / L) | 参考 `mmvf + top8` (ms / 40L) |")
+            lines.append("| :---: | ---: | ---: | ---: |")
+            for t, ms_f, us_f, ms_m, _ in benches:
+                lines.append(f"| `T={t}` | **{ms_f} ms** | {us_f} us | {ms_m} ms |")
+            lines.append("")
+
+# 2. basalt-bench section
+bench_tsv = work / "bench_runs.tsv"
+window_tables = []
+if bench_tsv.exists() and bench_tsv.stat().st_size > 0:
+    lines.append("## 2. 标准 `basalt-bench` 严格无损 A/B 对标（`seed=42, rd=0.0`）")
+    lines.append("")
+    lines.append("| 实验组 | `DFlash2` 草稿头与槽位 | `pp2048` (tok/s) | `pp16384` (tok/s) | `tg conv` (tok/s · acc% · dl) | `tg struct` (tok/s · acc% · dl) | `tg prose` (tok/s · acc% · dl) | Lossy 标志 |")
+    lines.append("| :--- | :--- | ---: | ---: | :--- | :--- | :--- | :---: |")
+
+    for row in bench_tsv.read_text(encoding="utf-8").splitlines():
+        tag, label, jpath, ldir = row.split("\t")
+        data = json.loads(Path(jpath).read_text(encoding="utf-8"))
+        lossy = data.get("lossy") or []
+        lossy_str = "`none`" if not lossy else f"`{','.join(lossy)}`"
+
+        head_info = "—"
+        for lg in sorted(Path(ldir).glob("*")):
+            if lg.is_file():
+                txt = lg.read_text(encoding="utf-8", errors="replace")
+                mh = re.search(r"basalt dflash2: draft head:\s*(\w+)", txt)
+                mdf = re.search(r"basalt (?:dflash2|verify):", txt)
+                ms = re.search(r"expert cache\s+(\d+)\s+slots", txt)
+                if mh or mdf or ms:
+                    hmode = mh.group(1) if mh else ("whole" if mdf else "—")
+                    head_info = f"`{hmode}` / `{ms.group(1) if ms else '?'} slots`"
+                    break
+
+        s_map = {item["test"]: item for item in data.get("summary", [])}
+        warm_map = {}
+        for r in data.get("results", []):
+            warm_map[r["test"]] = r
+
+        def fmt_pp(k):
+            it = s_map.get(k)
+            if not it:
+                return "—"
+            w = warm_map.get(k, {}).get("engine_tok_s")
+            mean_v = it.get("tok_s_mean", 0)
+            if w and data.get("repetitions", 1) > 1:
+                return f"**{mean_v:.0f}** (热 `{w:.0f}`)"
+            return f"**{mean_v:.0f}**"
+
+        def fmt_tg(k):
+            it = s_map.get(k)
+            if not it:
+                return "—"
+            w = warm_map.get(k, {}).get("tok_s")
+            mean_v = it.get("tok_s_mean", 0)
+            acc = it.get("accept_pct_mean", 0)
+            dl = it.get("draft_len_mean", 0)
+            if w and data.get("repetitions", 1) > 1:
+                return f"**{mean_v:.1f}** (热 `{w:.1f}`) · {acc:.1f}% · {dl:.2f}"
+            return f"**{mean_v:.1f}** · {acc:.1f}% · {dl:.2f}"
+
+        lines.append(
+            f"| **{label}** | {head_info} | {fmt_pp('pp2048')} | {fmt_pp('pp16384')} | "
+            f"{fmt_tg('tg conv')} | {fmt_tg('tg struct')} | {fmt_tg('tg prose')} | {lossy_str} |"
+        )
+
+        for tname in ("tg conv", "tg struct"):
+            wr = warm_map.get(tname, {})
+            vbt = wr.get("verify_ms_by_t") or {}
+            if vbt:
+                window_tables.append((label, tname, wr.get("ms_per_window"), vbt))
+
+    lines.append("")
+
+    if window_tables:
+        lines.append("### 单窗验证耗时按窗口宽度 `T` 分解（`verify_ms_by_t` 热态中位数）")
+        lines.append("")
+        lines.append("| 实验组 | 场景 | 总均 `ms/win` | `T=1` | `T=2` | `T=3` | `T=4` | `T=6` | `T=8` |")
+        lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for label, tname, mspw, vbt in window_tables:
+            def g(k):
+                val = vbt.get(str(k))
+                return f"{val:.2f}" if val is not None else "—"
+            mspw_s = f"{mspw:.2f} ms" if mspw else "—"
+            lines.append(f"| **{label}** | `{tname}` | {mspw_s} | {g(1)} | {g(2)} | {g(3)} | {g(4)} | {g(6)} | {g(8)} |")
+        lines.append("")
+
+# 3. HTTP real ~11K <think>+C++20 section
+http_jsonl = work / "http_results.jsonl"
+if http_jsonl.exists() and http_jsonl.stat().st_size > 0:
+    lines.append("## 3. 真实 ~11K 上下文英文 `<think>` + C++20 服务态 A/B 实测（`max_tokens=1536, seed=42`）")
+    lines.append("")
+    lines.append("| 实验组 | 温度 `T` | 槽位与草稿头 | Prompt / TTFT | 解码吞吐 (引擎 / SSE端到端) | `acc%` · `dl` · `hit%` | 罕见标识符命中 | 宿主机余量 `MemAvailable` |")
+    lines.append("| :--- | :---: | :--- | :--- | ---: | :--- | :---: | ---: |")
+    for raw in http_jsonl.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        r = json.loads(raw)
+        dh = r.get("draft_head", "")
+        head_short = "listed" if "listed" in dh else ("whole" if dh else "—")
+        vslots = r.get("vram_slots") or "—"
+        slot_s = f"`{vslots}` (`{head_short}`)" if vslots != "—" else "—"
+        ptok = r.get("prompt_tokens")
+        ptps = r.get("prefill_tps")
+        if ptok and ptps:
+            pp_s = f"`{ptok}` tok (`{ptps:.0f}` tok/s, TTFT `{r.get('ttft_s', 0):.2f}s`)"
+        elif ptok:
+            pp_s = f"`{ptok}` tok (TTFT `{r.get('ttft_s', 0):.2f}s`)"
+        else:
+            pp_s = f"TTFT `{r.get('ttft_s', 0):.2f}s`"
+        etps = r.get("engine_tps") or 0.0
+        wtps = r.get("wall_tps") or 0.0
+        tps_s = f"**{etps:.1f}** / `{wtps:.1f} tok/s`" if etps > 0 else f"**{wtps:.1f} tok/s** (SSE)"
+        if r.get("offered"):
+            adh_s = f"{r.get('accept_pct', 0):.1f}% · {r.get('draft_len', 0):.2f} · {r.get('hit_pct') or 0:.1f}%"
+        else:
+            adh_s = "—"
+        rare_s = "YES" if r.get("rare_ident_echoed") else "—"
+        lines.append(
+            f"| **{r['label']}** | `{r['temperature']:.1f}` | {slot_s} | {pp_s} | {tps_s} | {adh_s} | {rare_s} | `{r.get('mem_avail_gib', 0):.2f} GiB` |"
+        )
+    lines.append("")
+
+out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+print("\n" + "=" * 72)
+print(f"[Report] Markdown report written to: {out_md}")
+print("=" * 72 + "\n")
+print("\n".join(lines))
+PYEOF
+}
+
+if [[ -n "$REPARSE_DIR" ]]; then
+  if [[ ! -d "$REPARSE_DIR" ]]; then
+    echo "ERROR: --reparse directory does not exist: $REPARSE_DIR" >&2
+    exit 1
+  fi
+  synthesize_report "$REPARSE_DIR" "$OUT_MD" "$RUNNER"
+  exit 0
+fi
+
+mkdir -p "$WORK_DIR"
 
 ACTIVE_SRV_PID=""
 cleanup() {
@@ -104,7 +304,7 @@ echo "=================================================================="
 echo " Basalt-Ada Iteration 8 Deterministic Test Suite"
 echo " Workdir : $WORK_DIR"
 echo " Report  : $OUT_MD"
-echo " Mode    : model=$ONLY_MODEL reps=$REPS quick=$QUICK skip_v7=$SKIP_V7"
+echo " Mode    : runner=$RUNNER model=$ONLY_MODEL reps=$REPS quick=$QUICK skip_v7=$SKIP_V7"
 echo "=================================================================="
 
 # ------------------------------------------------------------------------------
@@ -128,6 +328,7 @@ fi
 
 {
   echo "timestamp=$(date -Is)"
+  echo "runner=$RUNNER"
   echo "uname=$(uname -srm)"
   echo "ulimit_l=$(ulimit -l)"
   echo "scripts_head=$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
@@ -142,7 +343,6 @@ fi
 [[ -f "$V7_DIR/BUILD_INFO.txt" ]] && cp "$V7_DIR/BUILD_INFO.txt" "$WORK_DIR/build_v7_info.txt"
 [[ -f "$V8_DIR/BUILD_INFO.txt" ]] && cp "$V8_DIR/BUILD_INFO.txt" "$WORK_DIR/build_v8_info.txt"
 
-# Offline config validation
 "$PY" - "$BASALT_DIR" "$V8_DIR/basalt" "$ROOT/configs" > "$WORK_DIR/config_check.txt" 2>&1 <<'PYEOF'
 import glob, os, sys
 basalt_dir, bin_path, cfg_dir = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -282,7 +482,7 @@ run_http_suite_for_server() {
 
   wait_vram_free 11000
   echo "[Stage 3] Starting server: build=$build_ver mode=$mode port=$TEST_PORT..."
-  "$ROOT/run-qwen4.sh" --build "$build_ver" "$mode" --port "$TEST_PORT" --idle-sleep 0 > "$srv_log" 2>&1 &
+  "$ROOT/run-qwen4.sh" --build "$build_ver" "$mode" --port "$TEST_PORT" --request-lines --idle-sleep 0 > "$srv_log" 2>&1 &
   ACTIVE_SRV_PID=$!
 
   local ready=0
@@ -310,7 +510,7 @@ run_http_suite_for_server() {
   for temp in "${temps[@]}"; do
     echo "[Stage 3] Sending ~11K <think>+C++20 request ($label_prefix, temp=$temp, seed=$SEED)..."
     "$PY" - "$TEST_PORT" "$temp" "$SEED" "$srv_log" "$label_prefix" "$build_ver" "$mode" >> "$HTTP_JSONL" <<'PYEOF'
-import json, re, subprocess, sys, time, urllib.request
+import json, os, re, sys, time, urllib.request
 
 port, temp, seed, srv_log, label, build_ver, mode = (
     int(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3]),
@@ -320,7 +520,6 @@ port, temp, seed, srv_log, label, build_ver, mode = (
 with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as r:
     model_id = json.loads(r.read().decode("utf-8"))["data"][0]["id"]
 
-# Deterministic ~10.5K-token synthetic C++20 engine codebase context including rare identifiers
 blocks = []
 for idx in range(42):
     blocks.append(f"""
@@ -355,11 +554,18 @@ prompt = (
     "allocations on the hot path. Think step by step in English first, then provide complete C++20 code."
 )
 
-log_before = 0
+# Locate the underlying C++ engine log file printed as `[server] engine log: <path>` inside srv_log
+eng_log_path = ""
+srv_before = 0
+eng_before = 0
 try:
-    with open(srv_log, "rb") as lf:
-        lf.seek(0, 2)
-        log_before = lf.tell()
+    with open(srv_log, "r", encoding="utf-8", errors="replace") as sf:
+        stxt = sf.read()
+        srv_before = len(stxt.encode("utf-8"))
+        m_el = re.search(r"\[server\] engine log:\s*(\S+)", stxt)
+        if m_el and os.path.exists(m_el.group(1)):
+            eng_log_path = m_el.group(1)
+            eng_before = os.path.getsize(eng_log_path)
 except OSError:
     pass
 
@@ -383,10 +589,9 @@ req = urllib.request.Request(
 
 t_start = time.perf_counter()
 t_first = None
-reasoning_chars = 0
-content_chars = 0
+full_reasoning = []
+full_content = []
 usage = {}
-sampled_rare_hit = False
 
 with urllib.request.urlopen(req, timeout=600) as resp:
     for raw in resp:
@@ -406,26 +611,41 @@ with urllib.request.urlopen(req, timeout=600) as resp:
             cc = delta.get("content") or ""
             if (rc or cc) and t_first is None:
                 t_first = time.perf_counter()
-            reasoning_chars += len(rc)
-            content_chars += len(cc)
-            if "BasaltSm89VerifyRouterWindowState" in rc or "BasaltSm89VerifyRouterWindowState" in cc:
-                sampled_rare_hit = True
+            if rc:
+                full_reasoning.append(rc)
+            if cc:
+                full_content.append(cc)
 
 t_end = time.perf_counter()
-time.sleep(0.4)
+time.sleep(0.5)
+
+reasoning_str = "".join(full_reasoning)
+content_str = "".join(full_content)
+sampled_rare_hit = ("BasaltSm89VerifyRouterWindowState" in reasoning_str) or ("BasaltSm89VerifyRouterWindowState" in content_str)
+
+# Re-check engine log path in case lazy load created it during the first request
+if not eng_log_path:
+    try:
+        with open(srv_log, "r", encoding="utf-8", errors="replace") as sf:
+            m_el = re.search(r"\[server\] engine log:\s*(\S+)", sf.read())
+            if m_el and os.path.exists(m_el.group(1)):
+                eng_log_path = m_el.group(1)
+    except OSError:
+        pass
 
 new_log = ""
 full_head = ""
-try:
-    with open(srv_log, "r", encoding="utf-8", errors="replace") as lf:
-        full_head = lf.read(32768)
-        lf.seek(log_before)
-        new_log = lf.read()
-except OSError:
-    pass
+for lpath, off in ((eng_log_path, eng_before), (srv_log, srv_before)):
+    if not lpath or not os.path.exists(lpath):
+        continue
+    try:
+        with open(lpath, "rb") as lf:
+            full_head += lf.read(65536).decode("utf-8", errors="replace") + "\n"
+            lf.seek(off)
+            new_log += lf.read().decode("utf-8", errors="replace") + "\n"
+    except OSError:
+        pass
 
-# Parse engine native metrics from server log
-# Example: prompt 12538 tokens = 11203 reused + 1335 read in 454 ms (2938.5 tok/s), 2936 generated in 16983 ms (172.9 tok/s), drafts accepted 1853 of 3005
 m_srv = re.findall(
     r"prompt\s+(\d+)\s+tokens\s*=\s*(\d+)\s+reused\s*\+\s*(\d+)\s+read\s+in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\),\s*"
     r"(\d+)\s+generated\s+in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\),\s*drafts\s+accepted\s+(\d+)\s+of\s+(\d+)",
@@ -433,6 +653,7 @@ m_srv = re.findall(
 )
 m_hit = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", new_log)
 m_head = re.search(r"basalt dflash2: draft head:\s*(.+)", full_head)
+m_df = re.search(r"basalt dflash2:", full_head)
 m_slots = re.search(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", full_head)
 
 eng = {}
@@ -453,6 +674,8 @@ if m_srv:
         "accept_pct": round(100.0 * acc_i / off_i, 1) if off_i > 0 else 0.0,
         "draft_len": round(off_i / wins, 2),
     }
+elif usage.get("prompt_tokens"):
+    eng = {"prompt_tokens": int(usage["prompt_tokens"])}
 
 mem_avail_gib = 0.0
 try:
@@ -473,11 +696,11 @@ rec = {
     "temperature": temp,
     "ttft_s": round((t_first - t_start) if t_first else (t_end - t_start), 2),
     "wall_tps": round(comp_toks / wall_dec_s, 1) if comp_toks else 0.0,
-    "reasoning_chars": reasoning_chars,
-    "content_chars": content_chars,
+    "reasoning_chars": len(reasoning_str),
+    "content_chars": len(content_str),
     "rare_ident_echoed": sampled_rare_hit,
     "hit_pct": float(m_hit[-1]) if m_hit else None,
-    "draft_head": m_head.group(1).strip() if m_head else "",
+    "draft_head": m_head.group(1).strip() if m_head else ("whole" if m_df else ""),
     "vram_slots": f"{m_slots.group(1)} ({m_slots.group(2)})" if m_slots else "",
     "mem_avail_gib": mem_avail_gib,
     **eng,
@@ -511,166 +734,4 @@ fi
 # ------------------------------------------------------------------------------
 # Stage 4: Synthesize Markdown Report
 # ------------------------------------------------------------------------------
-"$PY" - "$WORK_DIR" "$OUT_MD" <<'PYEOF'
-import json, os, re, sys
-from pathlib import Path
-
-work = Path(sys.argv[1])
-out_md = Path(sys.argv[2])
-
-env = {}
-if (work / "env_info.txt").exists():
-    for line in (work / "env_info.txt").read_text(encoding="utf-8").splitlines():
-        if "=" in line and not line.startswith("zram:"):
-            k, v = line.split("=", 1)
-            env[k] = v
-
-lines = []
-lines.append("# Basalt-Ada Iteration 8 自动化测试与 A/B 对标结果报告")
-lines.append("")
-lines.append(f"- **生成时间**：`{env.get('timestamp', '')}`")
-lines.append(f"- **执行方式**：`./test-iter8.sh`（确定性种子 `seed=42`，人工与 Agent 执行结果完全一致，全程 `relaxed-drafting = 0.0` 严格无损）")
-lines.append(f"- **双仓分支与提交**：scripts `{env.get('scripts_branch', '')}@{env.get('scripts_head', '')}` | Basalt-Ada `{env.get('engine_branch', '')}@{env.get('engine_head', '')}`")
-lines.append(f"- **GPU / 系统基线**：`{env.get('gpu_csv', '')}` | `{env.get('uname', '')}` | `ulimit -l = {env.get('ulimit_l', '')}`")
-lines.append(f"- **原始日志与 JSON 归档目录**：`{work}`")
-lines.append("")
-
-# 1. Parity section
-parity_tsv = work / "parity_results.tsv"
-if parity_tsv.exists() and parity_tsv.stat().st_size > 0:
-    lines.append("## 1. 单元测试与 CUDA 算子 Parity 门禁（`build-v8`）")
-    lines.append("")
-    lines.append("| 测试目标 | 退出码 | 耗时 | 末尾输出摘要 |")
-    lines.append("| :--- | :---: | ---: | :--- |")
-    for row in parity_tsv.read_text(encoding="utf-8").splitlines():
-        name, rc, dur, summary = (row.split("\t") + ["", "", "", ""])[:4]
-        status = "**PASS (`0`)**" if rc == "0" else f"**FAIL (`{rc}`)**"
-        lines.append(f"| `{name}` | {status} | {dur} | `{summary}` |")
-    lines.append("")
-
-    rw_log = work / "parity_route_window_parity.log"
-    if rw_log.exists():
-        rw_txt = rw_log.read_text(encoding="utf-8", errors="replace")
-        benches = re.findall(
-            r"cold-40L bench T=(\d+): fused_router ([\d.]+) ms/40L \(([\d.]+) us/L\) \| mmvf\+top8 ([\d.]+) ms/40L \(([\d.]+) us/L\)",
-            rw_txt
-        )
-        if benches:
-            lines.append("### `route_window_parity` 40 层冷 L2 微基准（`40 x 1 MiB > 32 MiB L2`）")
-            lines.append("")
-            lines.append("| 窗口宽度 `T` | 新版 256-CTA `fused_router` (ms / 40L) | 单层耗时 (us / L) | 参考 `mmvf + top8` (ms / 40L) |")
-            lines.append("| :---: | ---: | ---: | ---: |")
-            for t, ms_f, us_f, ms_m, _ in benches:
-                lines.append(f"| `T={t}` | **{ms_f} ms** | {us_f} us | {ms_m} ms |")
-            lines.append("")
-
-# 2. basalt-bench section
-bench_tsv = work / "bench_runs.tsv"
-bench_rows = []
-window_tables = []
-if bench_tsv.exists() and bench_tsv.stat().st_size > 0:
-    lines.append("## 2. 标准 `basalt-bench` 严格无损 A/B 对标（`seed=42, rd=0.0`）")
-    lines.append("")
-    lines.append("| 实验组 | `DFlash2` 草稿头与槽位 | `pp2048` (tok/s) | `pp16384` (tok/s) | `tg conv` (tok/s · acc% · dl) | `tg struct` (tok/s · acc% · dl) | `tg prose` (tok/s · acc% · dl) | Lossy 标志 |")
-    lines.append("| :--- | :--- | ---: | ---: | :--- | :--- | :--- | :---: |")
-
-    for row in bench_tsv.read_text(encoding="utf-8").splitlines():
-        tag, label, jpath, ldir = row.split("\t")
-        data = json.loads(Path(jpath).read_text(encoding="utf-8"))
-        lossy = data.get("lossy") or []
-        lossy_str = "`none`" if not lossy else f"`{','.join(lossy)}`"
-
-        # Check engine log in ldir for draft head & slots
-        head_info = "—"
-        for lg in sorted(Path(ldir).glob("*")):
-            if lg.is_file():
-                txt = lg.read_text(encoding="utf-8", errors="replace")
-                mh = re.search(r"basalt dflash2: draft head:\s*(\w+)", txt)
-                ms = re.search(r"expert cache\s+(\d+)\s+slots", txt)
-                if mh or ms:
-                    head_info = f"`{mh.group(1) if mh else '?'}` / `{ms.group(1) if ms else '?'} slots`"
-                    break
-
-        s_map = {item["test"]: item for item in data.get("summary", [])}
-        # Warm (last repetition) lookup
-        warm_map = {}
-        for r in data.get("results", []):
-            warm_map[r["test"]] = r
-
-        def fmt_pp(k):
-            it = s_map.get(k)
-            if not it:
-                return "—"
-            w = warm_map.get(k, {}).get("engine_tok_s")
-            mean_v = it.get("tok_s_mean", 0)
-            if w and data.get("repetitions", 1) > 1:
-                return f"**{mean_v:.0f}** (热 `{w:.0f}`)"
-            return f"**{mean_v:.0f}**"
-
-        def fmt_tg(k):
-            it = s_map.get(k)
-            if not it:
-                return "—"
-            w = warm_map.get(k, {}).get("tok_s")
-            mean_v = it.get("tok_s_mean", 0)
-            acc = it.get("accept_pct_mean", 0)
-            dl = it.get("draft_len_mean", 0)
-            if w and data.get("repetitions", 1) > 1:
-                return f"**{mean_v:.1f}** (热 `{w:.1f}`) · {acc:.1f}% · {dl:.2f}"
-            return f"**{mean_v:.1f}** · {acc:.1f}% · {dl:.2f}"
-
-        lines.append(
-            f"| **{label}** | {head_info} | {fmt_pp('pp2048')} | {fmt_pp('pp16384')} | "
-            f"{fmt_tg('tg conv')} | {fmt_tg('tg struct')} | {fmt_tg('tg prose')} | {lossy_str} |"
-        )
-
-        # Collect per-T verify_ms from warm tg conv & tg struct
-        for tname in ("tg conv", "tg struct"):
-            wr = warm_map.get(tname, {})
-            vbt = wr.get("verify_ms_by_t") or {}
-            if vbt:
-                window_tables.append((label, tname, wr.get("ms_per_window"), vbt))
-
-    lines.append("")
-
-    if window_tables:
-        lines.append("### 单窗验证耗时按窗口宽度 `T` 分解（`verify_ms_by_t` 热态中位数）")
-        lines.append("")
-        lines.append("| 实验组 | 场景 | 总均 `ms/win` | `T=1` | `T=2` | `T=3` | `T=4` | `T=6` | `T=8` |")
-        lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-        for label, tname, mspw, vbt in window_tables:
-            def g(k):
-                val = vbt.get(str(k))
-                return f"{val:.2f}" if val is not None else "—"
-            mspw_s = f"{mspw:.2f} ms" if mspw else "—"
-            lines.append(f"| **{label}** | `{tname}` | {mspw_s} | {g(1)} | {g(2)} | {g(3)} | {g(4)} | {g(6)} | {g(8)} |")
-        lines.append("")
-
-# 3. HTTP real ~11K <think>+C++20 section
-http_jsonl = work / "http_results.jsonl"
-if http_jsonl.exists() and http_jsonl.stat().st_size > 0:
-    lines.append("## 3. 真实 ~11K 上下文英文 `<think>` + C++20 服务态 A/B 实测（`max_tokens=1536, seed=42`）")
-    lines.append("")
-    lines.append("| 实验组 | 温度 `T` | 槽位与草稿头 | Prompt / 预填充 | 引擎解码 `tok/s` (端到端) | `acc%` · `dl` · `hit%` | 罕见标识符命中 | 宿主机余量 `MemAvailable` |")
-    lines.append("| :--- | :---: | :--- | :--- | ---: | :--- | :---: | ---: |")
-    for raw in http_jsonl.read_text(encoding="utf-8").splitlines():
-        if not raw.strip():
-            continue
-        r = json.loads(raw)
-        head_short = "listed" if "listed" in r.get("draft_head", "") else ("whole" if r.get("draft_head") else "—")
-        slot_s = f"`{r.get('vram_slots', '—')}` (`{head_short}`)"
-        pp_s = f"`{r.get('prompt_tokens', '?')}` tok (`{r.get('prefill_tps', 0):.0f}` tok/s, TTFT `{r.get('ttft_s', 0):.2f}s`)"
-        tps_s = f"**{r.get('engine_tps', 0):.1f} tok/s** (`{r.get('wall_tps', 0):.1f}`)"
-        adh_s = f"{r.get('accept_pct', 0):.1f}% · {r.get('draft_len', 0):.2f} · {r.get('hit_pct') or 0:.1f}%"
-        rare_s = "YES" if r.get("rare_ident_echoed") else "—"
-        lines.append(
-            f"| **{r['label']}** | `{r['temperature']:.1f}` | {slot_s} | {pp_s} | {tps_s} | {adh_s} | {rare_s} | `{r.get('mem_avail_gib', 0):.2f} GiB` |"
-        )
-    lines.append("")
-
-out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
-print("\n" + "=" * 72)
-print(f"[Stage 4] Markdown report written to: {out_md}")
-print("=" * 72 + "\n")
-print("\n".join(lines))
-PYEOF
+synthesize_report "$WORK_DIR" "$OUT_MD" "$RUNNER"
