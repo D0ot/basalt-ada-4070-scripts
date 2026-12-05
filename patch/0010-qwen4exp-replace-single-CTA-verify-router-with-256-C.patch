@@ -1,7 +1,7 @@
 From a9cb99455c7fbd2137f3aa47838a9f87a4705dad Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 19:48:10 +0000
-Subject: [PATCH 10/14] qwen4exp: replace single-CTA verify router with 256-CTA
+Subject: [PATCH 10/15] qwen4exp: replace single-CTA verify router with 256-CTA
  weight-shared BF16 router
 
 ---

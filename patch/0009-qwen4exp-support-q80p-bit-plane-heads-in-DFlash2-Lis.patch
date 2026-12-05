@@ -1,7 +1,7 @@
 From 3d2d653bc77814fd4c21b63d1ef462a36c5a4539 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 23:25:56 +0800
-Subject: [PATCH 09/14] qwen4exp: support q80p bit-plane heads in DFlash2
+Subject: [PATCH 09/15] qwen4exp: support q80p bit-plane heads in DFlash2
  Listed mode and note all accepted tokens
 
 ---

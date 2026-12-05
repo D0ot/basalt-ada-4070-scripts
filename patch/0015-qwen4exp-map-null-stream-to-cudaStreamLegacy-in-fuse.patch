@@ -1,0 +1,94 @@
+From a25deaf92590bc999a5127b5b45b158a71e20c52 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 5 Dec 2026 22:49:19 +0000
+Subject: [PATCH 15/15] qwen4exp: map null stream to cudaStreamLegacy in
+ fused_gr xq fallback and hc8_parity
+
+---
+ src/models/qwen4exp/kernels/fused_gr.cu      | 10 +++++++---
+ tests/models/qwen4exp/kernels/hc8_parity.cpp | 11 ++++++-----
+ 2 files changed, 13 insertions(+), 8 deletions(-)
+
+diff --git a/src/models/qwen4exp/kernels/fused_gr.cu b/src/models/qwen4exp/kernels/fused_gr.cu
+index 1def3341..a6090e43 100644
+--- a/src/models/qwen4exp/kernels/fused_gr.cu
++++ b/src/models/qwen4exp/kernels/fused_gr.cu
+@@ -844,11 +844,12 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
+         }
+     }
+     if (any_xq) {
++        void* const qst = stream != nullptr ? stream : (void*) cudaStreamLegacy;
+         if (contig_xq) {
+-            native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, stream);
++            native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, qst);
+         } else {
+             for (int t = 0; t < n_tok; ++t)
+-                if (a[t].xq != nullptr) native_quantize_q8_1(a[t].mixed, a[t].xq, cur_n, 1, stream);
++                if (a[t].xq != nullptr) native_quantize_q8_1(a[t].mixed, a[t].xq, cur_n, 1, qst);
+         }
+     }
+ }
+@@ -884,7 +885,10 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
+         basalt::log::error("basalt", "fused_gr_read: %s", cudaGetErrorString(e));
+         std::exit(1);
+     }
+-    if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, cur_n, 1, stream);
++    if (a.xq != nullptr) {
++        void* const qst = stream != nullptr ? stream : (void*) cudaStreamLegacy;
++        native_quantize_q8_1(a.mixed, a.xq, cur_n, 1, qst);
++    }
+ }
+ 
+ 
+diff --git a/tests/models/qwen4exp/kernels/hc8_parity.cpp b/tests/models/qwen4exp/kernels/hc8_parity.cpp
+index 2f8a21c5..5c664d15 100644
+--- a/tests/models/qwen4exp/kernels/hc8_parity.cpp
++++ b/tests/models/qwen4exp/kernels/hc8_parity.cpp
+@@ -79,6 +79,8 @@ void run_geo(int N, int HC, int LR, bool bench) {
+     basalt::core::set_active_geometry(geo);
+ 
+     const int D = N * HC, TM = 8;
++    cudaStream_t st;
++    cudaStreamCreate(&st);
+     const size_t xq_row_bytes = K::native_q8_1_bytes(N, 1);
+     const float EPS = 1e-6f;
+     std::mt19937 rng(N == 2048 ? 19 : 7);
+@@ -109,7 +111,7 @@ void run_geo(int N, int HC, int LR, bool bench) {
+     const void* ki = K::hc8_adopt(dwi, HC, D);
+     K::Hc8View vd, vu, vi;
+     expect(kd && ku && ki && K::hc8_view(kd, vd) && K::hc8_view(ku, vu) && K::hc8_view(ki, vi) && vd.owned, "adopt");
+-    if (g_fail) return;
++    if (g_fail) { cudaStreamDestroy(st); return; }
+     K::hc8_dequant_bf16(vd, 0, LR, dqd, nullptr);
+     K::hc8_dequant_bf16(vu, 0, D, dqu, nullptr);
+     K::hc8_dequant_bf16(vi, 0, HC, dqi, nullptr);
+@@ -169,8 +171,8 @@ void run_geo(int N, int HC, int LR, bool bench) {
+             run(1, o[1], all, apply, inject, true);
+             run(2, o[2], all, apply, inject, false);
+             // Verify inline Q8_1 xq matches native_quantize_q8_1 bit-for-bit on both hc8 and bf16 paths
+-            K::native_quantize_q8_1(o[0].mix, o[0].xq_ref, N, TM, nullptr);
+-            K::native_quantize_q8_1(o[1].mix, o[1].xq_ref, N, TM, nullptr);
++            K::native_quantize_q8_1(o[0].mix, o[0].xq_ref, N, TM, st);
++            K::native_quantize_q8_1(o[1].mix, o[1].xq_ref, N, TM, st);
+             cudaDeviceSynchronize();
+             const std::vector<uint8_t> xq0 = get_bytes(o[0].xq, (size_t) TM * xq_row_bytes);
+             const std::vector<uint8_t> xq0_ref = get_bytes(o[0].xq_ref, (size_t) TM * xq_row_bytes);
+@@ -239,14 +241,13 @@ void run_geo(int N, int HC, int LR, bool bench) {
+         cudaFree(wsb); cudaFree(mix); cudaFree(io);
+     }
+ 
+-    cudaStream_t st;
+-    cudaStreamCreate(&st);
+     if (N == 2560) {
+         std::string err;
+         basalt::prefill::Gemm big, small;
+         if (!big.init(st, 32ll << 20, err) || !small.init(st, 1ll << 20, err)) {
+             std::printf("FAIL: gemm init: %s\n", err.c_str());
+             ++g_fail;
++            cudaStreamDestroy(st);
+             return;
+         }
+         struct Shape { int64_t T, N_out, K_in; const void* key; const uint16_t* w; const char* what; };
+-- 
+2.39.5
+

@@ -1,7 +1,7 @@
 From 5cbaab8a9c0958731cda653c572b68492b0d7045 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 22:16:51 +0800
-Subject: [PATCH 08/14] qwen4exp: close DFlash2 short-window stream race and
+Subject: [PATCH 08/15] qwen4exp: close DFlash2 short-window stream race and
  preserve same-session checkpoint KV
 
 ---

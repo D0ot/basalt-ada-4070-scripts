@@ -1,7 +1,7 @@
 From c3b1bff65a599cc765722a9f756af89c751f48bc Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 19:48:10 +0000
-Subject: [PATCH 11/14] qwen4exp: order DFlash2 stream behind async commit
+Subject: [PATCH 11/15] qwen4exp: order DFlash2 stream behind async commit
  graph while preserving host overlap
 
 ---

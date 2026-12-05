@@ -1,7 +1,7 @@
 From 0f27ba5cfe06c2e434bd1d844e22cd3269099011 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 13:40:51 +0800
-Subject: [PATCH 01/14] qwen4exp: unlock DEC_MOE and gu2 (KC=64) for 2048-dim
+Subject: [PATCH 01/15] qwen4exp: unlock DEC_MOE and gu2 (KC=64) for 2048-dim
  UD-IQ4_XS experts
 
 Qwen4-35B-A3B uses n_embd=2048 (KC=64 q8_1 blocks per row) and n_ff=512

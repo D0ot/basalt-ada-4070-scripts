@@ -1,7 +1,7 @@
 From f530d79f170c9625016dba966b5949f79fdd4acb Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 19:48:10 +0000
-Subject: [PATCH 12/14] qwen4exp: support Q6_K heads in DFlash2 Listed mode via
+Subject: [PATCH 12/15] qwen4exp: support Q6_K heads in DFlash2 Listed mode via
  q6k_head_mmvq_rows_multi
 
 ---

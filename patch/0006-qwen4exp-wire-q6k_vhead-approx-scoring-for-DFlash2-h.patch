@@ -1,7 +1,7 @@
 From 06921e43b37dbb40566c598d9d45c972bcfc5022 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 15:18:48 +0800
-Subject: [PATCH 06/14] qwen4exp: wire q6k_vhead approx scoring for DFlash2
+Subject: [PATCH 06/15] qwen4exp: wire q6k_vhead approx scoring for DFlash2
  head and clean parity allocs
 
 ---
