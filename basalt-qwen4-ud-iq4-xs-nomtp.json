@@ -14,8 +14,9 @@
       "prefill-cpu-share": 0.5,
       "fit-max-tokens": true,
       "idle-sleep": 1800,
-      "expert-profile-save": "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt.prof",
-      "expert-profile-save-every": 10
+      "expert-profile-save": "/mnt/storage/doot/models/basalt/qwen4exp-41x256.prof",
+      "expert-profile-save-every": 10,
+      "expert-profile": "/mnt/storage/doot/models/basalt/qwen4exp-41x256.prof"
     }
   ],
   "engine": {

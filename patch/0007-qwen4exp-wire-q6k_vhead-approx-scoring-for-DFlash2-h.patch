@@ -1,0 +1,106 @@
+From 5e47c14c0bfbf01532abea71e9116b7c3aee60c8 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 5 Dec 2026 15:18:48 +0800
+Subject: [PATCH 7/7] qwen4exp: wire q6k_vhead approx scoring for DFlash2 head
+ and clean parity allocs
+
+---
+ .../models/qwen4exp/decode/native_head.hpp    |  2 ++
+ src/models/qwen4exp/decode/native_head.cpp    | 26 +++++++++++++++++++
+ .../qwen4exp/kernels/q6k_head_parity.cpp      | 16 +++++++-----
+ 3 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/decode/native_head.hpp b/include/basalt/models/qwen4exp/decode/native_head.hpp
+index 7a03013b3305..5a886d3bcf30 100644
+--- a/include/basalt/models/qwen4exp/decode/native_head.hpp
++++ b/include/basalt/models/qwen4exp/decode/native_head.hpp
+@@ -29,6 +29,8 @@ public:
+     static bool plan_bytes(const std::vector<std::string>& shards, uint64_t& out, std::string& err);
+     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
+     bool run_rows(const float* mixed, int n_rows, void* xq_scratch, float* logits, void* stream, std::string& err) const;
++    bool run_rows_approx(const float* mixed, int n_rows, void* xq_scratch, void* vhead_scratch,
++                         float* logits, void* stream, std::string& err) const;
+     int n_in() const { return n_in_; }
+     int n_out() const { return n_out_; }
+     uint64_t weight_bytes() const { return bytes_; }
+diff --git a/src/models/qwen4exp/decode/native_head.cpp b/src/models/qwen4exp/decode/native_head.cpp
+index e007ddadde24..3d20ce437aaa 100644
+--- a/src/models/qwen4exp/decode/native_head.cpp
++++ b/src/models/qwen4exp/decode/native_head.cpp
+@@ -163,6 +163,32 @@ bool NativeHead::run_rows(const float* mixed, int n_rows, void* xq_scratch, floa
+     return true;
+ }
+ 
++bool NativeHead::run_rows_approx(const float* mixed, int n_rows, void* xq_scratch, void* vhead_scratch,
++                                 float* logits, void* stream, std::string& err) const {
++    if (!loaded() || !mixed || !logits || !stream || !xq_scratch || n_rows < 1 || n_rows > 8) {
++        err = "native head requires loaded weights, device buffers, scratch, n_rows in 1..8 and an explicit stream";
++        return false;
++    }
++    if (type_ == 14 && vproxy_ != nullptr && vhead_scratch != nullptr &&
++        basalt::kernels::q6k_vhead_supported(n_in_, n_out_, n_rows)) {
++        try {
++            basalt::kernels::native_quantize_q8_1(mixed, xq_scratch, n_in_, n_rows, stream);
++            basalt::kernels::q6k_vhead(vproxy_, weights_, xq_scratch, logits, n_in_, n_out_, n_rows,
++                                       vhead_scratch, stream);
++        } catch (const std::exception& error) {
++            err = std::string("native head approx launch: ") + error.what();
++            return false;
++        }
++        const cudaError_t status = cudaPeekAtLastError();
++        if (status != cudaSuccess) {
++            err = std::string("native head approx launch: ") + cudaGetErrorString(status);
++            return false;
++        }
++        return true;
++    }
++    return run_rows(mixed, n_rows, xq_scratch, logits, stream, err);
++}
++
+ // ================================ THE NATIVE EMBEDDING ================================
+ 
+ namespace {
+diff --git a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
+index 49014d5014a6..d58a4e7ec09b 100644
+--- a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
++++ b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
+@@ -264,8 +264,9 @@ int run_width(int n_in, int rows, int iters) {
+         void *proxy = nullptr, *scratch = nullptr, *escratch = nullptr;
+         int *d_id = nullptr, *d_map_i = nullptr;
+         float* d_p = nullptr;
+-        ck(cudaMalloc(&proxy, k::q5k_proxy_bytes(cap)), "proxy");
+-        ck(cudaMemset(proxy, 0, k::q5k_proxy_bytes(cap)), "proxy0");
++        const size_t pbytes = (size_t) ((cap + 31) / 32) * (size_t) (n_in / 64) * 32 * 20;
++        ck(cudaMalloc(&proxy, pbytes), "proxy");
++        ck(cudaMemset(proxy, 0, pbytes), "proxy0");
+         ck(cudaMalloc(&scratch, k::q5k_proxy_scratch_bytes(cap)), "pscratch");
+         ck(cudaMalloc(&escratch, k::q6k_head_top1_scratch_bytes()), "escratch");
+         ck(cudaMemset(escratch, 0, k::q6k_head_top1_scratch_bytes()), "escratch0");
+@@ -414,10 +415,11 @@ int run_width(int n_in, int rows, int iters) {
+         ck(cudaMalloc(&d_map, map.size() * 4), "map");
+         ck(cudaMemcpy(d_map, map.data(), map.size() * 4, cudaMemcpyHostToDevice), "map up");
+         ck(cudaMalloc(&wg, (size_t) nsub * rb), "wg");
+-        ck(cudaMalloc(&pa, k::q5k_proxy_bytes(cap)), "pa");
+-        ck(cudaMalloc(&pb, k::q5k_proxy_bytes(cap)), "pb");
+-        ck(cudaMemset(pa, 0, k::q5k_proxy_bytes(cap)), "pa0");
+-        ck(cudaMemset(pb, 0, k::q5k_proxy_bytes(cap)), "pb0");
++        const size_t pbytes = (size_t) ((cap + 31) / 32) * (size_t) (n_in / 64) * 32 * 20;
++        ck(cudaMalloc(&pa, pbytes), "pa");
++        ck(cudaMalloc(&pb, pbytes), "pb");
++        ck(cudaMemset(pa, 0, pbytes), "pa0");
++        ck(cudaMemset(pb, 0, pbytes), "pb0");
+         ck(cudaMalloc(&scratch, k::q5k_proxy_scratch_bytes(cap)), "scratch");
+         ck(cudaMalloc(&xqm, k::native_q8_1_bytes(n_in, MT)), "xqm");
+         ck(cudaMalloc(&ya, (size_t) MT * nsub * 4), "ya");
+@@ -428,7 +430,7 @@ int run_width(int n_in, int rows, int iters) {
+         k::q6k_proxy_pack(wg, 0, nsub, pa, cap, s, nullptr, n_in);
+         k::q6k_proxy_pack(w, 0, nsub, pb, cap, s, d_map, n_in);
+         ck(cudaStreamSynchronize(s), "pack");
+-        std::vector<uint8_t> ha(k::q5k_proxy_bytes(cap)), hb(ha.size());
++        std::vector<uint8_t> ha(pbytes), hb(ha.size());
+         ck(cudaMemcpy(ha.data(), pa, ha.size(), cudaMemcpyDeviceToHost), "pa");
+         ck(cudaMemcpy(hb.data(), pb, hb.size(), cudaMemcpyDeviceToHost), "pb");
+         const bool pack_eq = std::memcmp(ha.data(), hb.data(), ha.size()) == 0;
+-- 
+2.56.1
+

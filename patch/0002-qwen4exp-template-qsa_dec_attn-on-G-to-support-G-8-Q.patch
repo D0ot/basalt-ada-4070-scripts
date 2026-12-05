@@ -1,7 +1,7 @@
-From aab0b742e2d733d5f338b7fd1a6262488b1849fb Mon Sep 17 00:00:00 2001
+From 4ad94fa27497dce28e4e0d8aecb29e483163d5e3 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 13:41:06 +0800
-Subject: [PATCH 2/3] qwen4exp: template qsa_dec_attn on G to support G=8
+Subject: [PATCH 2/7] qwen4exp: template qsa_dec_attn on G to support G=8
  (Qwen4-35B-A3B) and G=12
 
 src/models/qwen4exp/kernels/qsa_dec_attn.cu hardcoded constexpr int G = 12

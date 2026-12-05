@@ -10,20 +10,23 @@ usage() {
   cat <<'EOF'
 Usage: ./run-qwen4.sh [MODE] [extra basalt serve args...]
 
-Available modes (default: 256k-fast):
-  256k-fast | fast-256k | default  256K int8 KV + vram-reserve 450 + rd=0.3 + top-k 20 + 3-tier .bcs cache (Iter 3 best)
-  256k | 256k-strict | mtp-256k    256K int8 KV + vram-reserve 450 + top-k 20 + 3-tier .bcs cache (strict lossless)
-  512k-fast | fast-512k            512K k8v4 KV + vram-reserve 450 + rd=0.3 + top-k 20 + 3-tier .bcs cache
-  512k | mtp-512k | agent          512K k8v4 KV + YaRN 2x + MTP spec=8 + 32 GiB disk cache (strict lossless)
-  dual-cache | dual                2 concurrent slots + 256K int8 KV + rd=0.3 + top-k 20 + 3-tier .bcs cache (193.6 t/s)
-  parallel | p2                    2 concurrent slots + 256K int8 KV + MTP spec=8 (strict lossless)
-  64k | mtp-64k | fast             64K int8 KV + MTP spec=8 (lightweight / max VRAM expert cache)
+Available modes (default: 256k — 100% strict lossless):
+  256k | 256k-fast | dflash2 | default
+                                   256K int8 KV + drafter=auto (DFlash2) + spec=8 + top-k 20 + 41x256 prof + .bcs cache (Iter 5 100% lossless: 337.6 t/s struct / 201.5 t/s T=0.6 code / 187.0 t/s conv)
+  256k-lossy | lossy | lossy-exp   [LOSSY EXP] Same as 256k + relaxed-drafting=0.3 (faster sampled/<think> decode; tool-calls & T=0 remain exact)
+  256k-mtp | mtp-fast              256K int8 KV + drafter=mtp + spec=8 + top-k 20 + 41x256 prof + .bcs cache (100% lossless MTP baseline)
+  512k-fast | fast-512k            512K k8v4 KV + drafter=auto (DFlash2) + spec=8 + top-k 20 + 41x256 prof + .bcs cache (100% lossless)
+  512k | mtp-512k | agent          512K k8v4 KV + YaRN 2x + spec=8 + 32 GiB disk cache (100% lossless)
+  dual-cache | dual                2 concurrent slots + 256K int8 KV + drafter=auto (MTP) + top-k 20 + 41x256 prof + .bcs cache (100% lossless)
+  parallel | p2                    2 concurrent slots + 256K int8 KV + MTP spec=8 (100% lossless)
+  64k | mtp-64k | fast             64K int8 KV + spec=8 (lightweight / max VRAM expert cache, 100% lossless)
   direct | lowram                  256K int8 KV + NVMe Direct I/O PLE (~19 GiB RAM, template for UD-Q6_K_XL)
-  nomtp | no-mtp                   256K int8 KV + spec=0 + suffix-draft=0 (baseline / debugging)
+  nomtp | no-mtp                   256K int8 KV + spec=0 + suffix-draft=0 (pure AR baseline / debugging)
 
 Common override flags (passed directly to `basalt serve`, overriding JSON values):
   --port 8081                 Bind alternate port (e.g., side-by-side with Strata on 8080)
   --host 0.0.0.0 --api-key K  Listen on LAN (requires --api-key or --api-key-file)
+  --drafter auto|dflash2|mtp  Override speculative drafter (auto: DFlash2 for p=1, MTP for p>1)
   --reasoning-effort high     Default effort: none|low|medium|high|xhigh|max
   --ple-io direct|ram         Override Engram/PLE table I/O mode
   --parallel 2                Override concurrent request slots (needs int8 KV)
@@ -51,20 +54,23 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "--list" ]]; then
   exit 0
 fi
 
-# Default: 256K fast Iteration 3 champion (if no args or first arg starts with '-')
+# Default: 256K 100% lossless Iteration 5 champion (if no args or first arg starts with '-')
 if [[ $# -eq 0 || "${1:-}" == -* ]]; then
-  MODE="256k-fast"
+  MODE="256k"
 else
   MODE="$1"
   shift
 fi
 
 case "$MODE" in
-  256k-fast|fast-256k|default)
-    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-256k-fast.json"
-    ;;
-  256k|256k-strict|mtp-256k)
+  256k|256k-strict|256k-fast|dflash2|dflash2-fast|dflash2-strict|fast-256k|default|mtp-256k)
     CFG="$ROOT/basalt-qwen4-ud-iq4-xs-256k.json"
+    ;;
+  256k-lossy|lossy|lossy-exp)
+    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json"
+    ;;
+  256k-mtp|256k-mtp-fast|mtp-fast)
+    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json"
     ;;
   512k|mtp-512k|agent)
     CFG="$ROOT/basalt-qwen4-ud-iq4-xs-512k.json"

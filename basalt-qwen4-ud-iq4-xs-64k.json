@@ -16,8 +16,9 @@
       "conversation-cache-mib": 2048,
       "conversation-cache-disk-mib": 16384,
       "conversation-cache-dir": "/mnt/storage/doot/models/basalt/conversation-cache",
-      "expert-profile-save": "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt.prof",
-      "expert-profile-save-every": 10
+      "expert-profile-save": "/mnt/storage/doot/models/basalt/qwen4exp-41x256.prof",
+      "expert-profile-save-every": 10,
+      "expert-profile": "/mnt/storage/doot/models/basalt/qwen4exp-41x256.prof"
     }
   ],
   "engine": {

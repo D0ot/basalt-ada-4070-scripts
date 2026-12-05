@@ -1,0 +1,247 @@
+From 461023eb0cb551d64567fc2e7048383f0f423c44 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 5 Dec 2026 15:18:48 +0800
+Subject: [PATCH 5/7] qwen4exp: fix DFlash2 greedy proposal temp and wire
+ DraftPolicy adaptive window
+
+---
+ include/basalt/spec/draft_policy.hpp       |  5 ++-
+ src/models/qwen4exp/serve/qfn_decode.cpp   | 36 ++++++++++++++++------
+ src/models/qwen4exp/serve/qfn_request.hpp  |  6 ++--
+ src/models/qwen4exp/serve/qfn_state.hpp    |  1 +
+ src/models/qwen4exp/serve/tier_profile.cpp |  3 +-
+ src/models/qwen4exp/serve/verify.cpp       |  2 +-
+ src/spec/draft_policy.cpp                  | 23 +++++++++-----
+ 7 files changed, 54 insertions(+), 22 deletions(-)
+
+diff --git a/include/basalt/spec/draft_policy.hpp b/include/basalt/spec/draft_policy.hpp
+index 337793a3604f..21ba844b12eb 100644
+--- a/include/basalt/spec/draft_policy.hpp
++++ b/include/basalt/spec/draft_policy.hpp
+@@ -37,7 +37,7 @@ public:
+ 
+     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
+     /// drafts' outcomes alone (the same tokens give the same windows on every run).
+-    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true);
++    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, bool block_drafter = false);
+ 
+     struct Pick {
+         bool lookup = false;
+@@ -61,6 +61,8 @@ public:
+     void observe_window(const float* chance, int t, int accepted, double round_ms);
+     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
+     void observe_chances(const float* chance, int t, int accepted);
++    /// Reset empirical chance-to-acceptance bins when sampling temperature shifts across requests, keeping learned round costs.
++    void reset_chances();
+ 
+     double lookup_rate(int match) const;   // current q for a match length
+     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
+@@ -82,6 +84,7 @@ private:
+     int max_t_;
+     double margin_;
+     bool timed_;
++    bool block_drafter_ = false;
+     double scale_ = 0.0;                                   // round ms = scale x base(size)
+     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
+     std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
+diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
+index a729570a63a5..c1039220c9e0 100644
+--- a/src/models/qwen4exp/serve/qfn_decode.cpp
++++ b/src/models/qwen4exp/serve/qfn_decode.cpp
+@@ -48,6 +48,12 @@ void QfnRequest::seed_tiers() {
+ }
+ 
+ void QfnRequest::decode_state_begin() {
++    if (runtime_.dflash2_on && runtime_.policy.has_value()) {
++        if (runtime_.policy_temp >= 0.0f && std::fabs(req_temperature - runtime_.policy_temp) > 0.15f) {
++            runtime_.policy->reset_chances();
++        }
++        runtime_.policy_temp = req_temperature;
++    }
+     drafts = std::vector<int32_t>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0);
+     dprob = std::vector<float>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0.0f);
+     sbuf = std::vector<int32_t>((size_t) runtime_.S, 0);
+@@ -110,22 +116,32 @@ void QfnRequest::decode_stats_begin() {
+ 
+ inline int QfnRequest::draft_window() {
+     int T = 1;
+-        if (held.on) T = held.T;
+-        else if (runtime_.dflash2_on) T = std::min(runtime_.S_mtp, 1 + runtime_.dflash2.max_drafts());
+-        else
++    if (held.on) T = held.T;
++    else if (runtime_.dflash2_on) {
++        const int n_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
++        T = std::clamp(runtime_.policy->window(dprob.data(), n_df), 1, 1 + n_df);
++    } else {
+         while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
++    }
+     return T;
+ }
+ 
+ inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+-        if (runtime_.o.suffix_draft > 0 && !first_window && ppl == nullptr && !held.on) {
+-            const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
+-            sfx_match = runtime_.sfx->last_match();
+-            if (k > 0 && sbuf[0] == drafts[0]) {
+-                const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose(T, k, sfx_match);
++    if (runtime_.o.suffix_draft > 0 && !first_window && ppl == nullptr && !held.on) {
++        const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
++        sfx_match = runtime_.sfx->last_match();
++        if (runtime_.dflash2_on) {
++            const int n_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
++            const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && dprob[0] < 0.85f;
++            if (k > 0 && (sbuf[0] == drafts[0] || allow_override)) {
++                const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose_window(dprob.data(), n_df, k, sfx_match);
+                 if (pk.lookup) { T = pk.t; from_sfx = true; }
+             }
++        } else if (k > 0 && sbuf[0] == drafts[0]) {
++            const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose(T, k, sfx_match);
++            if (pk.lookup) { T = pk.t; from_sfx = true; }
+         }
++    }
+ }
+ 
+ inline void QfnRequest::fill_drafts(int T, bool from_sfx) {
+@@ -391,7 +407,7 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool
+ 
+ inline void QfnRequest::note_draft_probs(bool from_sfx) {
+     wprob_n = std::min(runtime_.S_mtp, 16);
+-    if (draft_log != nullptr)
++    if (draft_log != nullptr || runtime_.dflash2_on)
+         for (int i = 0; i < wprob_n; ++i) wprob[i] = first_window || from_sfx ? -1.0f : dprob[(size_t) i];
+ }
+ 
+@@ -436,7 +452,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx,
+             drafted = runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err) &&
+                       runtime_.dflash2.draft(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
+                                              drafts.data(), dprob.data(), runtime_.main_stream, runtime_.err,
+-                                             req_temperature, req_sp.seed);
++                                             0.0f, req_sp.seed);
+             if (!drafted) {
+                 std::printf("ERR %s\n", runtime_.err.c_str());
+                 draft_failed = true;
+diff --git a/src/models/qwen4exp/serve/qfn_request.hpp b/src/models/qwen4exp/serve/qfn_request.hpp
+index b660b571d92e..731c5502ffbd 100644
+--- a/src/models/qwen4exp/serve/qfn_request.hpp
++++ b/src/models/qwen4exp/serve/qfn_request.hpp
+@@ -82,8 +82,10 @@ public:
+         basalt::core::decode_gaps().mark(16);
+     }
+     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
+-        runtime_.policy->observe(from_sfx, T, a, sfx_match,
+-                                 std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
++        if (ppl != nullptr) return;
++        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
++        if (runtime_.dflash2_on && !from_sfx) runtime_.policy->observe_window(wprob, T, a, ms);
++        else runtime_.policy->observe(from_sfx, T, a, sfx_match, ms);
+     }
+     void mark_loop_end() { basalt::core::decode_gaps().mark(17); }
+     void shed_low() { runtime_.shed_if_low(); }
+diff --git a/src/models/qwen4exp/serve/qfn_state.hpp b/src/models/qwen4exp/serve/qfn_state.hpp
+index 288b157abc69..ceb8a58f36ff 100644
+--- a/src/models/qwen4exp/serve/qfn_state.hpp
++++ b/src/models/qwen4exp/serve/qfn_state.hpp
+@@ -383,6 +383,7 @@ private:
+     int64_t rounds{};
+     std::optional<basalt::spec::SuffixDrafter> sfx;
+     std::optional<basalt::spec::DraftPolicy> policy;
++    float policy_temp = -1.0f;
+     bool mrope_identity{};
+     std::vector<float> img_rows{};
+     std::vector<const float*> row_ptr{};
+diff --git a/src/models/qwen4exp/serve/tier_profile.cpp b/src/models/qwen4exp/serve/tier_profile.cpp
+index 10e613064b47..7163203faee3 100644
+--- a/src/models/qwen4exp/serve/tier_profile.cpp
++++ b/src/models/qwen4exp/serve/tier_profile.cpp
+@@ -260,7 +260,8 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
+     ba_win = 0;
+     xq_saturated = false;
+     prof_rank = rank_new;
+-    (*policy) = basalt::spec::DraftPolicy(S, 0.03, false);
++    (*policy) = basalt::spec::DraftPolicy(S, 0.03, dflash2_on, dflash2_on);
++    policy_temp = -1.0f;
+     (*bpolicy) = basalt::spec::DraftPolicy(S, 0.03, false);
+     // a request after this reads its whole prompt
+     ckd_finish();
+diff --git a/src/models/qwen4exp/serve/verify.cpp b/src/models/qwen4exp/serve/verify.cpp
+index 920a6ea86828..2b4d9687a530 100644
+--- a/src/models/qwen4exp/serve/verify.cpp
++++ b/src/models/qwen4exp/serve/verify.cpp
+@@ -243,7 +243,7 @@ int QfnRuntime::capture_windows() {
+ 
+     rounds = 0;
+     sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+-    policy.emplace(S, 0.03, false);   // MTP or lookup window, learned over the whole process
++    policy.emplace(S, 0.03, dflash2_on, dflash2_on);   // drafter or lookup window, learned over the whole process
+     // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images and videos.  The
+     // file is one or more basalt-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
+     // order, one per picture and one per two-frame video group; each record's rows go to its run of <|image_pad|> or
+diff --git a/src/spec/draft_policy.cpp b/src/spec/draft_policy.cpp
+index e36297e81b86..2ee99db5caf3 100644
+--- a/src/spec/draft_policy.cpp
++++ b/src/spec/draft_policy.cpp
+@@ -11,6 +11,8 @@ namespace {
+ // sits between the measured curves: steeper with every missed expert on the CPU, flatter with the default CPU/DMA split.
+ constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
+                                                     3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
++constexpr double kBlockShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.10, 1.20, 1.30, 1.40, 1.50, 1.60, 1.70,
++                                                        1.80, 1.90, 2.00, 2.10, 2.20, 2.30, 2.40, 2.50};
+ // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
+ // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
+ // lately move with the ones taken
+@@ -38,8 +40,13 @@ constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter w
+ 
+ }  // namespace
+ 
+-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed)
+-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {}
++DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, bool block_drafter)
++    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), block_drafter_(block_drafter) {}
++
++void DraftPolicy::reset_chances() {
++    c_ok_.fill(0.0);
++    c_n_.fill(0.0);
++}
+ 
+ int DraftPolicy::bucket(int match) {
+     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
+@@ -85,7 +92,7 @@ double DraftPolicy::base(int t) const {
+         const double b = base_from(t, lately);
+         if (b > 0) return b;
+     }
+-    return kShape[t];
++    return block_drafter_ ? kBlockShape[t] : kShape[t];
+ }
+ 
+ double DraftPolicy::base_from(int t, bool lately) const {
+@@ -97,11 +104,12 @@ double DraftPolicy::base_from(int t, bool lately) const {
+         if (u < t) { below = lo; lo = u; }
+         else if (hi == 0) hi = u;
+     }
++    const double* shape = block_drafter_ ? kBlockShape : kShape;
+     if (lo > 0 && hi > 0) return base_[lo] + (base_[hi] - base_[lo]) * (double) (t - lo) / (double) (hi - lo);
+     if (lo > 0 && below > 0)
+         return base_[lo] + std::max(0.0, (base_[lo] - base_[below]) / (double) (lo - below)) * (double) (t - lo);
+-    if (lo > 0) return base_[lo] * kShape[t] / kShape[lo];
+-    if (hi > 0) return base_[hi] * kShape[t] / kShape[hi];
++    if (lo > 0) return base_[lo] * shape[t] / shape[lo];
++    if (hi > 0) return base_[hi] * shape[t] / shape[hi];
+     return -1.0;
+ }
+ 
+@@ -232,9 +240,10 @@ void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
+ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+     t = std::clamp(t, 1, kMaxT);
+     ++round_;
+-    if (!timed_) round_ms = kShape[t];
++    const double prior = block_drafter_ ? kBlockShape[t] : kShape[t];
++    if (!timed_) round_ms = prior;
+     if (round_ms > 0) {
+-        if (scale_ <= 0) scale_ = round_ms / kShape[t];          // the first round sets the scale
++        if (scale_ <= 0) scale_ = round_ms / prior;              // the first round sets the scale
+         if (!recent(t)) {                                        // new, or measured too long ago: start over from
+             base_[t] = base(t);                                  // what the other sizes imply
+             base_n_[t] = kBasePrior;
+-- 
+2.56.1
+
