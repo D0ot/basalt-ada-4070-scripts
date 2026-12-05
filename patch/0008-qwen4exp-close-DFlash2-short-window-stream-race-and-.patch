@@ -1,0 +1,65 @@
+From 50b2a8a4bc6935ac496b5b2aff1fd7b6238e85a2 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 5 Dec 2026 22:16:51 +0800
+Subject: [PATCH 8/8] qwen4exp: close DFlash2 short-window stream race and
+ preserve same-session checkpoint KV
+
+---
+ src/models/qwen4exp/decode/dflash2.cpp       |  5 ++++-
+ src/models/qwen4exp/serve/prompt_windows.cpp | 11 +++++++++--
+ src/models/qwen4exp/serve/qfn_restore.cpp    |  1 -
+ 3 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
+index 1ca274c5c52f..7bf990346fff 100644
+--- a/src/models/qwen4exp/decode/dflash2.cpp
++++ b/src/models/qwen4exp/decode/dflash2.cpp
+@@ -512,7 +512,10 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
+         c.m[0] = {fc_[(size_t) j], hidden_size_, nullptr, d_acc_, hidden_size_};
+         wg::gemm(c, d_act_, n_accepted, wg_ws_, stream);
+     }
+-    return commit_kv_from_acc(n_accepted, pos0, stream, err);
++    const int64_t host_off = (pos0 >= 0 && n_accepted <= sliding_window_)
++                                 ? (pos0 % (sliding_window_ - n_accepted + 1))
++                                 : 0;
++    return commit_kv_from_acc(n_accepted, pos0, stream, err, host_off);
+ }
+ 
+ bool QfnDflash2::prefill_tap_bf16(int slot, const uint16_t* mixed_bf, int64_t T, int64_t p0, int64_t prompt_end,
+diff --git a/src/models/qwen4exp/serve/prompt_windows.cpp b/src/models/qwen4exp/serve/prompt_windows.cpp
+index 0506ff14d4fa..af7513acc898 100644
+--- a/src/models/qwen4exp/serve/prompt_windows.cpp
++++ b/src/models/qwen4exp/serve/prompt_windows.cpp
+@@ -43,8 +43,15 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
+             return false;
+         }
+         if (!runtime_.ver.commit(T, e) ||
+-            (runtime_.mtp_on && !runtime_.mtp.prefill(runtime_.ver.final_R_all(), nxt.data(), T, q, e)) ||
+-            (runtime_.dflash2_on && !runtime_.dflash2.commit_verify(T, q, runtime_.main_stream, e))) return false;
++            (runtime_.mtp_on && !runtime_.mtp.prefill(runtime_.ver.final_R_all(), nxt.data(), T, q, e))) return false;
++        if (runtime_.dflash2_on) {
++            if (!runtime_.dflash2.commit_verify(T, q, runtime_.main_stream, e)) return false;
++            const cudaError_t se = cudaStreamSynchronize(runtime_.main_stream);
++            if (se != cudaSuccess) {
++                e = std::string("dflash2 commit_verify sync: ") + cudaGetErrorString(se);
++                return false;
++            }
++        }
+         q += T;
+         runtime_.pp_reached = q;
+     }
+diff --git a/src/models/qwen4exp/serve/qfn_restore.cpp b/src/models/qwen4exp/serve/qfn_restore.cpp
+index 4c862ab36906..5ba4926ccbc2 100644
+--- a/src/models/qwen4exp/serve/qfn_restore.cpp
++++ b/src/models/qwen4exp/serve/qfn_restore.cpp
+@@ -17,7 +17,6 @@ bool QfnRequest::slot_draft_in(int slot) {
+ void QfnRequest::drop_stale_reuse() { runtime_.conversations->drop_reuse_unless(runtime_.rsp); }
+ bool QfnRequest::release_room() { return runtime_.kv_release(*runtime_.rsp, n + runtime_.kKvGrowCells, runtime_.err); }
+ bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
+-    if (runtime_.dflash2_on) runtime_.dflash2.invalidate();
+     if (!checkpoint_restore(c, *runtime_.rsp, runtime_.g) || c.stage_parts.size() != runtime_.stages.size()) return false;
+     for (size_t i = 0; i < runtime_.stages.size(); ++i) {
+         const basalt::core::OnDevice on(runtime_.stages[i]->dev);
+-- 
+2.56.1
+

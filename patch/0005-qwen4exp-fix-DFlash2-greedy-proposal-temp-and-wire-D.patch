@@ -1,7 +1,7 @@
 From 461023eb0cb551d64567fc2e7048383f0f423c44 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 15:18:48 +0800
-Subject: [PATCH 5/7] qwen4exp: fix DFlash2 greedy proposal temp and wire
+Subject: [PATCH 5/8] qwen4exp: fix DFlash2 greedy proposal temp and wire
  DraftPolicy adaptive window
 
 ---

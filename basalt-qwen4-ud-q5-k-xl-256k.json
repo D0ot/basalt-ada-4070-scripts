@@ -1,0 +1,41 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-Q5_K_XL.basalt",
+      "alias": "qwen4-35b-a3b",
+      "gpu": "0",
+      "parallel": 1,
+      "max-context": 262144,
+      "kv": "int8",
+      "vision": "off",
+      "drafter": "auto",
+      "spec": 8,
+      "top-k": 20,
+      "ple-io": "ram",
+      "prefill-cpu-share": 0.5,
+      "fit-max-tokens": true,
+      "idle-sleep": 1800,
+      "expert-profile": "/mnt/storage/doot/models/basalt/qwen4exp-q5kxl-41x256.prof",
+      "expert-profile-save": "/mnt/storage/doot/models/basalt/qwen4exp-q5kxl-41x256.prof",
+      "expert-profile-save-every": 10
+    }
+  ],
+  "engine": {
+    "resident-experts": true,
+    "ram-reserve-mib": 6144,
+    "vram-reserve-mib": 450,
+    "prefill": "auto",
+    "prompt-cache": 6,
+    "checkpoint-pool-mib": 2048,
+    "conversation-cache-mib": 4096,
+    "conversation-cache-slots": 6,
+    "conversation-cache-min-free-mib": 6144,
+    "conversation-cache-disk-mib": 32768,
+    "conversation-cache-dir": "/mnt/storage/doot/models/basalt/conv_cache_q5"
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}
