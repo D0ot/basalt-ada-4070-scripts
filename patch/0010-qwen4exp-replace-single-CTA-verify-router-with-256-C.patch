@@ -1,0 +1,389 @@
+From a9cb99455c7fbd2137f3aa47838a9f87a4705dad Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 5 Dec 2026 19:48:10 +0000
+Subject: [PATCH 10/12] qwen4exp: replace single-CTA verify router with 256-CTA
+ weight-shared BF16 router
+
+---
+ .../models/qwen4exp/kernels/native_router.hpp |   6 +-
+ src/models/qwen4exp/kernels/native_router.cu  | 168 ++++++++----------
+ .../qwen4exp/kernels/route_window_parity.cpp  | 140 +++++++++++++++
+ 3 files changed, 219 insertions(+), 95 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/native_router.hpp b/include/basalt/models/qwen4exp/kernels/native_router.hpp
+index 7421cc9..2567942 100644
+--- a/include/basalt/models/qwen4exp/kernels/native_router.hpp
++++ b/include/basalt/models/qwen4exp/kernels/native_router.hpp
+@@ -23,9 +23,9 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
+ void route_prior_top10(const float* logits, const ResidentTabs& held, float lambda, int32_t* ids, float* weights, int n_tok,
+                        unsigned long long* counts, void* stream, int n_expert = 512, int k = 10);
+ 
+-/// Fused BF16 router GEMV + softmax + top-8 for Qwen4-35B-A3B (n_embd=2048, n_expert=256, k=8):
+-/// loads each token's x[2048] once into shared memory, computes & writes logits[n_tok, 256], and
+-/// selects top-8 ids/weights in the same CTA (saves 40 launches + 40 logit global round-trips per window).
++/// Weight-shared BF16 router GEMV + PDL softmax + top-8 for Qwen4-35B-A3B (n_embd=2048, n_expert=256, k=8):
++/// launches 256 single-wave CTAs across all SMs to read w_bf16 [256, 2048] once via 128-bit loads for 1..8 tokens
++/// (bit-identical per token across window widths), then runs PDL-overlapped L2-resident top-8 selection.
+ void fused_router_bf16_256_top8_multi(const float* x, const uint16_t* w_bf16, float* logits,
+                                       int32_t* ids, float* weights, int n_tok, void* stream);
+ }
+diff --git a/src/models/qwen4exp/kernels/native_router.cu b/src/models/qwen4exp/kernels/native_router.cu
+index 67ea7e3..6ecd222 100644
+--- a/src/models/qwen4exp/kernels/native_router.cu
++++ b/src/models/qwen4exp/kernels/native_router.cu
+@@ -247,118 +247,102 @@ void route_prior_top10(const float* logits, const ResidentTabs& held, float lamb
+ }
+ 
+ namespace {
+-__launch_bounds__(256, 2)
+-__global__ void fused_router_bf16_256_top8_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
+-                                                  float* __restrict__ logits, int32_t* __restrict__ ids,
+-                                                  float* __restrict__ weights) {
++// 1 CTA (128 threads = 4 warps) per expert row -> 256 CTAs across all SMs in a single resident wave on sm_89.
++// Issues both 128-bit weight loads up front (reading the 1 MiB BF16 router matrix ONCE across all n_tok=1..8 tokens),
++// keeps x[n_tok, 2048] (<= 64 KiB) in the 128 KiB L1 cache via float4 __ldg, and uses fixed per-token reduction order
++// so every token's logit is bit-identical regardless of window width T=1..8.
++template <int NT>
++__launch_bounds__(128, 8)
++__global__ void router_bf16_256_gemv_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
++                                                  float* __restrict__ logits, int n_tok) {
+     pdl_wait();
+-    __shared__ float s_x[2048];
+-    __shared__ float s_logits[256];
++    __shared__ float partials[NT][4];
+     const int tid = (int) threadIdx.x;
+     const int warp = tid >> 5;
+     const int lane = tid & 31;
+-    const int tok = (int) blockIdx.x;
++    const int e = (int) blockIdx.x;
+ 
+-    const float4* xt4 = reinterpret_cast<const float4*>(x + (size_t) tok * 2048);
+-    float4* sx4 = reinterpret_cast<float4*>(s_x);
+-    sx4[tid] = xt4[tid];
+-    sx4[tid + 256] = xt4[tid + 256];
+-    __syncthreads();
++    const uint4* we = reinterpret_cast<const uint4*>(w_bf16 + (size_t) e * 2048);
++    const uint4 wb0 = __ldg(we + tid);
++    const uint4 wb1 = __ldg(we + tid + 128);
+ 
+-    float* lt = logits + (size_t) tok * 256;
+-    const int e_base = warp * 32;
+-    for (int j = 0; j < 32; ++j) {
+-        const int e = e_base + j;
+-        const uint4* we = reinterpret_cast<const uint4*>(w_bf16 + (size_t) e * 2048);
+-        float acc = 0.0f;
+-#pragma unroll
+-        for (int it = 0; it < 8; ++it) {
+-            const int idx = it * 32 + lane;
+-            const uint4 wb = we[idx];
+-            const int k = idx * 8;
+-            const float4 x0 = sx4[k / 4];
+-            const float4 x1 = sx4[k / 4 + 1];
+-            const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&wb.x);
+-            const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&wb.y);
+-            const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&wb.z);
+-            const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&wb.w);
+-            const float2 f0 = __bfloat1622float2(b0);
+-            const float2 f1 = __bfloat1622float2(b1);
+-            const float2 f2 = __bfloat1622float2(b2);
+-            const float2 f3 = __bfloat1622float2(b3);
+-            acc = fmaf(f0.x, x0.x, acc);
+-            acc = fmaf(f0.y, x0.y, acc);
+-            acc = fmaf(f1.x, x0.z, acc);
+-            acc = fmaf(f1.y, x0.w, acc);
+-            acc = fmaf(f2.x, x1.x, acc);
+-            acc = fmaf(f2.y, x1.y, acc);
+-            acc = fmaf(f3.x, x1.z, acc);
+-            acc = fmaf(f3.y, x1.w, acc);
+-        }
+-        acc = warp_sum(acc);
+-        if (lane == 0) {
+-            s_logits[e] = acc;
+-            lt[e] = acc;
+-        }
+-    }
+-    __syncthreads();
++    const float2 f00 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb0.x));
++    const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb0.y));
++    const float2 f02 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb0.z));
++    const float2 f03 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb0.w));
++    const float2 f10 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb1.x));
++    const float2 f11 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb1.y));
++    const float2 f12 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb1.z));
++    const float2 f13 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb1.w));
+ 
+-    if (warp != 0) return;
+-    int32_t* id_out = ids + (size_t) tok * 8;
+-    float* w_out = weights + (size_t) tok * 8;
+-    float values[8];
+-#pragma unroll
+-    for (int i = 0; i < 8; ++i) values[i] = s_logits[lane + i * 32];
+-    float maximum = -INFINITY;
++    float acc[NT];
+ #pragma unroll
+-    for (int i = 0; i < 8; ++i) maximum = fmaxf(maximum, values[i]);
+-    maximum = warp_max(maximum);
+-    float sum = 0.0f;
+-#pragma unroll
+-    for (int i = 0; i < 8; ++i) {
+-        values[i] = expf(values[i] - maximum);
+-        sum += values[i];
+-    }
+-    const float reciprocal = 1.0f / warp_sum(sum);
+-#pragma unroll
+-    for (int i = 0; i < 8; ++i) {
+-        values[i] *= reciprocal;
+-        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+-    }
+-    float selected = 0.0f, selected_sum = 0.0f;
+-    for (int rank = 0; rank < 8; ++rank) {
+-        float best = values[0];
+-        int expert = lane;
++    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
++
+ #pragma unroll
+-        for (int i = 1; i < 8; ++i) {
+-            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
++    for (int t = 0; t < NT; ++t) {
++        if (t < n_tok) {
++            const float4* xt4 = reinterpret_cast<const float4*>(x + (size_t) t * 2048);
++            const float4 x00 = __ldg(xt4 + tid * 2);
++            const float4 x01 = __ldg(xt4 + tid * 2 + 1);
++            const float4 x10 = __ldg(xt4 + (tid + 128) * 2);
++            const float4 x11 = __ldg(xt4 + (tid + 128) * 2 + 1);
++            acc[t] = fmaf(f00.x, x00.x, acc[t]);
++            acc[t] = fmaf(f00.y, x00.y, acc[t]);
++            acc[t] = fmaf(f01.x, x00.z, acc[t]);
++            acc[t] = fmaf(f01.y, x00.w, acc[t]);
++            acc[t] = fmaf(f02.x, x01.x, acc[t]);
++            acc[t] = fmaf(f02.y, x01.y, acc[t]);
++            acc[t] = fmaf(f03.x, x01.z, acc[t]);
++            acc[t] = fmaf(f03.y, x01.w, acc[t]);
++            acc[t] = fmaf(f10.x, x10.x, acc[t]);
++            acc[t] = fmaf(f10.y, x10.y, acc[t]);
++            acc[t] = fmaf(f11.x, x10.z, acc[t]);
++            acc[t] = fmaf(f11.y, x10.w, acc[t]);
++            acc[t] = fmaf(f12.x, x11.x, acc[t]);
++            acc[t] = fmaf(f12.y, x11.y, acc[t]);
++            acc[t] = fmaf(f13.x, x11.z, acc[t]);
++            acc[t] = fmaf(f13.y, x11.w, acc[t]);
+         }
++    }
++
+ #pragma unroll
+-        for (int mask = 16; mask; mask >>= 1) {
+-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
++    for (int t = 0; t < NT; ++t) {
++        if (t < n_tok) {
++            const float wsum = warp_sum(acc[t]);
++            if (lane == 0) partials[t][warp] = wsum;
+         }
+-        if ((expert & 31) == lane) {
+-            values[expert / 32] = -INFINITY;
+-            id_out[rank] = expert;
+-            selected_sum += best;
+-        }
+-        if (rank == lane) selected = best;
+     }
+-    selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
+-    const float inverse_selected_sum = 1.0f / selected_sum;
+-    if (lane < 8) w_out[lane] = selected * inverse_selected_sum;
++    __syncthreads();
++
++    if (warp == 0 && lane < NT && lane < n_tok) {
++        const float sum = ((partials[lane][0] + partials[lane][1]) + partials[lane][2]) + partials[lane][3];
++        logits[(size_t) lane * 256 + e] = sum;
++    }
+ }
+ }  // namespace
+ 
+ void fused_router_bf16_256_top8_multi(const float* x, const uint16_t* w_bf16, float* logits,
+                                       int32_t* ids, float* weights, int n_tok, void* stream) {
+     if (!stream || n_tok < 1 || !x || !w_bf16 || !logits || !ids || !weights ||
+-        (((uintptr_t) x | (uintptr_t) w_bf16) & 15u) != 0)
++        (((uintptr_t) x | (uintptr_t) w_bf16) & 15u) != 0 || !valid(logits, (size_t) n_tok * 256 * 4) ||
++        !valid(ids, (size_t) n_tok * 8 * 4) || !valid(weights, (size_t) n_tok * 8 * 4))
+         throw std::invalid_argument("fused_router_bf16_256_top8_multi: invalid arguments or alignment");
+-    launch_pdl(fused_router_bf16_256_top8_kernel, dim3((unsigned) n_tok), dim3(256), 0,
+-               static_cast<cudaStream_t>(stream), x, w_bf16, logits, ids, weights);
++    cudaStream_t st = static_cast<cudaStream_t>(stream);
++    for (int t0 = 0; t0 < n_tok; t0 += 8) {
++        const int nc = n_tok - t0 < 8 ? n_tok - t0 : 8;
++        const float* xt = x + (size_t) t0 * 2048;
++        float* lt = logits + (size_t) t0 * 256;
++        if (nc == 1)
++            launch_pdl(router_bf16_256_gemv_multi_kernel<1>, dim3(256u), dim3(128u), 0, st, xt, w_bf16, lt, 1);
++        else if (nc == 2)
++            launch_pdl(router_bf16_256_gemv_multi_kernel<2>, dim3(256u), dim3(128u), 0, st, xt, w_bf16, lt, 2);
++        else if (nc <= 4)
++            launch_pdl(router_bf16_256_gemv_multi_kernel<4>, dim3(256u), dim3(128u), 0, st, xt, w_bf16, lt, nc);
++        else
++            launch_pdl(router_bf16_256_gemv_multi_kernel<8>, dim3(256u), dim3(128u), 0, st, xt, w_bf16, lt, nc);
++    }
++    launch_pdl(route<8, 8>, dim3((unsigned) n_tok), dim3(32, 8), 0, st, logits, ids, weights);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+diff --git a/tests/models/qwen4exp/kernels/route_window_parity.cpp b/tests/models/qwen4exp/kernels/route_window_parity.cpp
+index cd5a78e..2d18e05 100644
+--- a/tests/models/qwen4exp/kernels/route_window_parity.cpp
++++ b/tests/models/qwen4exp/kernels/route_window_parity.cpp
+@@ -6,6 +6,7 @@
+ // shaped like the router (2560 -> 256, top-10) and like the shared-expert gate (2560 -> 1).
+ #include "basalt/kernels/bf16_gemv.hpp"
+ #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
++#include "basalt/models/qwen4exp/kernels/native_router.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -70,6 +71,145 @@ int main() {
+             cudaFree(dw); cudaFree(dx); cudaFree(dy1); cudaFree(dyn);
+         }
+     }
++    // Qwen4-35B-A3B verify router (N=2048, E=256, K=8): fused_router_bf16_256_top8_multi width-invariance (T=1 vs T=2..8),
++    // exact tie-breaking, parity against bf16_gemv_fp32_mmvf_multi + native_router_top10_multi, and cold-L2 timing.
++    {
++        const int N2 = 2048, E2 = 256, K2 = 8, MT = 8;
++        cudaStream_t st = nullptr;
++        ck(cudaStreamCreate(&st), "stream");
++        std::vector<uint16_t> hw((size_t) E2 * N2);
++        std::vector<float> hx((size_t) MT * N2);
++        for (auto& v : hw) v = bf16(nd(rng) * 0.05f);
++        for (auto& v : hx) v = nd(rng);
++        uint16_t* dw = nullptr;
++        float *dx = nullptr, *dl1 = nullptr, *dln = nullptr, *dl_ref = nullptr;
++        float *dw1 = nullptr, *dwn = nullptr, *dw_ref = nullptr;
++        int32_t *di1 = nullptr, *din = nullptr, *di_ref = nullptr;
++        ck(cudaMalloc(&dw, hw.size() * 2), "dw2");
++        ck(cudaMalloc(&dx, hx.size() * 4), "dx2");
++        ck(cudaMalloc(&dl1, (size_t) MT * E2 * 4), "dl1");
++        ck(cudaMalloc(&dln, (size_t) MT * E2 * 4), "dln");
++        ck(cudaMalloc(&dl_ref, (size_t) MT * E2 * 4), "dl_ref");
++        ck(cudaMalloc(&dw1, (size_t) MT * K2 * 4), "dw1");
++        ck(cudaMalloc(&dwn, (size_t) MT * K2 * 4), "dwn");
++        ck(cudaMalloc(&dw_ref, (size_t) MT * K2 * 4), "dw_ref");
++        ck(cudaMalloc(&di1, (size_t) MT * K2 * 4), "di1");
++        ck(cudaMalloc(&din, (size_t) MT * K2 * 4), "din");
++        ck(cudaMalloc(&di_ref, (size_t) MT * K2 * 4), "di_ref");
++        ck(cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice), "up dw2");
++        ck(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "up dx2");
++
++        for (int t = 0; t < MT; ++t) {
++            basalt::kernels::fused_router_bf16_256_top8_multi(
++                dx + (size_t) t * N2, dw, dl1 + (size_t) t * E2, di1 + (size_t) t * K2, dw1 + (size_t) t * K2, 1, st);
++        }
++        ck(cudaStreamSynchronize(st), "sync t1");
++        std::vector<float> hl1((size_t) MT * E2), hw_1((size_t) MT * K2);
++        std::vector<int32_t> hi1((size_t) MT * K2);
++        ck(cudaMemcpy(hl1.data(), dl1, hl1.size() * 4, cudaMemcpyDeviceToHost), "hl1");
++        ck(cudaMemcpy(hw_1.data(), dw1, hw_1.size() * 4, cudaMemcpyDeviceToHost), "hw1");
++        ck(cudaMemcpy(hi1.data(), di1, hi1.size() * 4, cudaMemcpyDeviceToHost), "hi1");
++
++        for (int T = 1; T <= MT; ++T) {
++            ck(cudaMemsetAsync(dln, 0xff, (size_t) T * E2 * 4, st), "clr l");
++            basalt::kernels::fused_router_bf16_256_top8_multi(dx, dw, dln, din, dwn, T, st);
++            basalt::kernels::bf16_gemv_fp32_mmvf_multi(dx, N2, dw, dl_ref, E2, N2, E2, T, st);
++            basalt::kernels::native_router_top10_multi(dl_ref, di_ref, dw_ref, T, st, E2, K2);
++            ck(cudaStreamSynchronize(st), "sync tn");
++            std::vector<float> hln((size_t) T * E2), hwn((size_t) T * K2), hl_r((size_t) T * E2), hw_r((size_t) T * K2);
++            std::vector<int32_t> hin((size_t) T * K2), hi_r((size_t) T * K2);
++            ck(cudaMemcpy(hln.data(), dln, hln.size() * 4, cudaMemcpyDeviceToHost), "hln");
++            ck(cudaMemcpy(hwn.data(), dwn, hwn.size() * 4, cudaMemcpyDeviceToHost), "hwn");
++            ck(cudaMemcpy(hin.data(), din, hin.size() * 4, cudaMemcpyDeviceToHost), "hin");
++            ck(cudaMemcpy(hl_r.data(), dl_ref, hl_r.size() * 4, cudaMemcpyDeviceToHost), "hlr");
++            ck(cudaMemcpy(hw_r.data(), dw_ref, hw_r.size() * 4, cudaMemcpyDeviceToHost), "hwr");
++            ck(cudaMemcpy(hi_r.data(), di_ref, hi_r.size() * 4, cudaMemcpyDeviceToHost), "hir");
++
++            const bool width_eq = std::memcmp(hln.data(), hl1.data(), hln.size() * 4) == 0 &&
++                                  std::memcmp(hwn.data(), hw_1.data(), hwn.size() * 4) == 0 &&
++                                  std::memcmp(hin.data(), hi1.data(), hin.size() * 4) == 0;
++            float max_l_diff = 0.0f, max_w_diff = 0.0f;
++            int id_mismatch = 0;
++            for (size_t i = 0; i < hln.size(); ++i) max_l_diff = std::max(max_l_diff, std::fabs(hln[i] - hl_r[i]));
++            for (size_t i = 0; i < hin.size(); ++i) {
++                id_mismatch += (hin[i] != hi_r[i]);
++                max_w_diff = std::max(max_w_diff, std::fabs(hwn[i] - hw_r[i]));
++            }
++            const bool ok = width_eq && max_l_diff < 5e-5f && id_mismatch == 0 && max_w_diff < 5e-5f;
++            std::printf("  fused_router 2048->256 top8  T %d  width %s  max|dl|=%.2e  ids=%s
++",
++                        T, width_eq ? "bit-identical" : "DIFFERS", max_l_diff, id_mismatch ? "DIFFERS" : "exact");
++            if (!ok) ++bad;
++        }
++
++        // Exact tie-breaking check (all-zero weights -> all logits 0 -> experts 0..7 with weight 0.125)
++        ck(cudaMemsetAsync(dw, 0, hw.size() * 2, st), "zero dw");
++        basalt::kernels::fused_router_bf16_256_top8_multi(dx, dw, dln, din, dwn, MT, st);
++        ck(cudaStreamSynchronize(st), "sync tie");
++        std::vector<int32_t> tie_i((size_t) MT * K2);
++        std::vector<float> tie_w((size_t) MT * K2);
++        ck(cudaMemcpy(tie_i.data(), din, tie_i.size() * 4, cudaMemcpyDeviceToHost), "tie_i");
++        ck(cudaMemcpy(tie_w.data(), dwn, tie_w.size() * 4, cudaMemcpyDeviceToHost), "tie_w");
++        bool tie_ok = true;
++        for (int t = 0; t < MT; ++t) {
++            for (int r = 0; r < K2; ++r) {
++                if (tie_i[(size_t) t * K2 + r] != r || std::fabs(tie_w[(size_t) t * K2 + r] - 0.125f) > 1e-6f)
++                    tie_ok = false;
++            }
++        }
++        std::printf("  fused_router 256-way tie     T %d  %s
++", MT, tie_ok ? "exact (0..7)" : "*** FAIL ***");
++        if (!tie_ok) ++bad;
++
++        // Cold-L2 microbench: 40 distinct 1 MiB layer router matrices (40 MiB > 32 MiB sm_89 L2)
++        const int NL = 40, ITERS = 20;
++        uint16_t* dw_layers = nullptr;
++        if (cudaMalloc(&dw_layers, (size_t) NL * E2 * N2 * 2) == cudaSuccess) {
++            ck(cudaMemsetAsync(dw_layers, 0x3c, (size_t) NL * E2 * N2 * 2, st), "init 40L");
++            cudaEvent_t ev0, ev1;
++            cudaEventCreate(&ev0);
++            cudaEventCreate(&ev1);
++            for (int T : {1, 2, 4, 8}) {
++                for (int w = 0; w < 3; ++w)
++                    for (int l = 0; l < NL; ++l)
++                        basalt::kernels::fused_router_bf16_256_top8_multi(
++                            dx, dw_layers + (size_t) l * E2 * N2, dln, din, dwn, T, st);
++                cudaEventRecord(ev0, st);
++                for (int it = 0; it < ITERS; ++it)
++                    for (int l = 0; l < NL; ++l)
++                        basalt::kernels::fused_router_bf16_256_top8_multi(
++                            dx, dw_layers + (size_t) l * E2 * N2, dln, din, dwn, T, st);
++                cudaEventRecord(ev1, st);
++                cudaEventSynchronize(ev1);
++                float ms_fused = 0.0f;
++                cudaEventElapsedTime(&ms_fused, ev0, ev1);
++
++                cudaEventRecord(ev0, st);
++                for (int it = 0; it < ITERS; ++it)
++                    for (int l = 0; l < NL; ++l) {
++                        basalt::kernels::bf16_gemv_fp32_mmvf_multi(
++                            dx, N2, dw_layers + (size_t) l * E2 * N2, dl_ref, E2, N2, E2, T, st);
++                        basalt::kernels::native_router_top10_multi(dl_ref, di_ref, dw_ref, T, st, E2, K2);
++                    }
++                cudaEventRecord(ev1, st);
++                cudaEventSynchronize(ev1);
++                float ms_mmvf = 0.0f;
++                cudaEventElapsedTime(&ms_mmvf, ev0, ev1);
++                std::printf("  cold-40L bench T=%d: fused_router %.3f ms/40L (%.2f us/L) | mmvf+top8 %.3f ms/40L (%.2f us/L)
++",
++                            T, ms_fused / ITERS, (ms_fused * 1000.0f) / (ITERS * NL),
++                            ms_mmvf / ITERS, (ms_mmvf * 1000.0f) / (ITERS * NL));
++            }
++            cudaEventDestroy(ev0);
++            cudaEventDestroy(ev1);
++            cudaFree(dw_layers);
++        }
++
++        for (void* p : {(void*) dw, (void*) dx, (void*) dl1, (void*) dln, (void*) dl_ref,
++                        (void*) dw1, (void*) dwn, (void*) dw_ref, (void*) di1, (void*) din, (void*) di_ref})
++            cudaFree(p);
++        cudaStreamDestroy(st);
++    }
+     std::printf(bad ? "route_window_parity: %d FAILURES\n" : "route_window_parity OK\n", bad);
+     return bad ? 1 : 0;
+ }
+-- 
+2.39.5
+

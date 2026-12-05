@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/home/doot/repo/basalt-ada"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CFG_DIR="$ROOT/configs"
 BASALT_DIR="$ROOT/Basalt-Ada"
-BIN="$BASALT_DIR/bin/basalt"
 PY="$BASALT_DIR/.venv/bin/python"
 
 usage() {
   cat <<'EOF'
-Usage: ./run-qwen4.sh [MODE] [extra basalt serve args...]
+Usage: ./run-qwen4.sh [--build <v8|v7|build-v8|bin>] [MODE] [extra basalt serve args...]
 
 Available modes (default: 256k — 100% strict lossless):
   q5 | q5-256k | q5kxl             [UD-Q5_K_XL] 256K int8 KV + drafter=auto (DFlash2) + spec=8 + 64 GB RAM-safe .bcs cache (100% lossless)
@@ -28,6 +27,9 @@ Available modes (default: 256k — 100% strict lossless):
   direct | lowram                  256K int8 KV + NVMe Direct I/O PLE (~19 GiB RAM, template for UD-Q6_K_XL)
   nomtp | no-mtp                   256K int8 KV + spec=0 + suffix-draft=0 (pure AR baseline / debugging)
 
+Wrapper flags:
+  --build <v8|v7|build-v8|bin>     Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
+
 Common override flags (passed directly to `basalt serve`, overriding JSON values):
   --port 8081                 Bind alternate port (e.g., side-by-side with Strata on 8080)
   --host 0.0.0.0 --api-key K  Listen on LAN (requires --api-key or --api-key-file)
@@ -41,6 +43,7 @@ Common override flags (passed directly to `basalt serve`, overriding JSON values
   --debug                     Verbose request and raw output logging
 
 Optional environment variables:
+  BASALT_BUILD=v8             Same as --build v8 (selects Basalt-Ada/build-v8/basalt)
   PORT=8081                   Shortcut for --port 8081
   HOST=127.0.0.1              Shortcut for --host 127.0.0.1
   BASALT_MODEL=/path/to.basalt  Run the chosen preset with a different .basalt model file
@@ -48,21 +51,62 @@ Optional environment variables:
 
 Examples:
   ./run-qwen4.sh
-  ./run-qwen4.sh q5
+  ./run-qwen4.sh --build v8 q5
+  ./run-qwen4.sh --build v7 iq4 --port 8081 --request-lines
   ./run-qwen4.sh q5-dual --request-lines
-  ./run-qwen4.sh q5-lowram
-  ./run-qwen4.sh 512k --port 8081
-  ./run-qwen4.sh parallel --reasoning-effort high --request-lines
-  BASALT_MODEL=/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-Q5_K_XL.basalt ./run-qwen4.sh direct
+  BASALT_BUILD=v8 ./run-qwen4.sh 256k
 EOF
 }
+
+BUILD_SEL="${BASALT_BUILD:-}"
+if [[ "${1:-}" == "--build" ]]; then
+  BUILD_SEL="${2:?--build requires a version or directory (e.g. v8, v7, bin)}"
+  shift 2
+elif [[ "${1:-}" == --build=* ]]; then
+  BUILD_SEL="${1#--build=}"
+  shift
+fi
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "--list" ]]; then
   usage
   exit 0
 fi
 
-# Default: 256K 100% lossless Iteration 5 champion (if no args or first arg starts with '-')
+resolve_bin_dir() {
+  local sel="$1"
+  if [[ -n "$sel" ]]; then
+    sel="${sel#iter/}"
+    if [[ "$sel" == "bin" ]]; then
+      echo "$BASALT_DIR/bin"
+    elif [[ "$sel" == build-* ]]; then
+      echo "$BASALT_DIR/$sel"
+    elif [[ "$sel" =~ ^[0-9]+$ ]]; then
+      echo "$BASALT_DIR/build-v$sel"
+    elif [[ "$sel" == v* ]]; then
+      echo "$BASALT_DIR/build-$sel"
+    else
+      echo "$BASALT_DIR/$sel"
+    fi
+    return
+  fi
+  local br
+  br="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  if [[ "$br" =~ ^iter/(v[0-9A-Za-z._-]+)$ ]] && [[ -x "$BASALT_DIR/build-${BASH_REMATCH[1]}/basalt" ]]; then
+    echo "$BASALT_DIR/build-${BASH_REMATCH[1]}"
+  else
+    echo "$BASALT_DIR/bin"
+  fi
+}
+
+BIN_DIR="$(resolve_bin_dir "$BUILD_SEL")"
+BIN="$BIN_DIR/basalt"
+if [[ ! -x "$BIN" ]]; then
+  echo "ERROR: Engine binary not found or not executable: $BIN" >&2
+  echo "       Run './build-basalt.sh ${BUILD_SEL:-v8}' first or check './build-basalt.sh --list'." >&2
+  exit 1
+fi
+
+# Default: 256K 100% lossless preset (if no args or first arg starts with '-')
 if [[ $# -eq 0 || "${1:-}" == -* ]]; then
   MODE="256k"
 else
@@ -158,7 +202,7 @@ PYEOF
   CFG="$TMP_CFG"
 fi
 
-echo "[run-qwen4] mode=$MODE config=$CFG" >&2
+echo "[run-qwen4] mode=$MODE build=$(basename "$BIN_DIR") bin=$BIN config=$CFG" >&2
 
 if [[ -n "${LOG_FILE:-}" ]]; then
   mkdir -p "$(dirname "$LOG_FILE")"

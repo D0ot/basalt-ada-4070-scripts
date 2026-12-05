@@ -1,8 +1,8 @@
 From 06921e43b37dbb40566c598d9d45c972bcfc5022 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 15:18:48 +0800
-Subject: [PATCH 6/9] qwen4exp: wire q6k_vhead approx scoring for DFlash2 head
- and clean parity allocs
+Subject: [PATCH 06/12] qwen4exp: wire q6k_vhead approx scoring for DFlash2
+ head and clean parity allocs
 
 ---
  .../models/qwen4exp/decode/native_head.hpp    |  2 ++
@@ -11,7 +11,7 @@ Subject: [PATCH 6/9] qwen4exp: wire q6k_vhead approx scoring for DFlash2 head
  3 files changed, 37 insertions(+), 7 deletions(-)
 
 diff --git a/include/basalt/models/qwen4exp/decode/native_head.hpp b/include/basalt/models/qwen4exp/decode/native_head.hpp
-index 7a03013b3305..5a886d3bcf30 100644
+index 7a03013..5a886d3 100644
 --- a/include/basalt/models/qwen4exp/decode/native_head.hpp
 +++ b/include/basalt/models/qwen4exp/decode/native_head.hpp
 @@ -29,6 +29,8 @@ public:
@@ -24,7 +24,7 @@ index 7a03013b3305..5a886d3bcf30 100644
      int n_out() const { return n_out_; }
      uint64_t weight_bytes() const { return bytes_; }
 diff --git a/src/models/qwen4exp/decode/native_head.cpp b/src/models/qwen4exp/decode/native_head.cpp
-index e007ddadde24..3d20ce437aaa 100644
+index e007dda..3d20ce4 100644
 --- a/src/models/qwen4exp/decode/native_head.cpp
 +++ b/src/models/qwen4exp/decode/native_head.cpp
 @@ -163,6 +163,32 @@ bool NativeHead::run_rows(const float* mixed, int n_rows, void* xq_scratch, floa
@@ -61,7 +61,7 @@ index e007ddadde24..3d20ce437aaa 100644
  
  namespace {
 diff --git a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
-index 49014d5014a6..d58a4e7ec09b 100644
+index 49014d5..d58a4e7 100644
 --- a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
 +++ b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
 @@ -264,8 +264,9 @@ int run_width(int n_in, int rows, int iters) {
@@ -102,5 +102,5 @@ index 49014d5014a6..d58a4e7ec09b 100644
          ck(cudaMemcpy(hb.data(), pb, hb.size(), cudaMemcpyDeviceToHost), "pb");
          const bool pack_eq = std::memcmp(ha.data(), hb.data(), ha.size()) == 0;
 -- 
-2.56.1
+2.39.5
 

@@ -1,7 +1,7 @@
 From 4914023199349dae2bfb4e1b39d14778e94b765b Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 15:18:48 +0800
-Subject: [PATCH 7/9] qwen4exp: isolate DFlash2 sliding-window KV across
+Subject: [PATCH 07/12] qwen4exp: isolate DFlash2 sliding-window KV across
  session restores and pin host I/O
 
 ---
@@ -11,7 +11,7 @@ Subject: [PATCH 7/9] qwen4exp: isolate DFlash2 sliding-window KV across
  3 files changed, 77 insertions(+), 33 deletions(-)
 
 diff --git a/include/basalt/models/qwen4exp/decode/dflash2.hpp b/include/basalt/models/qwen4exp/decode/dflash2.hpp
-index 4a92e85a8ac6..2c511727aa38 100644
+index 4a92e85..2c51172 100644
 --- a/include/basalt/models/qwen4exp/decode/dflash2.hpp
 +++ b/include/basalt/models/qwen4exp/decode/dflash2.hpp
 @@ -67,6 +67,7 @@ public:
@@ -62,7 +62,7 @@ index 4a92e85a8ac6..2c511727aa38 100644
      int64_t kv_start_ = 0;
  };
 diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
-index 4d9fd8b86722..3c2d4166aeb6 100644
+index 4d9fd8b..3c2d416 100644
 --- a/src/models/qwen4exp/decode/dflash2.cpp
 +++ b/src/models/qwen4exp/decode/dflash2.cpp
 @@ -3,6 +3,7 @@
@@ -265,7 +265,7 @@ index 4d9fd8b86722..3c2d4166aeb6 100644
  
      {
 diff --git a/src/models/qwen4exp/serve/qfn_restore.cpp b/src/models/qwen4exp/serve/qfn_restore.cpp
-index 6b26d031de0c..38dff4308c50 100644
+index 6b26d03..38dff43 100644
 --- a/src/models/qwen4exp/serve/qfn_restore.cpp
 +++ b/src/models/qwen4exp/serve/qfn_restore.cpp
 @@ -17,6 +17,7 @@ bool QfnRequest::slot_draft_in(int slot) {
@@ -301,5 +301,5 @@ index 6b26d031de0c..38dff4308c50 100644
          cudaStreamSynchronize(runtime_.main_stream);
          for (auto& st : runtime_.stages) {
 -- 
-2.56.1
+2.39.5
 

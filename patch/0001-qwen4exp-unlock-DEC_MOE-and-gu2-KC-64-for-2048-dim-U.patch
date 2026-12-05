@@ -1,7 +1,7 @@
 From 0f27ba5cfe06c2e434bd1d844e22cd3269099011 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 13:40:51 +0800
-Subject: [PATCH 1/9] qwen4exp: unlock DEC_MOE and gu2 (KC=64) for 2048-dim
+Subject: [PATCH 01/12] qwen4exp: unlock DEC_MOE and gu2 (KC=64) for 2048-dim
  UD-IQ4_XS experts
 
 Qwen4-35B-A3B uses n_embd=2048 (KC=64 q8_1 blocks per row) and n_ff=512
@@ -42,7 +42,7 @@ Verification (RTX 4070 sm_89, CUDA 13.2.51, gcc-15):
  4 files changed, 24 insertions(+), 13 deletions(-)
 
 diff --git a/src/kernels/cuda/gu2.cuh b/src/kernels/cuda/gu2.cuh
-index f834b116bbc3..f8b6c5aecf2c 100644
+index f834b11..f8b6c5a 100644
 --- a/src/kernels/cuda/gu2.cuh
 +++ b/src/kernels/cuda/gu2.cuh
 @@ -328,7 +328,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
@@ -64,7 +64,7 @@ index f834b116bbc3..f8b6c5aecf2c 100644
  template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
  constexpr int GU2_ROWS = 16;   // rows per block: two a warp
 diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
-index 8a07c4e14a5d..2894a4c03b8f 100644
+index 8a07c4e..2894a4c 100644
 --- a/src/kernels/cuda/iq_kernels.cu
 +++ b/src/kernels/cuda/iq_kernels.cu
 @@ -3183,9 +3183,10 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
@@ -80,7 +80,7 @@ index 8a07c4e14a5d..2894a4c03b8f 100644
              return;
          }
 diff --git a/src/models/qwen4exp/kernels/dec_moe.cuh b/src/models/qwen4exp/kernels/dec_moe.cuh
-index dd43974add43..66e86421dd4d 100644
+index dd43974..66e8642 100644
 --- a/src/models/qwen4exp/kernels/dec_moe.cuh
 +++ b/src/models/qwen4exp/kernels/dec_moe.cuh
 @@ -521,9 +521,14 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
@@ -145,7 +145,7 @@ index dd43974add43..66e86421dd4d 100644
  #define DM_MIX(X) X(22, 16, 42)
  
 diff --git a/src/models/qwen4exp/kernels/dec_moe_host.cuh b/src/models/qwen4exp/kernels/dec_moe_host.cuh
-index 53fde474b01e..f35c05d37fd1 100644
+index 53fde47..f35c05d 100644
 --- a/src/models/qwen4exp/kernels/dec_moe_host.cuh
 +++ b/src/models/qwen4exp/kernels/dec_moe_host.cuh
 @@ -47,7 +47,7 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
@@ -158,5 +158,5 @@ index 53fde474b01e..f35c05d37fd1 100644
  }
  
 -- 
-2.56.1
+2.39.5
 

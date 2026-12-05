@@ -1,7 +1,7 @@
 From 19771bff90244f6d0f3c39525535b11e081dd09f Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 14:14:36 +0800
-Subject: [PATCH 4/9] qwen4exp: unlock 2048-dim Q6_K/Q8_0 two-stage vhead and
+Subject: [PATCH 04/12] qwen4exp: unlock 2048-dim Q6_K/Q8_0 two-stage vhead and
  multi-col q6k_head
 
 ---
@@ -17,7 +17,7 @@ Subject: [PATCH 4/9] qwen4exp: unlock 2048-dim Q6_K/Q8_0 two-stage vhead and
  9 files changed, 502 insertions(+), 305 deletions(-)
 
 diff --git a/include/basalt/models/qwen4exp/kernels/q6k_head.hpp b/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
-index 761149ca9b80..c090141649fd 100644
+index 761149c..c090141 100644
 --- a/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
 +++ b/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
 @@ -1,5 +1,5 @@
@@ -59,7 +59,7 @@ index 761149ca9b80..c090141649fd 100644
  /// The two-stage verify head for 1..8 columns: y[j * n_out + r] is row r's approximate logit from the copy, except
  /// for the rows within a margin of column j's 64th largest approximate logit, which are rescored exactly (the bits of
 diff --git a/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp b/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
-index 6df7ed713ae2..f0f491842f81 100644
+index 6df7ed7..f0f4918 100644
 --- a/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
 +++ b/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
 @@ -19,10 +19,10 @@
@@ -77,7 +77,7 @@ index 6df7ed713ae2..f0f491842f81 100644
  void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
  /// One column: y[r] = row rows[r] . x, the same bits; a negative entry reads row 0.
 diff --git a/src/models/qwen4exp/decode/native_head.cpp b/src/models/qwen4exp/decode/native_head.cpp
-index dfd37a7e7e91..e007ddadde24 100644
+index dfd37a7..e007dda 100644
 --- a/src/models/qwen4exp/decode/native_head.cpp
 +++ b/src/models/qwen4exp/decode/native_head.cpp
 @@ -35,7 +35,7 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& ou
@@ -127,7 +127,7 @@ index dfd37a7e7e91..e007ddadde24 100644
              basalt::kernels::native_quantize_q8_1(mixed, xq_scratch, n_in_, n_rows, stream);
              basalt::kernels::native_mmvq(type_, weights_, xq_scratch, logits, n_in_, n_out_, n_rows, stream);
 diff --git a/src/models/qwen4exp/kernels/q6k_head.cu b/src/models/qwen4exp/kernels/q6k_head.cu
-index e7d0f307e4e3..34d6e62361bf 100644
+index e7d0f30..34d6e62 100644
 --- a/src/models/qwen4exp/kernels/q6k_head.cu
 +++ b/src/models/qwen4exp/kernels/q6k_head.cu
 @@ -22,7 +22,27 @@ namespace {
@@ -814,7 +814,7 @@ index e7d0f307e4e3..34d6e62361bf 100644
      if (e != cudaSuccess) {
          basalt::log::error("basalt", "q6k_vhead: %s", cudaGetErrorString(e));
 diff --git a/src/models/qwen4exp/kernels/q80_vhead.cu b/src/models/qwen4exp/kernels/q80_vhead.cu
-index 9d7c77f22880..faa54a203766 100644
+index 9d7c77f..faa54a2 100644
 --- a/src/models/qwen4exp/kernels/q80_vhead.cu
 +++ b/src/models/qwen4exp/kernels/q80_vhead.cu
 @@ -20,8 +20,6 @@
@@ -1262,7 +1262,7 @@ index 9d7c77f22880..faa54a203766 100644
      cudaFuncGetAttributes(&fa, q80p_post_kernel);
      cudaFuncGetAttributes(&fa, q80p_fetch_kernel);
 diff --git a/src/models/qwen4exp/kernels/q80p.cuh b/src/models/qwen4exp/kernels/q80p.cuh
-index ccd5c346f2ac..8b9d5f400235 100644
+index ccd5c34..8b9d5f4 100644
 --- a/src/models/qwen4exp/kernels/q80p.cuh
 +++ b/src/models/qwen4exp/kernels/q80p.cuh
 @@ -11,10 +11,21 @@
@@ -1330,7 +1330,7 @@ index ccd5c346f2ac..8b9d5f400235 100644
          codes(nib, top, low, p, v0, v1);
          for (int j = 0; j < 4; ++j) {
 diff --git a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
-index e25f7d71a605..49014d5014a6 100644
+index e25f7d7..49014d5 100644
 --- a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
 +++ b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
 @@ -29,10 +29,9 @@ void ck(cudaError_t e, const char* w) {
@@ -1437,7 +1437,7 @@ index e25f7d71a605..49014d5014a6 100644
      return fail;
  }
 diff --git a/tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp b/tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp
-index 67581f60325b..7ba249cb5631 100644
+index 67581f6..7ba249c 100644
 --- a/tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp
 +++ b/tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp
 @@ -32,11 +32,11 @@ void ck(cudaError_t e, const char* w) {
@@ -1588,7 +1588,7 @@ index 67581f60325b..7ba249cb5631 100644
      return fail;
  }
 diff --git a/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp b/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
-index 1bf59eebcc0b..626f87cae7cb 100644
+index 1bf59ee..626f87c 100644
 --- a/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
 +++ b/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
 @@ -38,12 +38,11 @@ namespace {
@@ -1714,5 +1714,5 @@ index 1bf59eebcc0b..626f87cae7cb 100644
      return fail;
  }
 -- 
-2.56.1
+2.39.5
 

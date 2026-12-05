@@ -1,7 +1,7 @@
 From 505cf218e5c2676cf6cb02b6d46fd51371df1861 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 15:18:48 +0800
-Subject: [PATCH 5/9] qwen4exp: fix DFlash2 greedy proposal temp and wire
+Subject: [PATCH 05/12] qwen4exp: fix DFlash2 greedy proposal temp and wire
  DraftPolicy adaptive window
 
 ---
@@ -15,7 +15,7 @@ Subject: [PATCH 5/9] qwen4exp: fix DFlash2 greedy proposal temp and wire
  7 files changed, 39 insertions(+), 12 deletions(-)
 
 diff --git a/include/basalt/spec/draft_policy.hpp b/include/basalt/spec/draft_policy.hpp
-index 6a51ae51bd9d..0f9bad2e6877 100644
+index 6a51ae5..0f9bad2 100644
 --- a/include/basalt/spec/draft_policy.hpp
 +++ b/include/basalt/spec/draft_policy.hpp
 @@ -38,7 +38,8 @@ public:
@@ -38,7 +38,7 @@ index 6a51ae51bd9d..0f9bad2e6877 100644
      double lookup_rate(int match) const;   // current q for a match length
      double chance_rate(float chance) const;   // current q for a draft stated at `chance`
 diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
-index da72862b9eaa..6e28381720b4 100644
+index da72862..6e28381 100644
 --- a/src/models/qwen4exp/serve/qfn_decode.cpp
 +++ b/src/models/qwen4exp/serve/qfn_decode.cpp
 @@ -48,6 +48,12 @@ void QfnRequest::seed_tiers() {
@@ -93,7 +93,7 @@ index da72862b9eaa..6e28381720b4 100644
              if (drafted) {
                  drafted = runtime_.dflash2.draft_wait(runtime_.S_mtp - 1, drafts.data(), dprob.data(),
 diff --git a/src/models/qwen4exp/serve/qfn_request.hpp b/src/models/qwen4exp/serve/qfn_request.hpp
-index 01ce9ccd927e..3fa94d8d2474 100644
+index 01ce9cc..3fa94d8 100644
 --- a/src/models/qwen4exp/serve/qfn_request.hpp
 +++ b/src/models/qwen4exp/serve/qfn_request.hpp
 @@ -82,6 +82,7 @@ public:
@@ -105,7 +105,7 @@ index 01ce9ccd927e..3fa94d8d2474 100644
          if (runtime_.dflash2_on && !from_sfx) {
              runtime_.policy->observe_window(dprob_prev_, T, a, ms);
 diff --git a/src/models/qwen4exp/serve/qfn_state.hpp b/src/models/qwen4exp/serve/qfn_state.hpp
-index f8fa2e62f308..f325a188e785 100644
+index f8fa2e6..f325a18 100644
 --- a/src/models/qwen4exp/serve/qfn_state.hpp
 +++ b/src/models/qwen4exp/serve/qfn_state.hpp
 @@ -383,6 +383,7 @@ private:
@@ -117,7 +117,7 @@ index f8fa2e62f308..f325a188e785 100644
      std::vector<float> img_rows{};
      std::vector<const float*> row_ptr{};
 diff --git a/src/models/qwen4exp/serve/tier_profile.cpp b/src/models/qwen4exp/serve/tier_profile.cpp
-index 78c9d3a7f676..b2fd4d6a3433 100644
+index 78c9d3a..b2fd4d6 100644
 --- a/src/models/qwen4exp/serve/tier_profile.cpp
 +++ b/src/models/qwen4exp/serve/tier_profile.cpp
 @@ -263,10 +263,11 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
@@ -134,7 +134,7 @@ index 78c9d3a7f676..b2fd4d6a3433 100644
      // a request after this reads its whole prompt
      ckd_finish();
 diff --git a/src/models/qwen4exp/serve/verify.cpp b/src/models/qwen4exp/serve/verify.cpp
-index ac71ea01716d..914231648059 100644
+index ac71ea0..9142316 100644
 --- a/src/models/qwen4exp/serve/verify.cpp
 +++ b/src/models/qwen4exp/serve/verify.cpp
 @@ -246,7 +246,7 @@ int QfnRuntime::capture_windows() {
@@ -147,7 +147,7 @@ index ac71ea01716d..914231648059 100644
          policy.emplace(S, 0.03, false);   // MTP or lookup window, learned over the whole process
      }
 diff --git a/src/spec/draft_policy.cpp b/src/spec/draft_policy.cpp
-index fb9baac9296f..0b8edab3c17a 100644
+index fb9baac..0b8edab 100644
 --- a/src/spec/draft_policy.cpp
 +++ b/src/spec/draft_policy.cpp
 @@ -12,6 +12,9 @@ namespace {
@@ -189,5 +189,5 @@ index fb9baac9296f..0b8edab3c17a 100644
      return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
  }
 -- 
-2.56.1
+2.39.5
 
