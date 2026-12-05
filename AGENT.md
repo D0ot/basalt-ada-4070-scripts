@@ -23,7 +23,8 @@
 | 路径 | 角色与状态 |
 | :--- | :--- |
 | `run-qwen4.sh` | 统一启动脚本（默认 `256k`，支持模式切换、参数透传、`BASALT_MODEL` / `PORT` / `LOG_FILE` 覆盖） |
-| `basalt-qwen4-ud-iq4-xs-*.json` | 6 套生产预设配置（`256k` / `512k` / `parallel` / `64k` / `direct` / `nomtp`），v2 格式 |
+| `basalt-qwen4-ud-iq4-xs-*.json` | 7 套生产预设配置（`256k` / `512k` / `512k-fast` / `parallel` / `64k` / `direct` / `nomtp`），v2 格式 |
+| `Basalt-Ada/configs/iq4xs_512k_fast.json` | Iteration 2 极速 512K 配置档（同步覆盖为 `Basalt-Ada/basalt_config.json`） |
 | `Basalt-Ada/` | 上游源码仓库与构建产物（已在 `.gitignore` 中忽略，由其自身 Git 管理） |
 | `Basalt-Ada/bin/basalt` | 主推理引擎与 `serve` 启动入口（141 MB） |
 | `Basalt-Ada/bin/basalt-bench` / `basalt-probe` / `basalt-vision` | 基准测试、硬件探测与视觉辅助二进制 |
@@ -33,7 +34,9 @@
 | `/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt` | 阶段一已校验 15 段 `.basalt` v2 单文件包（30.689 GiB，含 `Q8_0` MTP，无视觉） |
 | `/mnt/storage/doot/models/basalt/conversation-cache/` | Basalt-Ada 专用磁盘会话缓存目录（与 Strata 的 `/mnt/storage/doot/conversation-spill` 隔离） |
 | `basalt_ada_deployment_plan.md` | 初始部署执行方案（归档参考） |
+| `basalt_ada_deployment_plan_iteration2.md` | Iteration 2 深度调优与对标方案（归档参考） |
 | `basalt_ada_implementation_report.md` | 阶段一完整实施报告与实测数据归档 |
+| `basalt_ada_implementation_report_iteration2.md` | Iteration 2 调优对标与 10K 代码实测报告 |
 
 ---
 
@@ -121,7 +124,7 @@ import sys, glob
 sys.path.insert(0, '/home/doot/repo/basalt-ada/Basalt-Ada')
 from serve.config import build_parser, check_engine_flags, engine_flags_of, model_settings
 known = engine_flags_of('/home/doot/repo/basalt-ada/Basalt-Ada/bin/basalt')
-for p in sorted(glob.glob('/home/doot/repo/basalt-ada/basalt-qwen4-*.json')):
+for p in [x for x in sorted(glob.glob('/home/doot/repo/basalt-ada/basalt-qwen4-*.json') + glob.glob('/home/doot/repo/basalt-ada/Basalt-Ada/configs/*.json')) if not x.endswith('.totals.json')]:
     ap = build_parser()
     a, extra, file_eng, cli_eng = model_settings(ap, ['--config', p])[0]
     check_engine_flags(file_eng, known, p)
@@ -167,5 +170,19 @@ cd /home/doot/repo/basalt-ada/Basalt-Ada
 6. **`prefill-cpu-share` 调优依据**：
    - 控制长 Prompt 预填充期间未命中 VRAM 的流式冷专家交由 CPU（AVX-512）计算的比例，保持固定值以确保确定性输出。
    - 本机 9950X + RTX 4070（PCIe 4.0 x16）实测 `0.5` 为平衡点（`5,042 tok/s`，较默认 `0.6` 提升 `+3.8%`），已写入全部预设 JSON。
-7. **Git 仓库边界**：
+7. **Iteration 2 关键调优发现**：
+   - `--vram-reserve-mib 450` + `--kv k8v4` 将 12 GB RTX 4070 的常驻专家槽位从 4,904 扩充至 **5,105**（整模型 50% 专家常驻显存），并完整支持 524,288 cells 弹性 KV；代价是 `k8v4` 预填充 `pp16384` 从 5,193 降至 4,321 tok/s（约 -17%）。
+   - `--relaxed-drafting 0.3` 为采样模式最佳甜点（`tg conv` +6.1% 至 133.0 tok/s，`tg struct` 159.8 tok/s），优于 `0.5`（128.1 tok/s），且贪婪解码（`temp=0`）与 `json_schema`/工具调用自动保持 100% 精确。
+   - `UD-IQ4_XS` 存在混合专家量化格式，触发 `device-planned MoE tail is off`，单流纯解码峰值在显存超频至 11,651 MHz 下仍受限于主机侧层同步与 Q2_0 MTP 草稿步长（10K 代码上下文代码段实测 136.7–144.3 tok/s，整体含思考 127.2–132.4 tok/s）。
+8. **Git 仓库边界**：
    - 外层 `/home/doot/repo/basalt-ada` 仅跟踪本工作区的脚本、预设 JSON、文档与配置；上游源码目录 `Basalt-Ada/` 保持在 `.gitignore` 中，避免嵌套仓库与大体积编译产物污染提交。
+
+---
+
+## 7. 双引擎日常分工建议（Basalt-Ada vs Strata）
+
+| 任务形态 | 推荐引擎与配置档 | 选择依据 |
+| :--- | :--- | :--- |
+| **10K–32K 轻量单轮问答 / 极致解码补全** | **Strata** (`UD-IQ4_XS` `mtp-512k`) 或 **Basalt-Ada** (`512k-fast`) | Strata 10K 代码解码峰值可达 ~170 tok/s；Basalt-Ada `512k-fast` 代码段 144 tok/s + `struct` 160 tok/s |
+| **大型代码库多轮 Agent / 重构 / 调试** | **Basalt-Ada**（`256k` / `512k-fast`，后续升级 `UD-Q5_K_XL` / `UD-Q6_K_XL`） | `4,170–5,193 tok/s` 极速预填充大幅压缩长上下文 TTFT（11K 冷启动仅 2.6 s）；原生 `/v1/messages` + `json_schema` 约束解码 + `parallel=2` 并发槽位 |
+| **带浏览器 / UI 截图的视觉联调** | **Basalt-Ada**（挂载 `mmproj` 后设 `"vision": "dynamic"`） | 平时占 `0 MiB` 显存，发图时临时借用专家槽位快速完成视觉编码 |

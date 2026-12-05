@@ -12,7 +12,8 @@ Usage: ./run-qwen4.sh [MODE] [extra basalt serve args...]
 
 Available modes (default: 256k):
   256k | mtp-256k | default   256K int8 KV + MTP spec=8 + RAM PLE + RAM/disk conversation cache (recommended)
-  512k | mtp-512k | agent     512K k8v4 KV + YaRN 2x + MTP spec=8 + 32 GiB disk conversation cache
+  512k | mtp-512k | agent     512K k8v4 KV + YaRN 2x + MTP spec=8 + 32 GiB disk conversation cache (lossless)
+  512k-fast | fast-512k       512K k8v4 KV + vram-reserve 450 + relaxed-drafting 0.3 (high-TPS interactive)
   parallel | p2               2 concurrent slots (subagents) + 256K int8 KV + MTP spec=8
   64k | mtp-64k | fast        64K int8 KV + MTP spec=8 (lightweight / max VRAM expert cache)
   direct | lowram             256K int8 KV + NVMe Direct I/O PLE (~19 GiB RAM, template for UD-Q6_K_XL)
@@ -62,6 +63,9 @@ case "$MODE" in
     ;;
   512k|mtp-512k|agent)
     CFG="$ROOT/basalt-qwen4-ud-iq4-xs-512k.json"
+    ;;
+  512k-fast|fast-512k)
+    CFG="$ROOT/basalt-qwen4-ud-iq4-xs-512k-fast.json"
     ;;
   parallel|p2)
     CFG="$ROOT/basalt-qwen4-ud-iq4-xs-parallel.json"
