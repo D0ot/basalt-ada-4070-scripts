@@ -35,6 +35,7 @@
     "checkpoint-pool-mib": 2048,
     "conversation-cache-mib": 4096,
     "conversation-cache-slots": 6,
+    "conversation-cache-eviction": "value",
     "conversation-cache-min-free-mib": 6144,
     "conversation-cache-disk-mib": 32768,
     "conversation-cache-dir": "/mnt/storage/doot/models/basalt/conv_cache_q5"

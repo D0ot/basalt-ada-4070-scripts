@@ -1,0 +1,3215 @@
+From df306e3b78b3f6a62c4f2238b3f9bcb1aa8473ea Mon Sep 17 00:00:00 2001
+From: Rhymno Orioque <raorioque16@gmail.com>
+Date: Sun, 6 Dec 2026 20:52:51 +0800
+Subject: [PATCH 21/30] qwen4exp: add opt-in Looped-Qwen4-35B-A3B sidecar
+ support (--loop)
+
+---
+ CMakeLists.txt                                |   5 +
+ .../basalt/models/qwen4exp/decode/verify.hpp  |   3 +
+ .../models/qwen4exp/kernels/loop_adapter.hpp  | 132 +++++
+ .../qwen4exp/kernels/native_qsa_indexer.hpp   |   2 +-
+ include/basalt/models/qwen4exp/options.hpp    |   6 +
+ src/models/qwen4exp/cli/loop_adapter.cpp      | 458 +++++++++++++++++
+ src/models/qwen4exp/cli/loop_adapter.hpp      |  19 +
+ src/models/qwen4exp/cli/options.cpp           |  42 +-
+ .../conversation/conversation_state.cpp       |  29 +-
+ src/models/qwen4exp/decode/session.cpp        |  53 +-
+ src/models/qwen4exp/decode/verify/commit.cpp  |  28 +-
+ .../qwen4exp/decode/verify/execution.cpp      |  15 +-
+ .../decode/verify/expert_resources.cpp        |   3 +-
+ .../qwen4exp/decode/verify/lifecycle.cpp      |  23 +-
+ src/models/qwen4exp/decode/verify/profile.cpp |   7 +-
+ src/models/qwen4exp/decode/verify/record.cpp  |  64 ++-
+ src/models/qwen4exp/decode/verify/record.hpp  |  17 +-
+ .../qwen4exp/decode/verify/record_gdn.cpp     |  30 +-
+ .../qwen4exp/decode/verify/record_head.cpp    |   4 +-
+ .../qwen4exp/decode/verify/record_inputs.cpp  |  21 +-
+ .../qwen4exp/decode/verify/record_layer.cpp   |  45 +-
+ .../qwen4exp/decode/verify/record_moe.cpp     |  48 +-
+ .../qwen4exp/decode/verify/record_qsa.cpp     |  28 +-
+ src/models/qwen4exp/flags.cpp                 |   6 +
+ src/models/qwen4exp/kernels/loop_ops.cu       | 478 ++++++++++++++++++
+ src/models/qwen4exp/load/decode.cpp           |   2 +-
+ src/models/qwen4exp/load/weights.cpp          |   8 +
+ src/models/qwen4exp/prefill/expert_fused.cpp  |   4 +-
+ src/models/qwen4exp/prefill/expert_stream.cpp |   4 +-
+ src/models/qwen4exp/prefill/experts.hpp       |   2 +
+ src/models/qwen4exp/prefill/layer.cpp         |  28 +-
+ src/models/qwen4exp/prefill/layout.cpp        |  24 +
+ src/models/qwen4exp/prefill/run.cpp           |  60 ++-
+ src/models/qwen4exp/prefill/run.hpp           |   6 +-
+ src/models/qwen4exp/prefill/state.hpp         |   4 +
+ src/models/qwen4exp/prefill/stream.cpp        |  20 +-
+ src/models/qwen4exp/qwen4exp.cmake            |   3 +-
+ .../qwen4exp/kernels/loop_ops_parity.cpp      | 378 ++++++++++++++
+ 38 files changed, 1956 insertions(+), 153 deletions(-)
+ create mode 100644 include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+ create mode 100644 src/models/qwen4exp/cli/loop_adapter.cpp
+ create mode 100644 src/models/qwen4exp/cli/loop_adapter.hpp
+ create mode 100644 src/models/qwen4exp/kernels/loop_ops.cu
+ create mode 100644 tests/models/qwen4exp/kernels/loop_ops_parity.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index febefa34e..6f05b6915 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -188,6 +188,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
+   src/models/qwen4exp/measure/dump_set.cpp
+   src/models/qwen4exp/cli/options.cpp
+   src/models/qwen4exp/cli/control_vectors.cpp
++  src/models/qwen4exp/cli/loop_adapter.cpp
+   src/models/qwen4exp/cli/report.cpp
+   src/models/qwen4exp/load/qfn_run.cpp)
+ target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories})
+@@ -2215,6 +2216,10 @@ if(BUILD_TESTING)
+   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine artifact ggml_quants ${_gpu_runtime_target})
+   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
+   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
++  add_executable(loop_ops_parity tests/models/qwen4exp/kernels/loop_ops_parity.cpp)
++  target_include_directories(loop_ops_parity PRIVATE ${_gpu_include_directories})
++  target_link_libraries(loop_ops_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
++  basalt_gpu_test(NAME loop_ops_parity COMMAND loop_ops_parity)
+   endif()
+   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
+   # reference, GPU dequantizers against to_float.
+diff --git a/include/basalt/models/qwen4exp/decode/verify.hpp b/include/basalt/models/qwen4exp/decode/verify.hpp
+index d4762800b..e55f739e3 100644
+--- a/include/basalt/models/qwen4exp/decode/verify.hpp
++++ b/include/basalt/models/qwen4exp/decode/verify.hpp
+@@ -650,6 +650,9 @@ private:
+     uint64_t arena_held_ = 0;
+     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
+     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
++    float *loop_anchor_ = nullptr, *loop_m0_ = nullptr, *loop_mprev_ = nullptr;
++    float *loop_cat_ = nullptr, *loop_mid_ = nullptr, *loop_delta_ = nullptr, *loop_rms_ = nullptr;
++    int64_t n_steps_ = 0, n_gdn_virt_ = 0, n_qsa_virt_ = 0;
+     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
+     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
+     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
+diff --git a/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp b/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+new file mode 100644
+index 000000000..c8d58e277
+--- /dev/null
++++ b/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+@@ -0,0 +1,132 @@
++// include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
++// Opt-in Looped-Qwen4-35B-A3B sidecar adapter state, virtual layer schedule, and CUDA kernels.
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace basalt::kernels {
++
++struct LoopStep {
++    int64_t phys_layer = 0;
++    int pass = 0;
++    int64_t gdn_slot = -1;
++    int64_t qsa_slot = -1;
++    bool has_mixer = false;
++    bool is_prelude_end = false;
++    bool is_core_start = false;
++    bool is_core_end = false;
++    bool is_final_pass = true;
++};
++
++class LoopAdapter {
++public:
++    LoopAdapter() = default;
++    ~LoopAdapter();
++    LoopAdapter(const LoopAdapter&) = delete;
++    LoopAdapter& operator=(const LoopAdapter&) = delete;
++
++    bool loaded() const { return loaded_; }
++    int64_t core_start() const { return core_start_; }
++    int64_t core_end() const { return core_end_; }
++    int num_passes() const { return num_passes_; }
++    int64_t hc() const { return hc_; }
++    int64_t hidden_size() const { return hidden_size_; }
++    int64_t rank() const { return rank_; }
++    bool delta_rms_match() const { return delta_rms_match_; }
++    bool sushi_compat() const { return sushi_compat_; }
++    float loopcd_omega() const { return loopcd_omega_; }
++    bool loopcd_ref_penult() const { return loopcd_ref_penult_; }
++    float loopcd_outlier_thresh() const { return loopcd_outlier_thresh_; }
++    uint64_t digest() const { return digest_; }
++
++    int64_t n_steps() const { return (int64_t) steps_.size(); }
++    int64_t n_gdn_virt() const { return n_gdn_virt_; }
++    int64_t n_qsa_virt() const { return n_qsa_virt_; }
++    const std::vector<LoopStep>& steps() const { return steps_; }
++    const LoopStep& step(int64_t s) const { return steps_[(size_t) s]; }
++    const std::vector<int64_t>& mixer_layers() const { return mixer_layers_; }
++    int mixer_index(int64_t phys_layer) const;
++
++    static bool build_schedule(int64_t n_layers, int64_t qsa_interval, int64_t core_start, int64_t core_end,
++                               int num_passes, const std::vector<int64_t>& mixer_layers,
++                               std::vector<LoopStep>& out_steps, int64_t& out_gdn, int64_t& out_qsa,
++                               std::string& err);
++
++    void reset();
++
++    // Populated by load_loop_adapter(); owned device buffers freed by reset() / destructor.
++    bool loaded_ = false;
++    int64_t core_start_ = 0;
++    int64_t core_end_ = 0;
++    int num_passes_ = 1;
++    int64_t hc_ = 4;
++    int64_t hidden_size_ = 2048;
++    int64_t rank_ = 128;
++    bool delta_rms_match_ = true;
++    bool sushi_compat_ = false;
++    float loopcd_omega_ = 0.0f;
++    bool loopcd_ref_penult_ = false;
++    float loopcd_outlier_thresh_ = 8.0f;
++    uint64_t digest_ = 0;
++    int64_t n_gdn_virt_ = 0;
++    int64_t n_qsa_virt_ = 0;
++    std::vector<int64_t> mixer_layers_;
++    std::vector<int> mixer_map_;   // indexed by phys_layer -> mixer_index or -1
++    std::vector<LoopStep> steps_;
++
++    float* d_entry_norm_a = nullptr;    // [hc, hidden]
++    float* d_entry_norm_s = nullptr;    // [hc, hidden]
++    uint16_t* d_entry_a = nullptr;      // BF16 [rank, 2 * hc * hidden]
++    uint16_t* d_entry_b = nullptr;      // BF16 [hc * hidden, rank]
++    std::vector<float*> d_entry_gs_tanh;
++    std::vector<float*> d_entry_gm_eff;
++
++    std::vector<float*> d_mix_norm;     // [M] -> F32 [hc, hidden]
++    std::vector<uint16_t*> d_mix_a;     // [M] -> BF16 [rank, hc * hidden]
++    std::vector<uint16_t*> d_mix_b;     // [M] -> BF16 [hc * hidden, rank]
++    std::vector<std::vector<float*>> d_mix_gamma_eff;             // [pass][mi]
++    std::vector<std::vector<float*>> d_mix_one_plus_dkappa_eff;   // [pass][mi]
++};
++
++LoopAdapter& loop_adapter();
++
++/// Flush pending HC write: R[t,h,d] += bo[t,d] * (2 * sigmoid(inj[t,h] / hc)).
++void loop_hc_flush(float* R, const float* bo, const float* inj, int64_t hc, int64_t N, int64_t T, void* stream);
++
++void loop_entry_prep_f32(const float* anchor, const float* m_prev, const float* norm_a, const float* norm_s,
++                         float* cat_f32, float* rms_a, float* rms_s, int64_t hc, int64_t N, int64_t T, float eps,
++                         void* stream);
++
++void loop_entry_prep_bf16(const float* anchor, const float* m_prev, const float* norm_a, const float* norm_s,
++                          uint16_t* cat_bf16, float* rms_a, float* rms_s, int64_t hc, int64_t N, int64_t T, float eps,
++                          void* stream);
++
++void loop_entry_finish(const float* anchor, const float* m_prev, const float* norm_s, const float* rms_a,
++                       const float* rms_s, const float* delta, const float* gs_tanh, const float* gm_eff,
++                       float* R_out, int64_t hc, int64_t N, int64_t T, bool delta_rms_match, float eps, void* stream);
++
++void loop_mixer_prep_f32(const float* m_prev, const float* norm_w, float* u_f32, int64_t hc, int64_t N, int64_t T,
++                         float eps, void* stream);
++
++void loop_mixer_prep_bf16(const float* m_prev, const float* norm_w, uint16_t* u_bf16, int64_t hc, int64_t N, int64_t T,
++                          float eps, void* stream);
++
++void loop_mixer_finish(const float* x, const float* delta, const float* one_plus_dkappa, const float* gamma,
++                       float* R_out, int64_t hc, int64_t N, int64_t T, bool delta_rms_match, float eps, void* stream);
++
++void loop_cd_hidden(const float* m_prev, const float* m_ref, float* R_out, int64_t hc, int64_t N, int64_t T,
++                    float omega, bool rms_match, float outlier_rms_thresh, float eps, void* stream);
++
++void loop_f32_to_bf16(const float* src, uint16_t* dst, int64_t count, void* stream);
++
++/// Decode composite helpers (T in 1..8, CUDA-graph capture safe).
++void loop_apply_workspace_entry_decode(const LoopAdapter& la, int pass, const float* anchor, const float* m_prev,
++                                       float* R_out, float* cat_f32, float* mid_f32, float* delta_f32, float* rms_buf,
++                                       int T, void* stream);
++
++void loop_apply_mixer_decode(const LoopAdapter& la, int pass, int mixer_idx, const float* x, const float* m_prev,
++                             float* R_out, float* u_f32, float* mid_f32, float* delta_f32, int T, void* stream);
++
++}  // namespace basalt::kernels
+diff --git a/include/basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp b/include/basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp
+index 44cde2622..95bbf4e61 100644
+--- a/include/basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp
++++ b/include/basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp
+@@ -39,7 +39,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
+ /// DEC_COMMIT: every QSA layer's commit in one launch - layer l's tail restored from tail_snap (mapped), then
+ /// rows raw + t * idx_dim appended at relative positions pos[t] (t < n_tok, < 0 skipped), as n_tok
+ /// native_qsa_indexer_append calls with pos_base 0 would, bitwise.
+-constexpr int kQsaCommitMaxLayers = 16;
++constexpr int kQsaCommitMaxLayers = 32;
+ struct QsaCommitLayer {
+     const float* raw = nullptr;
+     const float* tail_snap = nullptr;
+diff --git a/include/basalt/models/qwen4exp/options.hpp b/include/basalt/models/qwen4exp/options.hpp
+index de08d0700..24faceadc 100644
+--- a/include/basalt/models/qwen4exp/options.hpp
++++ b/include/basalt/models/qwen4exp/options.hpp
+@@ -124,6 +124,12 @@ struct Options : CommonOptions {
+     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
+     int64_t prompt_cache_every = 16384;
++    /// Opt-in looped core adapter directory or safetensors file (`Looped-Qwen4-35B-A3B`). Empty = disabled.
++    std::string loop_path;
++    int loop_depth = 0;                    ///< --loop-depth N (0 = adapter default num_passes)
++    float loopcd_omega = 0.0f;             ///< --loopcd-omega F (0.0 = off)
++    std::string loopcd_ref = "first";      ///< --loopcd-ref first|penult
++    float loopcd_outlier_thresh = 8.0f;    ///< --loopcd-outlier-thresh F (0 = off)
+ };
+ 
+ }  // namespace basalt::models::qwen4exp
+diff --git a/src/models/qwen4exp/cli/loop_adapter.cpp b/src/models/qwen4exp/cli/loop_adapter.cpp
+new file mode 100644
+index 000000000..f5b213229
+--- /dev/null
++++ b/src/models/qwen4exp/cli/loop_adapter.cpp
+@@ -0,0 +1,458 @@
++#include "basalt/models/qwen4exp/shared_names.hpp"
++#include "loop_adapter.hpp"
++
++#include "basalt/core/model_file.hpp"
++#include "basalt/log.hpp"
++#include "basalt/models/qwen4exp/decode/layout.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
++#include "basalt/models/qwen4exp/options.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <string>
++#include <vector>
++
++namespace basalt::models::qwen4exp::cli {
++namespace {
++
++using basalt::core::Json;
++using basalt::kernels::LoopAdapter;
++
++struct SafeTensorEntry {
++    std::string dtype;
++    std::vector<int64_t> shape;
++    uint64_t begin = 0;
++    uint64_t end = 0;
++};
++
++bool read_file_bytes(const std::filesystem::path& p, std::vector<uint8_t>& out, std::string& err) {
++    std::ifstream f(p, std::ios::binary | std::ios::ate);
++    if (!f) {
++        err = "cannot open " + p.string();
++        return false;
++    }
++    const std::streamoff sz = f.tellg();
++    if (sz < 0) {
++        err = "cannot stat " + p.string();
++        return false;
++    }
++    out.resize((size_t) sz);
++    f.seekg(0);
++    if (sz > 0 && !f.read(reinterpret_cast<char*>(out.data()), sz)) {
++        err = "cannot read " + p.string();
++        return false;
++    }
++    return true;
++}
++
++bool parse_safetensors(const std::vector<uint8_t>& buf, std::map<std::string, SafeTensorEntry>& entries,
++                       uint64_t& data_base, std::string& err) {
++    if (buf.size() < 8) {
++        err = "safetensors file too small";
++        return false;
++    }
++    uint64_t hdr_len = 0;
++    std::memcpy(&hdr_len, buf.data(), 8);
++    if (hdr_len == 0 || 8 + hdr_len > buf.size()) {
++        err = "invalid safetensors header length";
++        return false;
++    }
++    Json hdr;
++    if (!basalt::core::parse_json(reinterpret_cast<const char*>(buf.data() + 8), (size_t) hdr_len, hdr, err)) {
++        err = "safetensors JSON header: " + err;
++        return false;
++    }
++    if (!hdr.is_object()) {
++        err = "safetensors header is not an object";
++        return false;
++    }
++    data_base = 8 + hdr_len;
++    const uint64_t data_bytes = (uint64_t) buf.size() - data_base;
++    entries.clear();
++    for (const auto& [name, val] : hdr.members) {
++        if (name == "__metadata__") continue;
++        if (!val.is_object()) {
++            err = "safetensors entry '" + name + "' is not an object";
++            return false;
++        }
++        const Json* dt = val.get("dtype");
++        const Json* sh = val.get("shape");
++        const Json* off = val.get("data_offsets");
++        if (!dt || !dt->is_string() || !sh || !sh->is_array() || !off || !off->is_array() || off->items.size() != 2) {
++            err = "safetensors entry '" + name + "' missing dtype/shape/data_offsets";
++            return false;
++        }
++        SafeTensorEntry e;
++        e.dtype = dt->s;
++        for (const Json& s : sh->items) e.shape.push_back(s.i64());
++        e.begin = off->items[0].u64();
++        e.end = off->items[1].u64();
++        if (e.end < e.begin || e.end > data_bytes) {
++            err = "safetensors entry '" + name + "' has out-of-range offsets";
++            return false;
++        }
++        entries.emplace(name, std::move(e));
++    }
++    return true;
++}
++
++uint64_t fnv1a_step(uint64_t h, const void* data, size_t n) {
++    const auto* p = static_cast<const uint8_t*>(data);
++    for (size_t i = 0; i < n; ++i) {
++        h ^= p[i];
++        h *= 1099511628211ull;
++    }
++    return h;
++}
++
++template <typename T>
++bool upload_vec(const std::vector<T>& host, T*& dev, std::string& err) {
++    if (host.empty()) {
++        err = "internal: empty upload buffer";
++        return false;
++    }
++    const size_t bytes = host.size() * sizeof(T);
++    if (cudaMalloc(&dev, bytes) != cudaSuccess) {
++        err = "cudaMalloc failed for loop adapter tensor";
++        return false;
++    }
++    if (cudaMemcpy(dev, host.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
++        cudaFree(dev);
++        dev = nullptr;
++        err = "cudaMemcpy failed for loop adapter tensor";
++        return false;
++    }
++    return true;
++}
++
++bool get_f32_tensor(const std::vector<uint8_t>& buf, uint64_t data_base,
++                    const std::map<std::string, SafeTensorEntry>& entries, const std::string& name,
++                    int64_t expected_rows, int64_t expected_cols, std::vector<float>& out, std::string& err) {
++    auto it = entries.find(name);
++    if (it == entries.end()) {
++        err = "missing tensor '" + name + "'";
++        return false;
++    }
++    const SafeTensorEntry& e = it->second;
++    if (e.dtype != "F32") {
++        err = "tensor '" + name + "' must be F32, got " + e.dtype;
++        return false;
++    }
++    if (e.shape.size() != 2 || e.shape[0] != expected_rows || e.shape[1] != expected_cols) {
++        err = "tensor '" + name + "' has unexpected shape";
++        return false;
++    }
++    const size_t n = (size_t) expected_rows * (size_t) expected_cols;
++    if (e.end - e.begin != n * sizeof(float)) {
++        err = "tensor '" + name + "' byte size mismatch";
++        return false;
++    }
++    out.resize(n);
++    std::memcpy(out.data(), buf.data() + data_base + e.begin, n * sizeof(float));
++    return true;
++}
++
++bool get_bf16_transposed(const std::vector<uint8_t>& buf, uint64_t data_base,
++                         const std::map<std::string, SafeTensorEntry>& entries, const std::string& name,
++                         int64_t src_rows, int64_t src_cols, std::vector<uint16_t>& out_transposed, std::string& err) {
++    auto it = entries.find(name);
++    if (it == entries.end()) {
++        err = "missing tensor '" + name + "'";
++        return false;
++    }
++    const SafeTensorEntry& e = it->second;
++    if (e.dtype != "BF16") {
++        err = "tensor '" + name + "' must be BF16, got " + e.dtype;
++        return false;
++    }
++    if (e.shape.size() != 2 || e.shape[0] != src_rows || e.shape[1] != src_cols) {
++        err = "tensor '" + name + "' has unexpected shape";
++        return false;
++    }
++    const size_t n = (size_t) src_rows * (size_t) src_cols;
++    if (e.end - e.begin != n * sizeof(uint16_t)) {
++        err = "tensor '" + name + "' byte size mismatch";
++        return false;
++    }
++    const auto* src = reinterpret_cast<const uint16_t*>(buf.data() + data_base + e.begin);
++    out_transposed.resize(n);
++    // Input is [src_rows (in), src_cols (out)]; transpose to [src_cols (out), src_rows (in)] so reduction is contiguous.
++    for (int64_t r = 0; r < src_rows; ++r) {
++        for (int64_t c = 0; c < src_cols; ++c) {
++            out_transposed[(size_t) (c * src_rows + r)] = src[(size_t) (r * src_cols + c)];
++        }
++    }
++    return true;
++}
++
++}  // namespace
++
++bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, std::string& error) {
++    LoopAdapter& la = basalt::kernels::loop_adapter();
++    la.reset();
++    if (o.loop_path.empty()) return true;
++
++    std::filesystem::path in_path(o.loop_path);
++    std::filesystem::path json_path, st_path;
++    std::error_code ec;
++    if (std::filesystem::is_directory(in_path, ec)) {
++        json_path = in_path / "loop_adapter_mlx.json";
++        st_path = in_path / "loop_adapter_mlx.safetensors";
++    } else {
++        st_path = in_path;
++        json_path = in_path.parent_path() / "loop_adapter_mlx.json";
++        if (!std::filesystem::exists(json_path, ec)) {
++            json_path = in_path;
++            json_path.replace_extension(".json");
++        }
++    }
++
++    std::vector<uint8_t> json_bytes, st_bytes;
++    if (!read_file_bytes(json_path, json_bytes, error)) return false;
++    if (!read_file_bytes(st_path, st_bytes, error)) return false;
++
++    Json cfg;
++    if (!basalt::core::parse_json(reinterpret_cast<const char*>(json_bytes.data()), json_bytes.size(), cfg, error)) {
++        error = json_path.string() + ": " + error;
++        return false;
++    }
++    if (!cfg.is_object()) {
++        error = json_path.string() + ": root JSON must be an object";
++        return false;
++    }
++
++    auto req_int = [&](const char* k, int64_t& dst) -> bool {
++        const Json* v = cfg.get(k);
++        if (!v || !v->is_number()) {
++            error = json_path.string() + ": missing integer field '" + k + "'";
++            return false;
++        }
++        dst = v->i64();
++        return true;
++    };
++    auto opt_bool = [&](const char* k, bool def) -> bool {
++        const Json* v = cfg.get(k);
++        if (!v) return def;
++        if (v->type == Json::Type::Bool) return v->b;
++        return def;
++    };
++
++    auto opt_int = [&](const char* k, int64_t def) -> int64_t {
++        const Json* v = cfg.get(k);
++        return (v && v->is_number()) ? v->i64() : def;
++    };
++
++    int64_t num_layers = opt_int("num_layers", g.n_layers);
++    int64_t hidden_size = 0, hc = 0, core_start = 0, core_end = 0, json_passes = 0,
++            coda_lora_layers = opt_int("coda_lora_layers", 0), rank = opt_int("rank", 128);
++    if (!req_int("hidden_size", hidden_size) || !req_int("core_start", core_start) ||
++        !req_int("core_end", core_end) || !req_int("num_passes", json_passes)) {
++        return false;
++    }
++    if (const Json* hc_v = cfg.get("hc_count"); hc_v && hc_v->is_number()) hc = hc_v->i64();
++    else if (!req_int("hc", hc)) return false;
++
++    if (num_layers != g.n_layers || hidden_size != g.n_embd || hc != g.hc) {
++        error = "loop adapter geometry mismatch (expected layers=" + std::to_string(g.n_layers) +
++                " hidden=" + std::to_string(g.n_embd) + " hc=" + std::to_string(g.hc) + ")";
++        return false;
++    }
++    if (coda_lora_layers != 0) {
++        error = "loop adapter with coda_lora_layers != 0 is not supported";
++        return false;
++    }
++    if (const Json* sm = cfg.get("s_hat_mode"); sm && sm->is_string() && sm->s != "rms_match") {
++        error = "unsupported s_hat_mode '" + sm->s + "' (expected 'rms_match')";
++        return false;
++    }
++    if (const Json* ms = cfg.get("mixer_source"); ms && ms->is_string() && ms->s != "core_exit") {
++        error = "unsupported mixer_source '" + ms->s + "' (expected 'core_exit')";
++        return false;
++    }
++
++    int num_passes = (int) json_passes;
++    if (o.loop_depth > 0) {
++        if (o.loop_depth > (int) json_passes) {
++            error = "--loop-depth " + std::to_string(o.loop_depth) + " exceeds adapter num_passes (" +
++                    std::to_string(json_passes) + ")";
++            return false;
++        }
++        if (o.loop_depth < (int) json_passes) {
++            basalt::log::warn("basalt loop", "--loop-depth %d < adapter num_passes %lld; pass gates were folded for T=%lld",
++                              o.loop_depth, (long long) json_passes, (long long) json_passes);
++        }
++        num_passes = o.loop_depth;
++    }
++
++    const Json* ml = cfg.get("mixer_layers");
++    if (!ml || !ml->is_array() || ml->items.empty()) {
++        error = json_path.string() + ": missing mixer_layers array";
++        return false;
++    }
++    std::vector<int64_t> mixer_layers;
++    for (const Json& item : ml->items) {
++        const int64_t lid = item.i64();
++        if (lid < core_start || lid >= core_end) {
++            error = "mixer layer " + std::to_string(lid) + " outside core [" + std::to_string(core_start) + "," +
++                    std::to_string(core_end) + ")";
++            return false;
++        }
++        mixer_layers.push_back(lid);
++    }
++
++    const bool delta_rms_match = opt_bool("delta_rms_match", true);
++    const bool sushi_compat = opt_bool("sushi_compat", false);
++
++    std::map<std::string, SafeTensorEntry> entries;
++    uint64_t data_base = 0;
++    if (!parse_safetensors(st_bytes, entries, data_base, error)) return false;
++
++    // Infer rank from workspace_entry.entry_a_t [2*D, rank] if not explicitly in JSON.
++    if (auto it = entries.find("workspace_entry.entry_a_t"); it != entries.end() && it->second.shape.size() == 2) {
++        rank = it->second.shape[1];
++    }
++    if (rank <= 0 || (rank % 2) != 0) {
++        error = "invalid loop adapter rank " + std::to_string(rank);
++        return false;
++    }
++
++    const int64_t D = hc * hidden_size;
++    std::vector<basalt::kernels::LoopStep> steps;
++    int64_t n_gdn_virt = 0, n_qsa_virt = 0;
++    if (!LoopAdapter::build_schedule(g.n_layers, g.qsa_interval, core_start, core_end, num_passes, mixer_layers,
++                                     steps, n_gdn_virt, n_qsa_virt, error)) {
++        return false;
++    }
++
++    la.core_start_ = core_start;
++    la.core_end_ = core_end;
++    la.num_passes_ = num_passes;
++    la.hc_ = hc;
++    la.hidden_size_ = hidden_size;
++    la.rank_ = rank;
++    la.delta_rms_match_ = delta_rms_match;
++    la.sushi_compat_ = sushi_compat;
++    la.loopcd_omega_ = o.loopcd_omega;
++    la.loopcd_ref_penult_ = (o.loopcd_ref == "penult");
++    la.loopcd_outlier_thresh_ = o.loopcd_outlier_thresh;
++    la.mixer_layers_ = mixer_layers;
++    la.mixer_map_.assign((size_t) g.n_layers, -1);
++    for (size_t i = 0; i < mixer_layers.size(); ++i) la.mixer_map_[(size_t) mixer_layers[i]] = (int) i;
++    la.steps_ = std::move(steps);
++    la.n_gdn_virt_ = n_gdn_virt;
++    la.n_qsa_virt_ = n_qsa_virt;
++
++    auto fail = [&](const std::string& msg) -> bool {
++        la.reset();
++        error = msg;
++        return false;
++    };
++
++    std::vector<float> fbuf;
++    std::vector<uint16_t> ubuf;
++
++    if (!get_f32_tensor(st_bytes, data_base, entries, "workspace_entry.norm_a.weight", hc, hidden_size, fbuf, error) ||
++        !upload_vec(fbuf, la.d_entry_norm_a, error)) return fail(error);
++    if (!get_f32_tensor(st_bytes, data_base, entries, "workspace_entry.norm_s.weight", hc, hidden_size, fbuf, error) ||
++        !upload_vec(fbuf, la.d_entry_norm_s, error)) return fail(error);
++    if (!get_bf16_transposed(st_bytes, data_base, entries, "workspace_entry.entry_a_t", 2 * D, rank, ubuf, error) ||
++        !upload_vec(ubuf, la.d_entry_a, error)) return fail(error);
++    if (!get_bf16_transposed(st_bytes, data_base, entries, "workspace_entry.entry_b_t", rank, D, ubuf, error) ||
++        !upload_vec(ubuf, la.d_entry_b, error)) return fail(error);
++
++    la.d_entry_gs_tanh.assign((size_t) num_passes, nullptr);
++    la.d_entry_gm_eff.assign((size_t) num_passes, nullptr);
++    for (int p = 1; p < num_passes; ++p) {
++        const std::string pfx = "pass." + std::to_string(p) + ".workspace_entry.";
++        if (!get_f32_tensor(st_bytes, data_base, entries, pfx + "gs_tanh", hc, hidden_size, fbuf, error) ||
++            !upload_vec(fbuf, la.d_entry_gs_tanh[(size_t) p], error)) return fail(error);
++
++        const std::string gm_tanh_name = pfx + "gm_tanh";
++        const std::string gm_raw_name = pfx + "gm";
++        if (entries.count(gm_tanh_name)) {
++            if (!get_f32_tensor(st_bytes, data_base, entries, gm_tanh_name, hc, hidden_size, fbuf, error))
++                return fail(error);
++        } else {
++            if (!get_f32_tensor(st_bytes, data_base, entries, gm_raw_name, hc, hidden_size, fbuf, error))
++                return fail(error);
++            if (!sushi_compat) {
++                for (float& v : fbuf) v = std::tanh(v);
++            }
++        }
++        if (!upload_vec(fbuf, la.d_entry_gm_eff[(size_t) p], error)) return fail(error);
++    }
++
++    const size_t M = mixer_layers.size();
++    la.d_mix_norm.assign(M, nullptr);
++    la.d_mix_a.assign(M, nullptr);
++    la.d_mix_b.assign(M, nullptr);
++    la.d_mix_gamma_eff.assign((size_t) num_passes, std::vector<float*>(M, nullptr));
++    la.d_mix_one_plus_dkappa_eff.assign((size_t) num_passes, std::vector<float*>(M, nullptr));
++
++    for (size_t mi = 0; mi < M; ++mi) {
++        const std::string mpfx = "mixer." + std::to_string(mixer_layers[mi]) + ".";
++        if (!get_f32_tensor(st_bytes, data_base, entries, mpfx + "norm.weight", hc, hidden_size, fbuf, error) ||
++            !upload_vec(fbuf, la.d_mix_norm[mi], error)) return fail(error);
++        if (!get_bf16_transposed(st_bytes, data_base, entries, mpfx + "mix_a_t", D, rank, ubuf, error) ||
++            !upload_vec(ubuf, la.d_mix_a[mi], error)) return fail(error);
++        if (!get_bf16_transposed(st_bytes, data_base, entries, mpfx + "mix_b_t", rank, D, ubuf, error) ||
++            !upload_vec(ubuf, la.d_mix_b[mi], error)) return fail(error);
++
++        for (int p = 1; p < num_passes; ++p) {
++            const std::string ppfx = "pass." + std::to_string(p) + "." + mpfx;
++            const std::string g_tanh = ppfx + "gamma_tanh";
++            const std::string g_raw = ppfx + "gamma";
++            if (entries.count(g_tanh)) {
++                if (!get_f32_tensor(st_bytes, data_base, entries, g_tanh, hc, hidden_size, fbuf, error))
++                    return fail(error);
++            } else {
++                if (!get_f32_tensor(st_bytes, data_base, entries, g_raw, hc, hidden_size, fbuf, error))
++                    return fail(error);
++                if (!sushi_compat) {
++                    for (float& v : fbuf) v = std::tanh(v);
++                }
++            }
++            if (!upload_vec(fbuf, la.d_mix_gamma_eff[(size_t) p][mi], error)) return fail(error);
++
++            const std::string k_tanh = ppfx + "one_plus_dkappa_tanh";
++            const std::string k_raw = ppfx + "one_plus_dkappa";
++            if (entries.count(k_tanh)) {
++                if (!get_f32_tensor(st_bytes, data_base, entries, k_tanh, hc, hidden_size, fbuf, error))
++                    return fail(error);
++            } else {
++                if (!get_f32_tensor(st_bytes, data_base, entries, k_raw, hc, hidden_size, fbuf, error))
++                    return fail(error);
++                if (!sushi_compat) {
++                    for (float& v : fbuf) v = 1.0f + std::tanh(v);
++                }
++            }
++            if (!upload_vec(fbuf, la.d_mix_one_plus_dkappa_eff[(size_t) p][mi], error)) return fail(error);
++        }
++    }
++
++    uint64_t h = 14695981039346656037ull;
++    h = fnv1a_step(h, st_bytes.data(), st_bytes.size());
++    h = fnv1a_step(h, &num_passes, sizeof(num_passes));
++    h = fnv1a_step(h, &la.loopcd_omega_, sizeof(la.loopcd_omega_));
++    h = fnv1a_step(h, &la.loopcd_ref_penult_, sizeof(la.loopcd_ref_penult_));
++    h = fnv1a_step(h, &la.loopcd_outlier_thresh_, sizeof(la.loopcd_outlier_thresh_));
++    la.digest_ = h;
++    la.loaded_ = true;
++
++    basalt::log::info("basalt loop", "loaded %s: core=[%lld,%lld) T=%d (%lld virtual steps: %lld GDN, %lld QSA), "
++                      "rank=%lld delta_rms_match=%d sushi_compat=%d loopcd_omega=%.3g (%s)",
++                      st_path.string().c_str(), (long long) core_start, (long long) core_end, num_passes,
++                      (long long) la.n_steps(), (long long) n_gdn_virt, (long long) n_qsa_virt, (long long) rank,
++                      delta_rms_match ? 1 : 0, sushi_compat ? 1 : 0, (double) la.loopcd_omega_,
++                      la.loopcd_ref_penult_ ? "penult" : "first");
++    return true;
++}
++
++}  // namespace basalt::models::qwen4exp::cli
+diff --git a/src/models/qwen4exp/cli/loop_adapter.hpp b/src/models/qwen4exp/cli/loop_adapter.hpp
+new file mode 100644
+index 000000000..0b58f57ff
+--- /dev/null
++++ b/src/models/qwen4exp/cli/loop_adapter.hpp
+@@ -0,0 +1,19 @@
++// Load the opt-in Looped-Qwen4-35B-A3B sidecar adapter.
++#pragma once
++
++#include "basalt/models/qwen4exp/shared_names.hpp"
++#include <string>
++
++namespace basalt::core {
++struct ModelGeometry;
++}
++
++namespace basalt::models::qwen4exp {
++struct Options;
++}
++
++namespace basalt::models::qwen4exp::cli {
++
++bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, std::string& error);
++
++}  // namespace basalt::models::qwen4exp::cli
+diff --git a/src/models/qwen4exp/cli/options.cpp b/src/models/qwen4exp/cli/options.cpp
+index f1d30c9bd..832e8796f 100644
+--- a/src/models/qwen4exp/cli/options.cpp
++++ b/src/models/qwen4exp/cli/options.cpp
+@@ -129,6 +129,42 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
+                              "session, which a layer split does not have; run them on one GPU (--gpu 0)");
+         return 2;
+     }
++    if (!o.loop_path.empty()) {
++        if (o.loopcd_ref != "first" && o.loopcd_ref != "penult") {
++            basalt::log::error("basalt generate", "--loopcd-ref must be 'first' or 'penult', got '%s'",
++                               o.loopcd_ref.c_str());
++            return 2;
++        }
++        if (!std::isfinite(o.loopcd_omega)) {
++            basalt::log::error("basalt generate", "--loopcd-omega must be finite");
++            return 2;
++        }
++        if (!std::isfinite(o.loopcd_outlier_thresh) || o.loopcd_outlier_thresh < 0.0f) {
++            basalt::log::error("basalt generate", "--loopcd-outlier-thresh must be finite and >= 0");
++            return 2;
++        }
++        if (o.loop_depth != 0 && o.loop_depth < 2) {
++            basalt::log::error("basalt generate", "--loop-depth must be >= 2 (or 0 for adapter default)");
++            return 2;
++        }
++        if (multi_gpu || o.gpus.mode == basalt::program::GpuMode::Split || o.gpus.diag_same) {
++            basalt::log::error("basalt generate", "--loop currently requires single-GPU execution without layer split");
++            return 2;
++        }
++        if (o.batch > 0) {
++            basalt::log::error("basalt generate", "--loop does not support --batch > 0 yet");
++            return 2;
++        }
++        if (o.no_capture || o.gpu_only_full || o.gpu_stages || o.stage_timing || o.graph_only || o.no_pool) {
++            basalt::log::error("basalt generate", "--loop does not support --no-capture, --gpu-only-full, "
++                               "--gpu-stages, --stage-timing, --graph-only, or --no-pool");
++            return 2;
++        }
++        if (!o.serve && o.prefill_chunk <= 0 && o.tokens.size() > 1) {
++            basalt::log::error("basalt generate", "--loop with multi-token CLI prompt requires batched --prefill");
++            return 2;
++        }
++    }
+ 
+     return std::nullopt;
+ }
+@@ -146,9 +182,9 @@ std::optional<int> validate_kv_streaming(const Options& o) {
+ }
+ 
+ bool normalize_speculation_options(Options& o) {
+-    // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
+-    // is a one-token window through the verify path.
+-    const bool no_spec = o.serve && o.spec < 2;
++    // --serve (or --loop) with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and
++    // every step is a one-token window through the verify path.
++    const bool no_spec = (o.serve || !o.loop_path.empty()) && o.spec < 2;
+     if (no_spec) {
+         o.spec = 1;   // one-token windows; the verifier is still sized for 2 or more tokens
+         o.suffix_draft = 0;
+diff --git a/src/models/qwen4exp/conversation/conversation_state.cpp b/src/models/qwen4exp/conversation/conversation_state.cpp
+index 34cf9061c..cbb2920e4 100644
+--- a/src/models/qwen4exp/conversation/conversation_state.cpp
++++ b/src/models/qwen4exp/conversation/conversation_state.cpp
+@@ -1,5 +1,6 @@
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "conversation_checked.hpp"
+ 
+ #include <algorithm>
+@@ -12,12 +13,26 @@ using conversation_detail::add;
+ using conversation_detail::product;
+ 
+ std::array<int64_t, 18> geometry_key(const ModelGeometry& g) {
+-    return {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_k_heads,
++    const auto& la = basalt::kernels::loop_adapter();
++    const int64_t layers_or_loop = la.loaded()
++        ? static_cast<int64_t>((la.digest() & 0x3fffffffffffffffULL) | (1ULL << 62))
++        : g.n_layers;
++    return {g.n_embd, layers_or_loop, g.qsa_interval, g.ssm_state_size, g.ssm_k_heads,
+             g.ssm_v_heads, g.ssm_d_conv, g.ssm_conv_channels, g.ssm_value_dim,
+             g.n_head, g.n_head_kv, g.head_dim, g.idx_q_heads, g.idx_key_dim,
+             g.hc, g.hc_lr, g.n_expert, g.n_ff};
+ }
+ 
++int64_t effective_n_gdn(const ModelGeometry& g) {
++    const auto& la = basalt::kernels::loop_adapter();
++    return la.loaded() ? la.n_gdn_virt() : g.n_gdn_layers();
++}
++
++int64_t effective_n_qsa(const ModelGeometry& g) {
++    const auto& la = basalt::kernels::loop_adapter();
++    return la.loaded() ? la.n_qsa_virt() : g.n_qsa_layers();
++}
++
+ bool fail(std::string& error, const char* message) {
+     error = std::string("conversation snapshot: ") + message;
+     return false;
+@@ -109,11 +124,13 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
+     const auto key = geometry_key(g);
+     for (size_t i = 0; i < key.size(); ++i)
+         if (key[i] < 0 || (i != 1 && key[i] == 0)) return fail(error, "invalid model geometry");
++    const int64_t n_gdn = effective_n_gdn(g);
++    const int64_t n_qsa = effective_n_qsa(g);
+     size_t recurrence = 0, convolution = 0;
+     if (!product(recurrence, {(uint64_t) g.ssm_state_size, (uint64_t) g.ssm_v_heads, (uint64_t) g.ssm_state_size}) ||
+         !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
+         !add(recurrence, convolution) ||
+-        !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
++        !product(z.gdn, {(uint64_t) n_gdn, recurrence, sizeof(float)}) ||
+         !product(z.ple, {basalt::kernels::NG_HIST, (uint64_t) g.hc_dim(), sizeof(float)}) ||
+         !product(z.tail, {(uint64_t) (basalt::kernels::qsa_real_shapes().idx_block - 1),
+                           (uint64_t) g.idx_key_dim, sizeof(float)}) ||
+@@ -121,9 +138,9 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
+         return fail(error, "running-state byte count overflow");
+     z.block_pos = sizeof(int32_t);
+     size_t total = 0;
+-    if (!product(total, {(uint64_t) g.n_qsa_layers(), z.tail}) ||
+-        !product(total, {(uint64_t) g.n_qsa_layers(), z.dead}) ||
+-        !product(total, {(uint64_t) g.n_qsa_layers(), z.block_pos}))
++    if (!product(total, {(uint64_t) n_qsa, z.tail}) ||
++        !product(total, {(uint64_t) n_qsa, z.dead}) ||
++        !product(total, {(uint64_t) n_qsa, z.block_pos}))
+         return fail(error, "indexer byte count overflow");
+     return true;
+ }
+@@ -131,7 +148,7 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
+ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, ConversationStateSizes& z,
+                                 std::string& error) {
+     if (!conversation_state_sizes(g, z, error)) return false;
+-    const int64_t n_gdn = g.n_gdn_layers(), n_qsa = g.n_qsa_layers();
++    const int64_t n_gdn = effective_n_gdn(g), n_qsa = effective_n_qsa(g);
+     if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
+         ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
+         return fail(error, "invalid session layer carve");
+diff --git a/src/models/qwen4exp/decode/session.cpp b/src/models/qwen4exp/decode/session.cpp
+index 8b178f823..d4b762b74 100644
+--- a/src/models/qwen4exp/decode/session.cpp
++++ b/src/models/qwen4exp/decode/session.cpp
+@@ -5,6 +5,7 @@
+ #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+ 
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/kernels/elementwise.hpp"
+ #include "basalt/kernels/quantize_act.hpp"
+ #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+@@ -38,6 +39,27 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
+            (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+ }
+ 
++void session_state_counts(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi,
++                          int64_t& q_ord0, int64_t& q_alloc, int64_t& q_total,
++                          int64_t& gdn_ord0, int64_t& gdn_alloc) {
++    const auto& la = basalt::kernels::loop_adapter();
++    if (la.loaded() && layer_lo == 0 && layer_hi == g.n_layers) {
++        q_ord0 = 0;
++        q_total = la.n_qsa_virt();
++        q_alloc = std::max<int64_t>(q_total, g.n_qsa_layers() > 0 ? 1 : 0);
++        gdn_ord0 = 0;
++        gdn_alloc = la.n_gdn_virt();
++        return;
++    }
++    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
++    const int64_t q_n_range = layer_hi / I - layer_lo / I;
++    q_ord0 = layer_lo / I;
++    q_total = g.n_qsa_layers();
++    q_alloc = std::max<int64_t>(q_n_range, q_total > 0 ? 1 : 0);
++    gdn_ord0 = layer_lo - layer_lo / I;
++    gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
++}
++
+ }  // namespace
+ 
+ /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
+@@ -49,16 +71,13 @@ static uint64_t ple_hist_bytes() {
+ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
+     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+     if (layer_lo < 0) layer_lo = 0;
+-    // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
+-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+-    const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
+-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
+-    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
++    int64_t q_ord0 = 0, q_n = 0, q_total = 0, gdn_ord0 = 0, gdn_n = 0;
++    session_state_counts(g, layer_lo, layer_hi, q_ord0, q_n, q_total, gdn_ord0, gdn_n);
+     uint64_t n = 0;
+     n += gdn_buffers_bytes(g);
+     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+     // One QSA state carries the RoPE table; the others borrow it.
+-    if (g.n_qsa_layers() > 0)
++    if (q_total > 0)
+         n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
+     n += qsa_buffers_bytes(g, max_cells);
+     n += moe_buffers_bytes(g, k);
+@@ -83,12 +102,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
+     s.k = k;
+     s.layer_lo = layer_lo;
+     s.layer_hi = layer_hi;
+-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+-    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+-    s.qsa_ord0 = layer_lo / I;
+-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+-    s.gdn_ord0 = layer_lo - layer_lo / I;
+-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
++    int64_t q_total = 0;
++    session_state_counts(g, layer_lo, layer_hi, s.qsa_ord0, s.qsa_alloc, q_total, s.gdn_ord0, s.gdn_alloc);
+ 
+     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
+     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+@@ -99,8 +114,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
+     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
+     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
+     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
+-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
++    s.qsa_state_arena = take(q_total > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
++    s.qsa_states = new QsaState[(size_t) q_total]();
+     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
+ 
+     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
+@@ -223,18 +238,14 @@ uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_
+         used = align_up(used + bytes, SESSION_STATE_ALIGN);
+         return r;
+     };
+-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+-    const int64_t q_n_range = layer_hi / I - layer_lo / I;
++    int64_t q_total = 0;
+     s.max_cells = max_cells;
+     s.k = k;
+     s.layer_lo = layer_lo;
+     s.layer_hi = layer_hi;
+-    s.qsa_ord0 = layer_lo / I;
+-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);   // the primary state, as session_init
+-    s.gdn_ord0 = layer_lo - layer_lo / I;
+-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
++    session_state_counts(g, layer_lo, layer_hi, s.qsa_ord0, s.qsa_alloc, q_total, s.gdn_ord0, s.gdn_alloc);
+     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+-    if (s.qsa_states == nullptr && g.n_qsa_layers() > 0) s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
++    if (s.qsa_states == nullptr && q_total > 0) s.qsa_states = new QsaState[(size_t) q_total]();
+     const uint64_t per = qsa_prompt_state_bytes(g, max_cells);
+     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_prompt_state_carve(g, max_cells, take(per), s.qsa_states[s.qsa_ord0 + j]);
+     s.ple_hist = (float*) take(ple_hist_bytes());
+diff --git a/src/models/qwen4exp/decode/verify/commit.cpp b/src/models/qwen4exp/decode/verify/commit.cpp
+index ae4691e25..15029ce1c 100644
+--- a/src/models/qwen4exp/decode/verify/commit.cpp
++++ b/src/models/qwen4exp/decode/verify/commit.cpp
+@@ -9,6 +9,7 @@
+ #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include <algorithm>
+ #include <atomic>
+ #include <exception>
+@@ -41,6 +42,13 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) c
+ // the stage's GDN layers from its first (only that one when the later ones are lazy)
+ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
+     const ModelGeometry& g = *g_;
++    const auto& la = basalt::kernels::loop_adapter();
++    if (la.loaded()) {
++        basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(0);
++        ga.n_layers = (int) n_gdn_virt_;
++        if (lazy_on()) ga.n_layers = std::min(ga.n_layers, 1);
++        return ga;
++    }
+     int64_t gdn_index = 0;
+     for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
+     basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index);
+@@ -62,6 +70,12 @@ bool Verifier::lazy_on() const {
+ // the stage's GDN layers after its first, the lazy ones
+ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_lazy_args() const {
+     const ModelGeometry& g = *g_;
++    const auto& la = basalt::kernels::loop_adapter();
++    if (la.loaded()) {
++        basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(1);
++        ga.n_layers = (int) std::max<int64_t>(n_gdn_virt_ - 1, 0);
++        return ga;
++    }
+     int64_t gdn_index = 0, n = 0;
+     for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
+     for (int64_t l = lb_; l < le_; ++l) n += is_qsa_layer(g, l) ? 0 : 1;
+@@ -117,16 +131,22 @@ bool Verifier::capture_commit(std::string& err) {
+     }
+     bool ok = true;
+     try {
+-        if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 3), cm_);
++        if (prof_on_) gpu_stamp(prof_, (int) (n_steps_ * kProfPer + 3), cm_);
+         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cm_);
+         gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT, m_pend_, cm_);
++        const auto& la = basalt::kernels::loop_adapter();
+         int64_t qsa_index = 0;
+-        for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
++        if (!la.loaded()) {
++            for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
++        }
+         {   // every QSA layer's indexer appends in one launch, every GDN layer's replay in another
+             const GdnCommitLayers ga = commit_gdn_args();
+             QsaCommitLayers qa;
+             qa.pos = commit_ + 2; qa.epsilon = EPS; qa.n_tok = (int) MT;
+-            for (int64_t l = lb_; l < le_ && ok; ++l) {
++            const int64_t step_lo = la.loaded() ? 0 : lb_;
++            const int64_t step_hi = la.loaded() ? n_steps_ : le_;
++            for (int64_t step = step_lo; step < step_hi && ok; ++step) {
++                const int64_t l = la.loaded() ? la.step(step).phys_layer : step;
+                 if (!is_qsa_layer(g, l)) continue;
+                 const LayerView v(*wt_, l);
+                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
+@@ -143,7 +163,7 @@ bool Verifier::capture_commit(std::string& err) {
+             if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
+             if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, kCommitBlocks);
+         }
+-        if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 4), cm_);
++        if (prof_on_) gpu_stamp(prof_, (int) (n_steps_ * kProfPer + 4), cm_);
+     } catch (const std::exception& e) {
+         err = std::string("verify commit: ") + e.what();
+         ok = false;
+diff --git a/src/models/qwen4exp/decode/verify/execution.cpp b/src/models/qwen4exp/decode/verify/execution.cpp
+index d54c7b3b7..264d32f63 100644
+--- a/src/models/qwen4exp/decode/verify/execution.cpp
++++ b/src/models/qwen4exp/decode/verify/execution.cpp
+@@ -15,6 +15,7 @@
+ #include "basalt/kernels/sampler.hpp"
+ #include "basalt/core/progress.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/kernels/wait_abort.hpp"
+ #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+ #include "basalt/log.hpp"
+@@ -221,10 +222,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
+     const uint32_t* const ple_rows = fl_.ple_rows.data();
+     volatile uint32_t* const seq = h_seq_;
+     volatile uint32_t* const flag = h_flag_;
+-    const int64_t steps = le_ - lb_;
++    const auto& la = basalt::kernels::loop_adapter();
++    const int64_t steps = la.loaded() ? n_steps_ : (le_ - lb_);
+     while (fl_.k < steps) {
+         const int64_t k = fl_.k;
+-        const int64_t l = lb_ + k;
++        const int64_t l = la.loaded() ? la.step(k).phys_layer : (lb_ + k);
+         const uint32_t want = (uint32_t) (k + 1);
+         if (!fl_.waiting) {
+             fl_.waiting = true;
+@@ -295,14 +297,15 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
+             ms_host += ms_since(tp);
+         }
+         *flag = want;
+-        if (dm_ != nullptr && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
++        if (dm_ != nullptr && dm_->warm != nullptr && k + 1 < steps) {   // the next step's warm-up
++            const int64_t next_l = la.loaded() ? la.step(k + 1).phys_layer : (lb_ + k + 1);
+             CpuWarm& w = *dm_->warm;
+             warm_pool_->idle_stop();
+-            w.layer = (int) (l + 1);
++            w.layer = (int) next_l;
+             w.n_tok = std::min(n, (int) kVerifyMaxT);
+             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
++            w.res0 = dm_->shadow0.data() + (size_t) next_l * g.n_expert;
++            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) next_l * g.n_expert : nullptr;
+             w.arrive.store(0, std::memory_order_relaxed);
+             w.ready.store(0, std::memory_order_relaxed);
+             w.blob = nullptr;
+diff --git a/src/models/qwen4exp/decode/verify/expert_resources.cpp b/src/models/qwen4exp/decode/verify/expert_resources.cpp
+index ec8508ff5..dcb1f1723 100644
+--- a/src/models/qwen4exp/decode/verify/expert_resources.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_resources.cpp
+@@ -17,6 +17,7 @@
+ #include "basalt/core/progress.hpp"
+ #include "basalt/core/route_report.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+ #include "basalt/log.hpp"
+ #include <algorithm>
+@@ -53,7 +54,7 @@ bool Verifier::dm_init(std::string& err) {
+     DecMoe* d = new DecMoe;
+     dm_ = d;
+     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = max_t_, K = ss_->k;
+-    d->rings = le_ - lb_;
++    d->rings = (int) (basalt::kernels::loop_adapter().loaded() ? n_steps_ : (le_ - lb_));
+     d->x_stride = (size_t) (T * N);
+     d->xq_stride = (size_t) (T * (N / 32) * 36);
+     bool ok = cudaMalloc((void**) &d->res0, (size_t) LE * 4) == cudaSuccess &&
+diff --git a/src/models/qwen4exp/decode/verify/lifecycle.cpp b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+index 4b1c07de2..dc05bedcb 100644
+--- a/src/models/qwen4exp/decode/verify/lifecycle.cpp
++++ b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+@@ -25,6 +25,7 @@
+ #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+ #include "basalt/core/progress.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/kernels/wait_abort.hpp"
+ #include "basalt/log.hpp"
+ #include <algorithm>
+@@ -122,7 +123,9 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
+     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
+     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
+     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
+-    const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
++    const auto& la = basalt::kernels::loop_adapter();
++    const uint64_t nG = (uint64_t) (la.loaded() ? la.n_gdn_virt() : g.n_gdn_layers());
++    const uint64_t nQ = (uint64_t) (la.loaded() ? la.n_qsa_virt() : g.n_qsa_layers());
+     const uint64_t HS = (uint64_t) basalt::kernels::NG_HIST * (uint64_t) basalt::kernels::ple_hc_dim();
+     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
+     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
+@@ -172,6 +175,18 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
+     ple_win_ = b.take<float>(2 * T * HC * N);
+     ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
+     ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
++    if (la.loaded()) {
++        const uint64_t D = HC * N;
++        loop_anchor_ = b.take<float>(T * D);
++        loop_mprev_ = b.take<float>(T * D);
++        loop_m0_ = la.loopcd_omega() != 0.0f ? b.take<float>(T * D) : nullptr;
++        loop_cat_ = b.take<float>(T * 2 * D);
++        loop_mid_ = b.take<float>(T * (uint64_t) la.rank());
++        loop_delta_ = b.take<float>(T * D);
++        loop_rms_ = b.take<float>(T * 2 * HC);
++    } else {
++        loop_anchor_ = loop_m0_ = loop_mprev_ = loop_cat_ = loop_mid_ = loop_delta_ = loop_rms_ = nullptr;
++    }
+     return b.used;
+ }
+ 
+@@ -229,6 +244,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         return false;
+     }
+     if (le_ < 0) le_ = g.n_layers;
++    const auto& la = basalt::kernels::loop_adapter();
++    n_steps_ = la.loaded() ? la.n_steps() : g.n_layers;
++    n_gdn_virt_ = la.loaded() ? la.n_gdn_virt() : g.n_gdn_layers();
++    n_qsa_virt_ = la.loaded() ? la.n_qsa_virt() : g.n_qsa_layers();
+     if (lb_ < 0 || lb_ >= le_ || le_ > g.n_layers || (lb_ > 0 && hand_in_ == nullptr) ||
+         (le_ < g.n_layers && hand_out_ == nullptr)) {
+         err = "verify: the stage's layer range or its hand-off buffers are wrong";
+@@ -296,7 +315,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+     if (prof_on_) decode_gaps().host_on = true;
+     if (next_ == nullptr && exp_flag("host_ev", 0) != 0) decode_events().enable(4000);
+     if (prof_on_) {
+-        const size_t np = (size_t) g.n_layers * kProfPer + 8;
++        const size_t np = (size_t) n_steps_ * kProfPer + 8;
+         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
+         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
+     }
+diff --git a/src/models/qwen4exp/decode/verify/profile.cpp b/src/models/qwen4exp/decode/verify/profile.cpp
+index 0dcf7557d..dc7c09fe4 100644
+--- a/src/models/qwen4exp/decode/verify/profile.cpp
++++ b/src/models/qwen4exp/decode/verify/profile.cpp
+@@ -2,6 +2,7 @@
+ #include "common.hpp"
+ #include "basalt/core/load_progress.hpp"
+ #include "basalt/models/qwen4exp/decode/verify.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
+ #include "basalt/platform/compiler.hpp"
+ #include "basalt/core/peer_experts.hpp"
+@@ -252,7 +253,8 @@ std::string DecodeEvents::report() {
+ void Verifier::collect_profile() {
+     const ModelGeometry& g = *g_;
+     basalt::core::device_copy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
+-    const int64_t L = g.n_layers;
++    const auto& la = basalt::kernels::loop_adapter();
++    const int64_t L = n_steps_ > 0 ? n_steps_ : g.n_layers;
+     auto at = [&](int64_t l, int i) { return prof_h_[(size_t) (l * kProfPer + i)]; };
+     // the derived columns read stamps the hc-read kernels write themselves or the next layer's first; a slot no kernel
+     // stamped is 0, so a missing or out-of-order stamp contributes nothing instead of an unsigned wrap
+@@ -260,7 +262,8 @@ void Verifier::collect_profile() {
+         return (from != 0 && to != 0 && to >= from) ? (double) (to - from) : 0.0;
+     };
+     for (int64_t l = 0; l < L; ++l) {
+-        const int kind = is_qsa_layer(g, l) ? 1 : 0;
++        const int64_t phys_l = la.loaded() ? la.step(l).phys_layer : l;
++        const int kind = is_qsa_layer(g, phys_l) ? 1 : 0;
+         unsigned long long prev = at(l, 0);
+         for (int i = 1; i <= 24; ++i) {
+             const unsigned long long x = at(l, i);
+diff --git a/src/models/qwen4exp/decode/verify/record.cpp b/src/models/qwen4exp/decode/verify/record.cpp
+index b8bec1a28..f03d032b7 100644
+--- a/src/models/qwen4exp/decode/verify/record.cpp
++++ b/src/models/qwen4exp/decode/verify/record.cpp
+@@ -36,10 +36,66 @@ bool Verifier::WindowRecorder::run() {
+     if (!inputs()) return false;
+     fuse_head_gr = (v_.le_ == g.n_layers) && (v_.head_ != nullptr && v_.head_->loaded()) &&
+                               !cvec().covers(g.n_layers - 1);
+-    if (!pre(v_.lb_)) return false;
+-    for (int64_t l = v_.lb_; l < v_.le_; ++l) {
+-        if (!post(l)) return false;
+-        if (l + 1 < v_.le_ && !pre(l + 1)) return false;
++    const auto& la = loop_adapter();
++    const bool looped = la.loaded();
++    cur_pending = false;
++    for (int64_t step = step_lo; step < step_hi; ++step) {
++        if (looped) {
++            const auto& st = la.step(step);
++            if (st.has_mixer) {
++                if (cur_pending) {
++                    loop_hc_flush(v_.R_, v_.bo_, v_.inj2_, HC, N, T, cs);
++                    cur_pending = false;
++                }
++                const int mi = la.mixer_index(st.phys_layer);
++                if (mi < 0) { err = "verify: invalid loop mixer index"; return false; }
++                loop_apply_mixer_decode(la, st.pass, mi, v_.R_, v_.loop_mprev_, v_.R_,
++                                        v_.loop_cat_, v_.loop_mid_, v_.loop_delta_, T, cs);
++            }
++        }
++        if (!pre(step)) return false;
++        if (!post(step)) return false;
++        if (looped) {
++            const auto& st = la.step(step);
++            if (st.is_prelude_end) {
++                if (cur_pending) {
++                    loop_hc_flush(v_.R_, v_.bo_, v_.inj2_, HC, N, T, cs);
++                    cur_pending = false;
++                }
++                if (cudaMemcpyAsync(v_.loop_anchor_, v_.R_, (size_t) T * HC * N * sizeof(float),
++                                    cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
++                    err = "verify: loop anchor copy failed";
++                    return false;
++                }
++            }
++            if (st.is_core_end) {
++                if (cur_pending) {
++                    loop_hc_flush(v_.R_, v_.bo_, v_.inj2_, HC, N, T, cs);
++                    cur_pending = false;
++                }
++                if (st.pass == 0 && la.loopcd_omega() != 0.0f && v_.loop_m0_ != nullptr) {
++                    if (cudaMemcpyAsync(v_.loop_m0_, v_.R_, (size_t) T * HC * N * sizeof(float),
++                                        cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
++                        err = "verify: loop m0 copy failed";
++                        return false;
++                    }
++                }
++                if (st.pass == la.num_passes() - 1 && la.loopcd_omega() != 0.0f) {
++                    const float* m_ref = la.loopcd_ref_penult() ? v_.loop_mprev_ : v_.loop_m0_;
++                    loop_cd_hidden(v_.R_, m_ref, v_.R_, HC, N, T, la.loopcd_omega(), true,
++                                   la.loopcd_outlier_thresh(), EPS, cs);
++                }
++                if (st.pass + 1 < la.num_passes()) {
++                    if (cudaMemcpyAsync(v_.loop_mprev_, v_.R_, (size_t) T * HC * N * sizeof(float),
++                                        cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
++                        err = "verify: loop mprev copy failed";
++                        return false;
++                    }
++                    loop_apply_workspace_entry_decode(la, st.pass + 1, v_.loop_anchor_, v_.loop_mprev_, v_.R_,
++                                                      v_.loop_cat_, v_.loop_mid_, v_.loop_delta_, v_.loop_rms_, T, cs);
++                }
++            }
++        }
+     }
+     if (lz_open) cudaStreamWaitEvent(cs, v_.lz_join_, 0);
+     if (v_.le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
+diff --git a/src/models/qwen4exp/decode/verify/record.hpp b/src/models/qwen4exp/decode/verify/record.hpp
+index b3db2a173..54e7fe309 100644
+--- a/src/models/qwen4exp/decode/verify/record.hpp
++++ b/src/models/qwen4exp/decode/verify/record.hpp
+@@ -10,6 +10,7 @@
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include <string>
+ #include <vector>
+ 
+@@ -21,16 +22,20 @@ struct Verifier::WindowRecorder {
+     bool run();
+     bool inputs();
+     bool ple_fork();
+-    bool pre(int64_t l);
++    bool pre(int64_t step);
+     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
+     bool qsa(int64_t l, const LayerView& v, bool read_q8);
+-    bool post(int64_t l);
++    bool post(int64_t step);
+     bool head();
+     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
+-    void stamp(int64_t l, int i) const {
+-        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
++    void stamp(int64_t step, int i) const {
++        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (step * kProfPer + i), cs);
++    }
++    bool lazy_layer(int64_t step) const { return lazy && step < step_hi && gdn_idx[(size_t) step] > gdn_first; }
++    int64_t step_phys(int64_t step) const {
++        const auto& la = kernels::loop_adapter();
++        return la.loaded() ? la.step(step).phys_layer : step;
+     }
+-    bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
+ 
+     Verifier& v_;
+     int T;
+@@ -68,6 +73,8 @@ struct Verifier::WindowRecorder {
+     const int32_t* pos_i = nullptr;
+     std::vector<int64_t> gdn_idx, qsa_idx;
+     int64_t gdn_first = -1;
++    int64_t step_lo = 0, step_hi = 0, cur_step = 0;
++    bool cur_pending = false;
+     bool lazy = false;
+     kernels::GdnCommitLayers lazy_args{};
+     bool lz_open = false;   // a lazy launch not joined yet
+diff --git a/src/models/qwen4exp/decode/verify/record_gdn.cpp b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+index 885307cf3..dffd1af24 100644
+--- a/src/models/qwen4exp/decode/verify/record_gdn.cpp
++++ b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+@@ -25,7 +25,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+     if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
+         !native_of(wout, v.name("ssm_out.weight"), err))
+         return false;
+-    const int64_t gi = gdn_idx[(size_t) l];
++    const int64_t gi = gdn_idx[(size_t) cur_step];
+     float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+     float* qkv = v_.qkv_L_ + (size_t) gi * MT * C;
+@@ -100,7 +100,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+             kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C,
+                                    wg->native_type, wg->native_data, v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
+         }
+-        for (int i = 2; i <= 5; ++i) stamp(l, i);
++        for (int i = 2; i <= 5; ++i) stamp(cur_step, i);
+         DecRecArgs ra;
+         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
+         ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
+@@ -112,7 +112,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+             PdlScope pr(pdl);
+             rec(ra);
+         }
+-        stamp(l, 6);
++        stamp(cur_step, 6);
+         dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+         goto gdn_done;
+     }
+@@ -126,7 +126,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+         }
+         cudaEventRecord(v_.ev_join_, v_.sh_hi_);
+         dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+-        stamp(l, 2);
++        stamp(cur_step, 2);
+         DecRecArgs ra;
+         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
+         ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
+@@ -134,18 +134,18 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
+         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
+         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
+-        for (int i = 3; i <= 5; ++i) stamp(l, i);
++        for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
+         {
+             PdlScope pr(pdl, true);   // after the join
+             dec_gdn_rec(ra, n, cs);
+         }
+-        stamp(l, 6);
++        stamp(cur_step, 6);
+         dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+         goto gdn_done;
+     }
+     if (gdnf_fork && gdnf == 3) gdnf_z_side();
+     dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+-    stamp(l, 2);
++    stamp(cur_step, 2);
+     if (gdnf) {
+         DecRecArgs ra;
+         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
+@@ -158,15 +158,15 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+             if (gdnf == 2) gdnf_z_side();
+             ra.o = v_.y_;
+             dec_gdn_rec_split(ra, n, cs);
+-            for (int i = 3; i <= 5; ++i) stamp(l, i);
++            for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
+             cudaStreamWaitEvent(cs, v_.ev_join_, 0);
+             PdlScope pn(pdl, true);   // the norm follows the join
+             dec_gdn_rec_norm(ra, n, cs);
+-            stamp(l, 6);
++            stamp(cur_step, 6);
+             dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+         } else {
+             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+-            for (int i = 3; i <= 5; ++i) stamp(l, i);
++            for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
+ #if BASALT_CUDA_CC >= 90
+             dec_gdn_rec(ra, n, cs);
+ #else
+@@ -174,7 +174,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+             dec_gdn_rec_split(ra, n, cs);
+             dec_gdn_rec_norm(ra, n, cs);
+ #endif
+-            stamp(l, 6);
++            stamp(cur_step, 6);
+             dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+         }
+         goto gdn_done;
+@@ -185,13 +185,13 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+                         qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs);
+     } else
+     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, 0);
+-    stamp(l, 3);
++    stamp(cur_step, 3);
+     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                  (const float*) wsa->data, gate, beta, (int) N, (int) HV,
+                  n, cs);
+-    stamp(l, 4);
++    stamp(cur_step, 4);
+     dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+-    stamp(l, 5);
++    stamp(cur_step, 5);
+     // the recurrence from the untouched state over tokens [0, T); outputs only for this group's
+     if (v_.batch_rec_) {   // each segment's recurrence from its own slot's state
+         gdn_step_norm_seg(v_.segb_, (size_t) gi * gdn_floats, hb, (int) C, gate, beta, v_.z_, (const float*) wnm->data,
+@@ -199,7 +199,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+     } else
+     gdn_step_norm_multi(state, hb, (int) C, gate, beta, v_.z_, (const float*) wnm->data, EPS, v_.y_, (int) HK,
+                         (int) HV, T, nullptr, cs, 0);
+-    stamp(l, 6);
++    stamp(cur_step, 6);
+     native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
+     dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+     gdn_done:;
+diff --git a/src/models/qwen4exp/decode/verify/record_head.cpp b/src/models/qwen4exp/decode/verify/record_head.cpp
+index 21c885032..d2a89f3c7 100644
+--- a/src/models/qwen4exp/decode/verify/record_head.cpp
++++ b/src/models/qwen4exp/decode/verify/record_head.cpp
+@@ -22,7 +22,7 @@ using namespace verify_detail;
+ bool Verifier::WindowRecorder::head() {
+     using namespace basalt::kernels;
+     // ---- the head, T columns, and the argmax of each
+-    stamp(g.n_layers, 0);
++    stamp(v_.n_steps_, 0);
+     {
+         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
+                         *hu = wt.find("output_hc_up.weight");
+@@ -142,7 +142,7 @@ bool Verifier::WindowRecorder::head() {
+         sp.temperature = 0.0f;
+         sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+     }
+-    stamp(g.n_layers, 1);
++    stamp(v_.n_steps_, 1);
+     return true;
+ }
+ 
+diff --git a/src/models/qwen4exp/decode/verify/record_inputs.cpp b/src/models/qwen4exp/decode/verify/record_inputs.cpp
+index 8be16fff6..b40f54882 100644
+--- a/src/models/qwen4exp/decode/verify/record_inputs.cpp
++++ b/src/models/qwen4exp/decode/verify/record_inputs.cpp
+@@ -36,7 +36,7 @@ bool Verifier::WindowRecorder::ple_fork() {
+ 
+ bool Verifier::WindowRecorder::inputs() {
+     using namespace basalt::kernels;
+-    if (v_.prof_on_ && !v_.batch_rec_) gpu_stamp(v_.prof_, (int) (g.n_layers * kProfPer + 2), cs);
++    if (v_.prof_on_ && !v_.batch_rec_) gpu_stamp(v_.prof_, (int) (v_.n_steps_ * kProfPer + 2), cs);
+     // layer 1's PLE projections read only the host-gated rows: they run on a side branch, forked once no mid chain is
+     // left before layer 1's join (ple_fork), so its spin kernel never holds an SM the mid chain needs
+     ple_side = ple_on && !v_.batch_rec_ && dm && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
+@@ -95,10 +95,19 @@ bool Verifier::WindowRecorder::inputs() {
+         broadcast_streams(v_.emb_, v_.R_, N, (int) HC, T, cs);
+     }
+ 
+-    // per-layer state indices (GDN and QSA layers are numbered separately)
+-    gdn_idx.assign((size_t) g.n_layers, -1);
+-    qsa_idx.assign((size_t) g.n_layers, -1);
+-    {
++    // per-step state indices (GDN and QSA steps are numbered separately)
++    const auto& la = loop_adapter();
++    step_lo = la.loaded() ? 0 : v_.lb_;
++    step_hi = la.loaded() ? la.n_steps() : v_.le_;
++    const int64_t n_steps = la.loaded() ? la.n_steps() : g.n_layers;
++    gdn_idx.assign((size_t) n_steps, -1);
++    qsa_idx.assign((size_t) n_steps, -1);
++    if (la.loaded()) {
++        for (int64_t s_i = 0; s_i < n_steps; ++s_i) {
++            gdn_idx[(size_t) s_i] = la.step(s_i).gdn_slot;
++            qsa_idx[(size_t) s_i] = la.step(s_i).qsa_slot;
++        }
++    } else {
+         int64_t qi = 0, gi = 0;
+         for (int64_t l = 0; l < g.n_layers; ++l) {
+             if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
+@@ -107,7 +116,7 @@ bool Verifier::WindowRecorder::inputs() {
+     }
+     // a lazy GDN layer: one after the stage's first, in a solo window (lazy_on)
+     gdn_first = -1;
+-    for (int64_t l = v_.lb_; l < v_.le_ && gdn_first < 0; ++l) gdn_first = gdn_idx[(size_t) l];
++    for (int64_t s_i = step_lo; s_i < step_hi && gdn_first < 0; ++s_i) gdn_first = gdn_idx[(size_t) s_i];
+     lazy = v_.lazy_on() && !v_.batch_rec_ && cs == v_.cs_ && dm;
+     lazy_args = lazy ? v_.commit_gdn_lazy_args() : GdnCommitLayers{};
+     lz_open = false;
+diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
+index ba18fc08e..365e01cd2 100644
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -35,10 +35,12 @@ namespace basalt::core {
+ using namespace verify_detail;
+ 
+ // pre(l, group): up to the ring
+-bool Verifier::WindowRecorder::pre(int64_t l) {
++bool Verifier::WindowRecorder::pre(int64_t step) {
+     using namespace basalt::kernels;
++    cur_step = step;
++    const int64_t l = step_phys(step);
+     const int n = T;
+-    stamp(l, 0);
++    stamp(step, 0);
+     const LayerView v(wt, l);
+     const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
+     const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
+@@ -51,7 +53,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+     }
+     // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
+     // already applied it)
+-    bool pending = l > 0 && !cvec().covers(l - 1);
++    bool pending = cur_pending;
+     if (l == 1 && ple_on) {
+         if (!ple_side) {
+             if (v_.ar_on() || dm) wait_flag_ge(v_.m_flag_, 1, cs);
+@@ -108,7 +110,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
+         }
+         fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
+-                            (int) (l * kProfPer + (half == 0 ? 27 : 30)));
++                            (int) (step * kProfPer + (half == 0 ? 27 : 30)));
+     };
+     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
+         HcFusedArgs h;
+@@ -141,7 +143,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+             wout->native_data && dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
+             dense_tc_supported(wout->native_type, (int) ZV) &&
+             dense_tc_type_on(wout->native_type)) {
+-            const int64_t gi = gdn_idx[(size_t) l];
++            const int64_t gi = gdn_idx[(size_t) step];
+             ma.T = n;
+             ma.xq = v_.xq_;
+             ma.wq = wqkv->native_data; ma.wz = wg->native_data; ma.wo = wout->native_data;
+@@ -161,7 +163,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+     {
+         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
+         // tail's combine kernel (PDL2)
+-        const bool after_kernel = pdl && dm && dec_hc && l > v_.lb_ && !(l == 1 && ple_on);
++        const bool after_kernel = pdl && dm && dec_hc && cur_pending && !(l == 1 && ple_on);
+         PdlScope ps(pdl, !after_kernel);
+         if (dec_hc) {
+             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
+@@ -172,7 +174,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+                            dec_gdnf_mode() != 0);
+             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
+             if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifyMaxT) {
+-                const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];
++                const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) step]];
+                 h.next_early = st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4 &&
+                                qsa_dec_fused_supported(s) &&
+                                v_.qs_[0] != nullptr;
+@@ -183,8 +185,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+             gr_read_group(0, pending, v_.inj2_, v_.inj_);
+         }
+     }
+-    stamp(l, 1);
+-    if (v_.dflash2_ != nullptr) {
++    stamp(step, 1);
++    if (v_.dflash2_ != nullptr && (!loop_adapter().loaded() || loop_adapter().step(step).is_final_pass)) {
+         if (const int slot = v_.dflash2_->tap_slot((int) l); slot >= 0) {
+             cudaMemcpyAsync(v_.dflash2_->verify_tap_ptr(slot), v_.mixed_,
+                             (size_t) n * (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+@@ -192,11 +194,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+     }
+     if (gs_ring) {
+         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
+-        const int64_t r = l - v_.lb_;
++        const int64_t r = step - step_lo;
+         dec_moe_mix_publish(v_.xq_, v_.mixed_, n, (int) N, v_.gs_m_xq_ + (size_t) r * v_.dm_->xq_stride,
+                             v_.gs_m_x_ + (size_t) r * v_.dm_->x_stride, v_.dm_->m_w + 48, (uint32_t) (r + 1), gs_split, cs);
+     }
+-    if (lazy_layer(l)) {   // the layer's commit, forked in the previous post
++    if (lazy_layer(step)) {   // the layer's commit, forked in the previous post
+         cudaStreamWaitEvent(cs, v_.lz_join_, 0);
+         lz_open = false;
+     }
+@@ -224,11 +226,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+         return false;
+     }
+     if (gs_split)   // the peer's key heads added after CUDA0's
+-        dec_moe_mix_combine(v_.dm_->m_w + 52, (uint32_t) (l - v_.lb_ + 1), v_.gs_m_part_, v_.bo_, n * (int) N, cs);
++        dec_moe_mix_combine(v_.dm_->m_w + 52, (uint32_t) (step - step_lo + 1), v_.gs_m_part_, v_.bo_, n * (int) N, cs);
+     else if (gs_ring)
+-        dec_moe_mix_wait(v_.dm_->m_w + 52, (uint32_t) (l - v_.lb_ + 1), cs);
++        dec_moe_mix_wait(v_.dm_->m_w + 52, (uint32_t) (step - step_lo + 1), cs);
+     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
+-    stamp(l, 16);
++    stamp(step, 16);
+     bool routed = false;   // the fused read ran the router too
+     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
+                          v_.ev_join_ != nullptr;
+@@ -256,7 +258,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
+                 if (glue_on) {   // the ring's block starts with the read and follows its counts
+                     h.xq = v_.nat_xq_;
+-                    h.pub_ctr = v_.dm_->pub + 4 * (l - v_.lb_);
++                    h.pub_ctr = v_.dm_->pub + 4 * (step - step_lo);
+                     h.next_early = true;
+                 }
+                 if (sh_read) {
+@@ -267,8 +269,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+                 routed = true;
+             }
+             const WeightRef* next_norm = nullptr;
+-            if (l + 1 < g.n_layers) next_norm = LayerView(wt, l + 1).get("hc_attn_norm.weight");
+-            else next_norm = wt.find("output_hc_norm.weight");
++            const int64_t next_l = step + 1 < step_hi ? step_phys(step + 1) : -1;
++            if (next_l >= 0) next_norm = LayerView(wt, next_l).get("hc_attn_norm.weight");
++            else if (step + 1 == step_hi) next_norm = wt.find("output_hc_norm.weight");
+             if (next_norm != nullptr) { h.pf[0] = next_norm->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float); }
+             hc_fused_read(h, cs);
+         } else {
+@@ -323,7 +326,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+         ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
+         ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
+         ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
+-        const int64_t r = l - v_.lb_;
++        const int64_t r = step - step_lo;
+         ra.ring_m = v_.dm_->m_ring + r; ra.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
+         ra.xq_m = v_.dm_->m_xq + (size_t) r * v_.dm_->xq_stride;
+         ra.host_seq_m = v_.m_seq_; ra.peer_seq_m = v_.dm_->m_w;
+@@ -379,12 +382,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+             resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                           v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
+                           v_.plan_, (long long) v_.max_t_ * K, v_.skip_,
+-                          (uint32_t) (l - v_.lb_ + 1), cs);
++                          (uint32_t) (step - step_lo + 1), cs);
+         const int32_t* layer_res = v_.hits_.d_res != nullptr ? (v_.hits_.d_res + l * g.n_expert) : nullptr;
+         doorbell_publish_res(xm, v_.ids_, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                              v_.m_x_, v_.m_ids_, v_.m_seq_, cs);
+     }
+-    stamp(l, 17);
++    stamp(step, 17);
+     {
+         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
+                         *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
+@@ -418,7 +421,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+         quantize_q8_1_rows(xm, n, N, v_.nat_xq_, cs);
+     else
+         quantize_q8_0_scaled(xm, v_.hit_xq_, v_.hit_xs_, (int64_t) n * N, cs);
+-    stamp(l, 18);
++    stamp(step, 18);
+     return true;
+ }
+ 
+diff --git a/src/models/qwen4exp/decode/verify/record_moe.cpp b/src/models/qwen4exp/decode/verify/record_moe.cpp
+index 4318f24db..f002da7e3 100644
+--- a/src/models/qwen4exp/decode/verify/record_moe.cpp
++++ b/src/models/qwen4exp/decode/verify/record_moe.cpp
+@@ -23,10 +23,11 @@ namespace basalt::core {
+ using namespace verify_detail;
+ 
+ // post(l, group): experts, combine
+-bool Verifier::WindowRecorder::post(int64_t l) {
++bool Verifier::WindowRecorder::post(int64_t step) {
+     using namespace basalt::kernels;
++    const int64_t l = step_phys(step);
+     const int n = T;
+-    const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
++    const uint32_t ring = (uint32_t) (step - step_lo + 1);
+     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
+     int32_t* pl = v_.plan_;
+     const int32_t* p_counts = pl;
+@@ -50,21 +51,22 @@ bool Verifier::WindowRecorder::post(int64_t l) {
+                               v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+     };
+     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
+-        stamp(l, 19);
++        stamp(cur_step, 19);
+         const auto& f = lay.fmt[(size_t) l];
+         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+         DmPlan* P = v_.dm_->plan;
+         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
+         // projection weights into L2 while this layer's combine waits
+-        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
++        const int64_t next_l = step + 1 < step_hi ? step_phys(step + 1) : -1;
++        const bool lz_next = lazy && step + 1 < step_hi && (lazy_layer(step + 1) || is_qsa_layer(g, next_l));
+         if (lz_next) {
+             GdnLazyPf pf;
+             {
+-                const LayerView nv(wt, l + 1);
++                const LayerView nv(wt, next_l);
+                 const char* names_gdn[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"};
+                 const char* names_qsa[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
+                                            "indexer.k_proj.weight", "attn_output.weight"};
+-                const bool qsa = is_qsa_layer(g, l + 1);
++                const bool qsa = is_qsa_layer(g, next_l);
+                 const int nr = qsa ? 6 : 3;
+                 int r = 0;
+                 auto add = [&](const void* p, uint64_t b) {
+@@ -108,7 +110,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
+             ga.plan = P; ga.xq = v_.nat_xq_;
+             { ga.ring_on = true; ga.ring = glue_ring; }
+             if (v_.dm_->landed_pin != nullptr) {
+-                ga.landed = v_.dm_->landed + (l - v_.lb_);
++                ga.landed = v_.dm_->landed + (step - step_lo);
+                 ga.landed_need = v_.dm_->landed + v_.dm_->rings;
+                 ga.landed_stop = v_.dm_->m_w + 60;
+             }
+@@ -128,13 +130,13 @@ bool Verifier::WindowRecorder::post(int64_t l) {
+             native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, v_.nat_xq_,
+                                   v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
+         }
+-        stamp(l, 20);
+-        stamp(l, 21);
+-        stamp(l, 22);
++        stamp(cur_step, 20);
++        stamp(cur_step, 21);
++        stamp(cur_step, 22);
+     } else if (v_.ar_on()) {
+-        stamp(l, 19);
++        stamp(cur_step, 19);
+         grouped(p_ptr, p_start, p_counts, 0, parts_out);
+-        stamp(l, 20);
++        stamp(cur_step, 20);
+     } else {
+         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
+             wait_flag_ge_or(v_.m_flagA_, ring, v_.skip_, cs);
+@@ -143,9 +145,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
+             wait_flag_ge(v_.m_flagA_, ring, cs);                  // the pool published this group's GPU plan
+             copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
+         }
+-        stamp(l, 19);
++        stamp(cur_step, 19);
+         grouped(p_ptr, p_start, p_counts, 0, hit_out);
+-        stamp(l, 20);
++        stamp(cur_step, 20);
+         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
+         else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
+         {   // stage them with a copy kernel, then point at staging
+@@ -154,18 +156,18 @@ bool Verifier::WindowRecorder::post(int64_t l) {
+             fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
+             rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+         }
+-        stamp(l, 21);
++        stamp(cur_step, 21);
+         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
+         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
+         grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
+-        stamp(l, 22);
++        stamp(cur_step, 22);
+         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
+             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);
+             copy_or_zero_from_mapped(parts_out, v_.m_ymiss_, (long long) n * K * N,
+                                      v_.skip_, ring, cs);
+         } else {
+             wait_flag_ge(v_.m_flag_, ring, cs);               // the CPU's share is in the mapped rows
+-            stamp(l, 23);
++            stamp(cur_step, 23);
+             // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
+             copy_rows_from_mapped(parts_out, v_.m_ymiss_, (int64_t) n * K, N,
+                                   p_dst, p_counts + 1, cs);
+@@ -186,7 +188,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
+             PdlScope pw(false);
+             dec_moe_wait(v_.dm_->plan, v_.dm_->m_w + 16, v_.m_flag_, ring, cs, v_.dm_->wstat, (int) l, true, dm_tag);
+         }   // true: the combine is the wait's programmatic dependent
+-        stamp(l, 23);
++        stamp(cur_step, 23);
+         try {
+             dec_moe_combine(v_.parts_, v_.dm_->m_rows, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, nullptr, nullptr,
+                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
+@@ -202,14 +204,20 @@ bool Verifier::WindowRecorder::post(int64_t l) {
+         mb.weights = v_.w_ + t * K; mb.shared = v_.shared_ + t * N;
+         if (!moe_combine_parts(g, l, K, mb, v_.parts_ + (size_t) t * K * N, v_.bo_ + t * N, cs, err)) return false;
+     }
+-    stamp(l, 24);
+-    if (l == g.n_layers - 1) {
++    stamp(cur_step, 24);
++    if (step == step_hi - 1 && v_.le_ >= g.n_layers) {
+         if (!fuse_head_gr) {
+             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
+             if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
++            cur_pending = false;
++        } else {
++            cur_pending = true;
+         }
+     } else if (cvec().covers(l)) {
+         cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
++        cur_pending = false;
++    } else {
++        cur_pending = true;
+     }
+     return true;
+ }
+diff --git a/src/models/qwen4exp/decode/verify/record_qsa.cpp b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+index 52152e46e..c38195d44 100644
+--- a/src/models/qwen4exp/decode/verify/record_qsa.cpp
++++ b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+@@ -26,7 +26,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+     const int n = T;
+     float* xm = v_.mixed_;
+     // ======================= QSA =======================
+-    const int64_t qi = qsa_idx[(size_t) l];
++    const int64_t qi = qsa_idx[(size_t) cur_step];
+     const QsaState& st = ss.qsa_states[qi];
+     const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
+                     *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
+@@ -143,7 +143,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+                 dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+         }
+         cudaStreamWaitEvent(cs, v_.qev_[4], 0);
+-        for (int i = 7; i <= 9; ++i) stamp(l, i);
++        for (int i = 7; i <= 9; ++i) stamp(cur_step, i);
+         qsa_dec_q_post(q_post_args(), n, s, rope_scaling(), cs);
+         if (qhalf) {   // the gate rows on the indexer key's branch, its appends done; the merge waits for them
+             cudaEventRecord(v_.qev_[0], cs);
+@@ -164,14 +164,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+         if (qb) bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
+         else for (int t = 0; t < T; ++t)
+             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
+-        stamp(l, 7);
++        stamp(cur_step, 7);
+         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
+         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+     }
+     if (fused_pre || fused_q4) {
+         kv_post(kv_post_args(), cs);
+-        stamp(l, 8);
+-        stamp(l, 9);
++        stamp(cur_step, 8);
++        stamp(cur_step, 9);
+     } else {
+         if (qb) norm_rope(v_.kcur_, wkn, (int) (n * NKV), (int) HD, pos_k);
+         else for (int t = 0; t < T; ++t) norm_rope(v_.kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, v_.pos_ + t * NH);
+@@ -181,7 +181,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+         } else if (st.kv_hybrid) {   // K8V4: only V is rotated
+             fwht256_inplace_cuda(v_.vcur_, (int64_t) n * NKV, cs);
+         }
+-        stamp(l, 8);
++        stamp(cur_step, 8);
+         copy_from_mapped(v_.tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
+         for (int t = 0; t < T; ++t) {
+                                     const int32_t* step_t = v_.step_ + t * kStepCount;
+@@ -207,7 +207,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+                                       rope_scaling(), cs);
+         }
+     }
+-    stamp(l, 9);
++    stamp(cur_step, 9);
+     {
+         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
+         dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
+@@ -251,17 +251,17 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+     }
+     }
+     }
+-    stamp(l, 10);
++    stamp(cur_step, 10);
+     bool gated_merge = false;   // the fused chunks and their merge both run, and the merge applies the gate
+     bool chunk_attn = false;    // the fused chunks run (the gate, if any, is the caller's)
+     bool attn_q8 = false;   // the merge wrote the q8_1 rows
+     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
+         qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
+         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+-        stamp(l, 11);
++        stamp(cur_step, 11);
+         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
+         if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+-        stamp(l, 12);
++        stamp(cur_step, 12);
+         attn_q8 = true;
+         qsa_dec_attn_seg(v_.qcur_, seg_tab, st.kv_int8, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs,
+                          v_.qfull_, v_.attn32_, v_.xq_);
+@@ -276,10 +276,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
+                        v_.sel_, cs);
+     }
+-    stamp(l, 11);
++    stamp(cur_step, 11);
+     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
+     qsa_kv_resolve(st, *v_.g_, v_.sel_, v_.step_, n, v_.cap_, cs);
+-    stamp(l, 12);
++    stamp(cur_step, 12);
+     const QsaAttnPools pools = qsa_attn_pools(st);
+     // staged chunks and the gate in the merge, the same bits. A `--kv q4_0` cache has rotated keys, so its merge
+     // cannot gate: the merge reads the attention output in the rotated domain, and the gate is a function of the
+@@ -297,7 +297,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+     qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
+                           s, v_.attn_scratch_, v_.attn_, n, cs);
+     }
+-    stamp(l, 13);
++    stamp(cur_step, 13);
+     if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(v_.attn_, (int64_t) n * NH, cs);   // back: H^-1 = H
+     if (qhalf && !chunk_attn) cudaStreamWaitEvent(cs, v_.qev_[1], 0);
+     if (gated_merge) {}   // the merge wrote attn32_
+@@ -308,7 +308,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+         native_qsa_gate_apply(v_.attn_ + t * NH * HD, v_.qfull_ + t * NH * 2 * HD, v_.attn32_ + t * NH * HD,
+                               (int) NH, (int) HD, cs);
+     }
+-    stamp(l, 14);
++    stamp(cur_step, 14);
+     PdlScope ps(pdl);   // after the gate kernel
+     if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
+     dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
+diff --git a/src/models/qwen4exp/flags.cpp b/src/models/qwen4exp/flags.cpp
+index 7c9f98b4b..297733a33 100644
+--- a/src/models/qwen4exp/flags.cpp
++++ b/src/models/qwen4exp/flags.cpp
+@@ -117,6 +117,12 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
+         else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+         else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
+     }
++    else if (a == "--loop") o.loop_path = args.next("--loop");
++    else if (a == "--loop-depth") o.loop_depth = std::atoi(args.next("--loop-depth"));
++    else if (a == "--loopcd-omega") o.loopcd_omega = std::strtof(args.next("--loopcd-omega"), nullptr);
++    else if (a == "--loopcd-ref") o.loopcd_ref = args.next("--loopcd-ref");
++    else if (a == "--loopcd-outlier-thresh")
++        o.loopcd_outlier_thresh = std::strtof(args.next("--loopcd-outlier-thresh"), nullptr);
+     else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(args.next("--adapt-swaps"));
+     else if (a == "--peer-exclusive") { o.peer_exclusive = true; o.peer_exclusive_given = true; }
+     else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(args.next("--peer-adapt-swaps"));
+diff --git a/src/models/qwen4exp/kernels/loop_ops.cu b/src/models/qwen4exp/kernels/loop_ops.cu
+new file mode 100644
+index 000000000..0a64f6e23
+--- /dev/null
++++ b/src/models/qwen4exp/kernels/loop_ops.cu
+@@ -0,0 +1,478 @@
++// src/models/qwen4exp/kernels/loop_ops.cu
++// CUDA kernels and schedule/state management for Looped-Qwen4-35B-A3B.
++// Compiled without --use_fast_math for exact FP32 parity.
++
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
++#include "basalt/kernels/bf16_bits.hpp"
++#include "basalt/kernels/bf16_gemv.hpp"
++#include "basalt/kernels/pdl.hpp"
++
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++
++namespace basalt::kernels {
++namespace {
++
++constexpr int kThreads = 256;
++constexpr int kWarps = kThreads / 32;
++
++__device__ __forceinline__ float warp_sum(float v) {
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
++    return v;
++}
++
++__device__ __forceinline__ float block_sum(float v, float* smem) {
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    v = warp_sum(v);
++    if (lane == 0) smem[warp] = v;
++    __syncthreads();
++    float out = (tid < kWarps) ? smem[tid] : 0.0f;
++    if (warp == 0) out = warp_sum(out);
++    if (tid == 0) smem[0] = out;
++    __syncthreads();
++    return smem[0];
++}
++
++__device__ __forceinline__ float sigmoidf_(float x) {
++    return 1.0f / (1.0f + expf(-x));
++}
++
++__global__ void k_loop_hc_flush(float* __restrict__ R, const float* __restrict__ bo,
++                                const float* __restrict__ inj, int64_t hc, int64_t N, int64_t T) {
++    const int64_t th = (int64_t) blockIdx.x;
++    if (th >= T * hc) return;
++    const int64_t t = th / hc;
++    const float gate = 2.0f * sigmoidf_(inj[th] / (float) hc);
++    float* r_row = R + th * N;
++    const float* bo_row = bo + t * N;
++    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++        r_row[d] += bo_row[d] * gate;
++    }
++}
++
++template <bool OutBf16>
++__global__ void k_loop_entry_prep(const float* __restrict__ anchor, const float* __restrict__ m_prev,
++                                  const float* __restrict__ norm_a, const float* __restrict__ norm_s,
++                                  void* __restrict__ cat_out, float* __restrict__ rms_a,
++                                  float* __restrict__ rms_s, int64_t hc, int64_t N, int64_t T, float eps) {
++    __shared__ float smem[kWarps];
++    const int64_t th = (int64_t) blockIdx.x;
++    if (th >= T * hc) return;
++    const int64_t t = th / hc;
++    const int64_t h = th % hc;
++    const int64_t D = hc * N;
++
++    const float* a_row = anchor + th * N;
++    const float* s_row = m_prev + th * N;
++    const float* na_w = norm_a + h * N;
++    const float* ns_w = norm_s + h * N;
++
++    float sum_a = 0.0f;
++    float sum_s = 0.0f;
++    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++        const float va = a_row[d];
++        const float vs = s_row[d];
++        sum_a += va * va;
++        sum_s += vs * vs;
++    }
++    const float ra = sqrtf(block_sum(sum_a, smem) / (float) N + eps);
++    const float rs = sqrtf(block_sum(sum_s, smem) / (float) N + eps);
++    if (threadIdx.x == 0) {
++        rms_a[th] = ra;
++        rms_s[th] = rs;
++    }
++    const float inv_ra = 1.0f / ra;
++    const float inv_rs = 1.0f / rs;
++
++    // Concatenate [ns, na] along the feature axis: ns at [t, 0..D), na at [t, D..2D).
++    const int64_t base_ns = t * (2 * D) + h * N;
++    const int64_t base_na = t * (2 * D) + D + h * N;
++    if constexpr (OutBf16) {
++        auto* dst = reinterpret_cast<uint16_t*>(cat_out);
++        for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++            const float ns = (s_row[d] * inv_rs) * ns_w[d];
++            const float na = (a_row[d] * inv_ra) * na_w[d];
++            dst[base_ns + d] = bf16_from_f32(ns);
++            dst[base_na + d] = bf16_from_f32(na);
++        }
++    } else {
++        auto* dst = reinterpret_cast<float*>(cat_out);
++        for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++            const float ns = (s_row[d] * inv_rs) * ns_w[d];
++            const float na = (a_row[d] * inv_ra) * na_w[d];
++            dst[base_ns + d] = ns;
++            dst[base_na + d] = na;
++        }
++    }
++}
++
++__global__ void k_loop_entry_finish(const float* __restrict__ anchor, const float* __restrict__ m_prev,
++                                    const float* __restrict__ norm_s, const float* __restrict__ rms_a,
++                                    const float* __restrict__ rms_s, const float* __restrict__ delta,
++                                    const float* __restrict__ gs_tanh, const float* __restrict__ gm_eff,
++                                    float* __restrict__ R_out, int64_t hc, int64_t N, int64_t T,
++                                    bool delta_rms_match, float eps) {
++    __shared__ float smem[kWarps];
++    const int64_t th = (int64_t) blockIdx.x;
++    if (th >= T * hc) return;
++    const int64_t h = th % hc;
++
++    const float ra = rms_a[th];
++    const float rs = rms_s[th];
++    float d_scale = 1.0f;
++    if (delta_rms_match) {
++        const float* d_row = delta + th * N;
++        float sum_d = 0.0f;
++        for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++            const float vd = d_row[d];
++            sum_d += vd * vd;
++        }
++        const float rd = sqrtf(block_sum(sum_d, smem) / (float) N + eps);
++        d_scale = ra / rd;
++    }
++
++    const float* a_row = anchor + th * N;
++    const float* s_row = m_prev + th * N;
++    const float* d_row = delta + th * N;
++    const float* ns_w = norm_s + h * N;
++    const float* gs_w = gs_tanh + h * N;
++    const float* gm_w = gm_eff + h * N;
++    float* out_row = R_out + th * N;
++    const float s_to_a = ra / rs;
++
++    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++        const float a = a_row[d];
++        const float s_hat = (s_row[d] * s_to_a) * ns_w[d];
++        const float de = d_row[d] * d_scale;
++        out_row[d] = a + gs_w[d] * (s_hat - a) + gm_w[d] * de;
++    }
++}
++
++template <bool OutBf16>
++__global__ void k_loop_mixer_prep(const float* __restrict__ m_prev, const float* __restrict__ norm_w,
++                                  void* __restrict__ u_out, int64_t hc, int64_t N, int64_t T, float eps) {
++    __shared__ float smem[kWarps];
++    const int64_t th = (int64_t) blockIdx.x;
++    if (th >= T * hc) return;
++    const int64_t h = th % hc;
++
++    const float* s_row = m_prev + th * N;
++    const float* w_row = norm_w + h * N;
++    float sum_s = 0.0f;
++    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++        const float vs = s_row[d];
++        sum_s += vs * vs;
++    }
++    const float inv_rs = 1.0f / sqrtf(block_sum(sum_s, smem) / (float) N + eps);
++
++    if constexpr (OutBf16) {
++        auto* dst = reinterpret_cast<uint16_t*>(u_out) + th * N;
++        for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++            dst[d] = bf16_from_f32((s_row[d] * inv_rs) * w_row[d]);
++        }
++    } else {
++        auto* dst = reinterpret_cast<float*>(u_out) + th * N;
++        for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++            dst[d] = (s_row[d] * inv_rs) * w_row[d];
++        }
++    }
++}
++
++__global__ void k_loop_mixer_finish(const float* __restrict__ x, const float* __restrict__ delta,
++                                    const float* __restrict__ one_plus_dkappa, const float* __restrict__ gamma,
++                                    float* __restrict__ R_out, int64_t hc, int64_t N, int64_t T,
++                                    bool delta_rms_match, float eps) {
++    __shared__ float smem[kWarps];
++    const int64_t th = (int64_t) blockIdx.x;
++    if (th >= T * hc) return;
++    const int64_t h = th % hc;
++
++    const float* x_row = x + th * N;
++    const float* d_row = delta + th * N;
++
++    float d_scale = 1.0f;
++    if (delta_rms_match) {
++        float sum_x = 0.0f;
++        float sum_d = 0.0f;
++        for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++            const float vx = x_row[d];
++            const float vd = d_row[d];
++            sum_x += vx * vx;
++            sum_d += vd * vd;
++        }
++        const float rx = sqrtf(block_sum(sum_x, smem) / (float) N + eps);
++        const float rd = sqrtf(block_sum(sum_d, smem) / (float) N + eps);
++        d_scale = rx / rd;
++    }
++
++    const float* kp_w = one_plus_dkappa + h * N;
++    const float* g_w = gamma + h * N;
++    float* out_row = R_out + th * N;
++    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++        out_row[d] = kp_w[d] * x_row[d] + g_w[d] * (d_row[d] * d_scale);
++    }
++}
++
++__global__ void k_loop_cd_hidden(const float* __restrict__ m_prev, const float* __restrict__ m_ref,
++                                 float* __restrict__ R_out, int64_t hc, int64_t N, int64_t T, float omega,
++                                 bool rms_match, float outlier_rms_thresh, float eps) {
++    __shared__ float smem[kWarps];
++    const int64_t th = (int64_t) blockIdx.x;
++    if (th >= T * hc) return;
++
++    const float* mf_row = m_prev + th * N;
++    const float* rf_row = m_ref + th * N;
++    float* out_row = R_out + th * N;
++
++    float sum_m = 0.0f;
++    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++        const float v = mf_row[d];
++        sum_m += v * v;
++    }
++    const float rms = sqrtf(block_sum(sum_m, smem) / (float) N + eps);
++    const float lim = outlier_rms_thresh * rms;
++    const bool use_thresh = (outlier_rms_thresh > 0.0f);
++
++    float scale = 1.0f;
++    if (rms_match) {
++        float cnt_l = 0.0f, ref_l = 0.0f, src_l = 0.0f;
++        for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++            const float mf = mf_row[d];
++            const bool keep = !use_thresh || (fabsf(mf) <= lim);
++            if (keep) {
++                const float h_cd = mf + omega * (mf - rf_row[d]);
++                cnt_l += 1.0f;
++                ref_l += mf * mf;
++                src_l += h_cd * h_cd;
++            }
++        }
++        const float cnt = block_sum(cnt_l, smem);
++        const float ref_sum = block_sum(ref_l, smem);
++        const float src_sum = block_sum(src_l, smem);
++        if (cnt > 0.0f) {
++            const float ref_ms = ref_sum / cnt;
++            const float src_ms = src_sum / cnt;
++            scale = sqrtf(ref_ms + eps) / sqrtf(src_ms + eps);
++        }
++    }
++
++    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
++        const float mf = mf_row[d];
++        const bool keep = !use_thresh || (fabsf(mf) <= lim);
++        if (!keep) {
++            out_row[d] = mf;
++        } else {
++            const float h_cd = mf + omega * (mf - rf_row[d]);
++            out_row[d] = rms_match ? (h_cd * scale) : h_cd;
++        }
++    }
++}
++
++__global__ void k_loop_f32_to_bf16(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t count) {
++    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (idx < count) dst[idx] = bf16_from_f32(src[idx]);
++}
++
++void free_vec_f(std::vector<float*>& v) {
++    for (float* p : v) if (p) cudaFree(p);
++    v.clear();
++}
++
++void free_vec_u16(std::vector<uint16_t*>& v) {
++    for (uint16_t* p : v) if (p) cudaFree(p);
++    v.clear();
++}
++
++}  // namespace
++
++LoopAdapter::~LoopAdapter() {
++    reset();
++}
++
++void LoopAdapter::reset() {
++    loaded_ = false;
++    core_start_ = 0;
++    core_end_ = 0;
++    num_passes_ = 1;
++    hc_ = 4;
++    hidden_size_ = 2048;
++    rank_ = 128;
++    delta_rms_match_ = true;
++    sushi_compat_ = false;
++    loopcd_omega_ = 0.0f;
++    loopcd_ref_penult_ = false;
++    loopcd_outlier_thresh_ = 8.0f;
++    digest_ = 0;
++    n_gdn_virt_ = 0;
++    n_qsa_virt_ = 0;
++    mixer_layers_.clear();
++    mixer_map_.clear();
++    steps_.clear();
++
++    if (d_entry_norm_a) { cudaFree(d_entry_norm_a); d_entry_norm_a = nullptr; }
++    if (d_entry_norm_s) { cudaFree(d_entry_norm_s); d_entry_norm_s = nullptr; }
++    if (d_entry_a) { cudaFree(d_entry_a); d_entry_a = nullptr; }
++    if (d_entry_b) { cudaFree(d_entry_b); d_entry_b = nullptr; }
++    free_vec_f(d_entry_gs_tanh);
++    free_vec_f(d_entry_gm_eff);
++    free_vec_f(d_mix_norm);
++    free_vec_u16(d_mix_a);
++    free_vec_u16(d_mix_b);
++    for (auto& v : d_mix_gamma_eff) free_vec_f(v);
++    d_mix_gamma_eff.clear();
++    for (auto& v : d_mix_one_plus_dkappa_eff) free_vec_f(v);
++    d_mix_one_plus_dkappa_eff.clear();
++}
++
++int LoopAdapter::mixer_index(int64_t phys_layer) const {
++    if (phys_layer < 0 || phys_layer >= (int64_t) mixer_map_.size()) return -1;
++    return mixer_map_[(size_t) phys_layer];
++}
++
++bool LoopAdapter::build_schedule(int64_t n_layers, int64_t qsa_interval, int64_t core_start, int64_t core_end,
++                                 int num_passes, const std::vector<int64_t>& mixer_layers,
++                                 std::vector<LoopStep>& out_steps, int64_t& out_gdn, int64_t& out_qsa,
++                                 std::string& err) {
++    if (n_layers <= 0 || qsa_interval <= 0 || core_start < 1 || core_end <= core_start || core_end >= n_layers ||
++        num_passes < 2) {
++        err = "loop: invalid geometry for virtual layer schedule";
++        return false;
++    }
++    auto is_qsa = [&](int64_t l) { return (l + 1) % qsa_interval == 0; };
++    auto is_mixer = [&](int64_t l) {
++        return std::find(mixer_layers.begin(), mixer_layers.end(), l) != mixer_layers.end();
++    };
++
++    out_steps.clear();
++    out_gdn = 0;
++    out_qsa = 0;
++
++    auto push = [&](int64_t l, int pass, bool final_pass) {
++        LoopStep s;
++        s.phys_layer = l;
++        s.pass = pass;
++        if (is_qsa(l)) s.qsa_slot = out_qsa++;
++        else s.gdn_slot = out_gdn++;
++        s.has_mixer = (pass >= 1) && is_mixer(l);
++        s.is_prelude_end = (pass == 0) && (l == core_start - 1);
++        s.is_core_start = (l == core_start);
++        s.is_core_end = (l == core_end - 1);
++        s.is_final_pass = final_pass;
++        out_steps.push_back(s);
++    };
++
++    for (int64_t l = 0; l < core_start; ++l) push(l, 0, true);
++    for (int p = 0; p < num_passes; ++p) {
++        for (int64_t l = core_start; l < core_end; ++l) push(l, p, p == num_passes - 1);
++    }
++    for (int64_t l = core_end; l < n_layers; ++l) push(l, 0, true);
++    return true;
++}
++
++LoopAdapter& loop_adapter() {
++    static LoopAdapter inst;
++    return inst;
++}
++
++void loop_hc_flush(float* R, const float* bo, const float* inj, int64_t hc, int64_t N, int64_t T, void* stream) {
++    if (T <= 0) return;
++    auto cs = static_cast<cudaStream_t>(stream);
++    k_loop_hc_flush<<<(unsigned) (T * hc), kThreads, 0, cs>>>(R, bo, inj, hc, N, T);
++}
++
++void loop_entry_prep_f32(const float* anchor, const float* m_prev, const float* norm_a, const float* norm_s,
++                         float* cat_f32, float* rms_a, float* rms_s, int64_t hc, int64_t N, int64_t T, float eps,
++                         void* stream) {
++    if (T <= 0) return;
++    auto cs = static_cast<cudaStream_t>(stream);
++    k_loop_entry_prep<false><<<(unsigned) (T * hc), kThreads, 0, cs>>>(
++        anchor, m_prev, norm_a, norm_s, cat_f32, rms_a, rms_s, hc, N, T, eps);
++}
++
++void loop_entry_prep_bf16(const float* anchor, const float* m_prev, const float* norm_a, const float* norm_s,
++                          uint16_t* cat_bf16, float* rms_a, float* rms_s, int64_t hc, int64_t N, int64_t T, float eps,
++                          void* stream) {
++    if (T <= 0) return;
++    auto cs = static_cast<cudaStream_t>(stream);
++    k_loop_entry_prep<true><<<(unsigned) (T * hc), kThreads, 0, cs>>>(
++        anchor, m_prev, norm_a, norm_s, cat_bf16, rms_a, rms_s, hc, N, T, eps);
++}
++
++void loop_entry_finish(const float* anchor, const float* m_prev, const float* norm_s, const float* rms_a,
++                       const float* rms_s, const float* delta, const float* gs_tanh, const float* gm_eff,
++                       float* R_out, int64_t hc, int64_t N, int64_t T, bool delta_rms_match, float eps, void* stream) {
++    if (T <= 0) return;
++    auto cs = static_cast<cudaStream_t>(stream);
++    k_loop_entry_finish<<<(unsigned) (T * hc), kThreads, 0, cs>>>(
++        anchor, m_prev, norm_s, rms_a, rms_s, delta, gs_tanh, gm_eff, R_out, hc, N, T, delta_rms_match, eps);
++}
++
++void loop_mixer_prep_f32(const float* m_prev, const float* norm_w, float* u_f32, int64_t hc, int64_t N, int64_t T,
++                         float eps, void* stream) {
++    if (T <= 0) return;
++    auto cs = static_cast<cudaStream_t>(stream);
++    k_loop_mixer_prep<false><<<(unsigned) (T * hc), kThreads, 0, cs>>>(m_prev, norm_w, u_f32, hc, N, T, eps);
++}
++
++void loop_mixer_prep_bf16(const float* m_prev, const float* norm_w, uint16_t* u_bf16, int64_t hc, int64_t N, int64_t T,
++                          float eps, void* stream) {
++    if (T <= 0) return;
++    auto cs = static_cast<cudaStream_t>(stream);
++    k_loop_mixer_prep<true><<<(unsigned) (T * hc), kThreads, 0, cs>>>(m_prev, norm_w, u_bf16, hc, N, T, eps);
++}
++
++void loop_mixer_finish(const float* x, const float* delta, const float* one_plus_dkappa, const float* gamma,
++                       float* R_out, int64_t hc, int64_t N, int64_t T, bool delta_rms_match, float eps, void* stream) {
++    if (T <= 0) return;
++    auto cs = static_cast<cudaStream_t>(stream);
++    k_loop_mixer_finish<<<(unsigned) (T * hc), kThreads, 0, cs>>>(
++        x, delta, one_plus_dkappa, gamma, R_out, hc, N, T, delta_rms_match, eps);
++}
++
++void loop_cd_hidden(const float* m_prev, const float* m_ref, float* R_out, int64_t hc, int64_t N, int64_t T,
++                    float omega, bool rms_match, float outlier_rms_thresh, float eps, void* stream) {
++    if (T <= 0 || omega == 0.0f) return;
++    auto cs = static_cast<cudaStream_t>(stream);
++    k_loop_cd_hidden<<<(unsigned) (T * hc), kThreads, 0, cs>>>(
++        m_prev, m_ref, R_out, hc, N, T, omega, rms_match, outlier_rms_thresh, eps);
++}
++
++void loop_f32_to_bf16(const float* src, uint16_t* dst, int64_t count, void* stream) {
++    if (count <= 0) return;
++    auto cs = static_cast<cudaStream_t>(stream);
++    const unsigned blocks = (unsigned) ((count + kThreads - 1) / kThreads);
++    k_loop_f32_to_bf16<<<blocks, kThreads, 0, cs>>>(src, dst, count);
++}
++
++void loop_apply_workspace_entry_decode(const LoopAdapter& la, int pass, const float* anchor, const float* m_prev,
++                                       float* R_out, float* cat_f32, float* mid_f32, float* delta_f32, float* rms_buf,
++                                       int T, void* stream) {
++    const int64_t hc = la.hc(), N = la.hidden_size(), D = hc * N, rank = la.rank();
++    float* rms_a = rms_buf;
++    float* rms_s = rms_buf + (size_t) T * hc;
++    loop_entry_prep_f32(anchor, m_prev, la.d_entry_norm_a, la.d_entry_norm_s, cat_f32, rms_a, rms_s, hc, N, T, 1e-6f,
++                        stream);
++    bf16_gemv_fp32_mmvf_multi(cat_f32, 2 * D, la.d_entry_a, mid_f32, rank, 2 * D, rank, T, stream);
++    bf16_gemv_fp32_mmvf_multi(mid_f32, rank, la.d_entry_b, delta_f32, D, rank, D, T, stream);
++    loop_entry_finish(anchor, m_prev, la.d_entry_norm_s, rms_a, rms_s, delta_f32,
++                      la.d_entry_gs_tanh[(size_t) pass], la.d_entry_gm_eff[(size_t) pass], R_out, hc, N, T,
++                      la.delta_rms_match(), 1e-6f, stream);
++}
++
++void loop_apply_mixer_decode(const LoopAdapter& la, int pass, int mixer_idx, const float* x, const float* m_prev,
++                             float* R_out, float* u_f32, float* mid_f32, float* delta_f32, int T, void* stream) {
++    const int64_t hc = la.hc(), N = la.hidden_size(), D = hc * N, rank = la.rank();
++    loop_mixer_prep_f32(m_prev, la.d_mix_norm[(size_t) mixer_idx], u_f32, hc, N, T, 1e-6f, stream);
++    bf16_gemv_fp32_mmvf_multi(u_f32, D, la.d_mix_a[(size_t) mixer_idx], mid_f32, rank, D, rank, T, stream);
++    bf16_gemv_fp32_mmvf_multi(mid_f32, rank, la.d_mix_b[(size_t) mixer_idx], delta_f32, D, rank, D, T, stream);
++    loop_mixer_finish(x, delta_f32, la.d_mix_one_plus_dkappa_eff[(size_t) pass][(size_t) mixer_idx],
++                      la.d_mix_gamma_eff[(size_t) pass][(size_t) mixer_idx], R_out, hc, N, T,
++                      la.delta_rms_match(), 1e-6f, stream);
++}
++
++}  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/load/decode.cpp b/src/models/qwen4exp/load/decode.cpp
+index 14f8f1feb..3ad06144a 100644
+--- a/src/models/qwen4exp/load/decode.cpp
++++ b/src/models/qwen4exp/load/decode.cpp
+@@ -75,7 +75,7 @@ int decode(Context& context) {
+         ver.set_cpu_warm(drive.d.pool, drive.d.src);
+         ver.set_route_tail_skip(o.route.tail_skip);
+         ver.set_route_prior(o.route.prior);
+-        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
++        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, 2), err)) {
+             return fatal_start_error(err);
+         }
+         const bool use_mtp = !o.mtp.empty();
+diff --git a/src/models/qwen4exp/load/weights.cpp b/src/models/qwen4exp/load/weights.cpp
+index 96393faaf..fddd59c51 100644
+--- a/src/models/qwen4exp/load/weights.cpp
++++ b/src/models/qwen4exp/load/weights.cpp
+@@ -1,6 +1,7 @@
+ #include "basalt/core/gpu_mem_info.hpp"
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
++#include "../cli/loop_adapter.hpp"
+ #include "context.hpp"
+ 
+ namespace basalt::models::qwen4exp::generate {
+@@ -149,6 +150,13 @@ int weights(Context& context) {
+             return 2;
+         }
+     }
++    if (!o.loop_path.empty()) {
++        std::string le;
++        if (!cli::load_loop_adapter(o, g, le)) {
++            basalt::log::error("basalt generate", "loop adapter: %s", le.c_str());
++            return 2;
++        }
++    }
+     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
+         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
+                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
+diff --git a/src/models/qwen4exp/prefill/expert_fused.cpp b/src/models/qwen4exp/prefill/expert_fused.cpp
+index 3ec05fb8b..13ea34921 100644
+--- a/src/models/qwen4exp/prefill/expert_fused.cpp
++++ b/src/models/qwen4exp/prefill/expert_fused.cpp
+@@ -23,8 +23,8 @@ bool Prefill::Run::Chunk::Experts::fused() {
+     // third of the ring streamed: the next batch's blobs arrive while one computes.  An expert
+     // the routing did not pick has no tiles; its ring slot is given back with its batch.
+     const size_t per = (size_t) std::max(1, m.ring / 3);
+-    size_t k = seq_start[(size_t) l];
+-    const size_t kend = seq_start[(size_t) l + 1];
++    size_t k = seq_start[(size_t) cur_step];
++    const size_t kend = seq_start[(size_t) cur_step + 1];
+     for (int32_t e = 0; e < m.g->n_expert;) {
+         fused::Batch b;
+         b.e0 = e;
+diff --git a/src/models/qwen4exp/prefill/expert_stream.cpp b/src/models/qwen4exp/prefill/expert_stream.cpp
+index 26b76685b..d16bcb2fc 100644
+--- a/src/models/qwen4exp/prefill/expert_stream.cpp
++++ b/src/models/qwen4exp/prefill/expert_stream.cpp
+@@ -119,8 +119,8 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
+     } else {
+         // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
+         // pick only gives its slot back
+-        size_t k = seq_start[(size_t) l];
+-        const size_t kend = seq_start[(size_t) l + 1];
++        size_t k = seq_start[(size_t) cur_step];
++        const size_t kend = seq_start[(size_t) cur_step + 1];
+         auto release_to = [&](int32_t e_stop) {
+             while (k < kend && seq[k].e < e_stop) {
+                 if (gg_nslots > 0) flush();   // the open group's slots get their event first
+diff --git a/src/models/qwen4exp/prefill/experts.hpp b/src/models/qwen4exp/prefill/experts.hpp
+index 68f8aecfa..a04b0ead4 100644
+--- a/src/models/qwen4exp/prefill/experts.hpp
++++ b/src/models/qwen4exp/prefill/experts.hpp
+@@ -82,6 +82,7 @@ struct Prefill::Run::Chunk::Experts {
+     decltype(Chunk::ahead_n)& ahead_n = chunk.ahead_n;
+     decltype(Chunk::guess_for)& guess_for = chunk.guess_for;
+     decltype(Chunk::normed)& normed = chunk.normed;
++    decltype(Chunk::cur_step)& cur_step = chunk.cur_step;
+     int64_t l;
+     // The Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
+     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
+@@ -183,6 +184,7 @@ struct Prefill::Run::Chunk::Experts::Group {
+     decltype(Experts::ahead_n)& ahead_n = experts.ahead_n;
+     decltype(Experts::guess_for)& guess_for = experts.guess_for;
+     decltype(Experts::normed)& normed = experts.normed;
++    decltype(Experts::cur_step)& cur_step = experts.cur_step;
+     decltype(Experts::chunk)& chunk = experts.chunk;
+     decltype(Experts::l)& l = experts.l;
+     decltype(Experts::lay)& lay = experts.lay;
+diff --git a/src/models/qwen4exp/prefill/layer.cpp b/src/models/qwen4exp/prefill/layer.cpp
+index 422e35c0a..032665a89 100644
+--- a/src/models/qwen4exp/prefill/layer.cpp
++++ b/src/models/qwen4exp/prefill/layer.cpp
+@@ -5,6 +5,7 @@
+ #include "basalt/core/progress.hpp"
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/models/qwen4exp/kernels/cvec.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+ #include <algorithm>
+ #include <string>
+@@ -21,6 +22,23 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
+     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
+     if (!ple_layer(l)) return false;
++    const auto& la = basalt::kernels::loop_adapter();
++    const bool looped = la.loaded();
++    const basalt::kernels::LoopStep* lstep = looped ? &la.step(cur_step) : nullptr;
++    if (looped && lstep->has_mixer) {
++        const int mi = la.mixer_index(l);
++        if (mi < 0) { err = "prefill: invalid loop mixer index"; return false; }
++        const int64_t rk = la.rank();
++        basalt::kernels::loop_mixer_prep_bf16(m.loop_mprev, la.d_mix_norm[(size_t) mi], m.loop_cat16, HC, N, T, EPS, m.cs);
++        m.gemm.bf16(m.loop_cat16, la.d_mix_a[(size_t) mi], m.loop_mid, T, rk, D);
++        basalt::kernels::loop_f32_to_bf16(m.loop_mid, m.loop_mid16, T * rk, m.cs);
++        m.gemm.bf16(m.loop_mid16, la.d_mix_b[(size_t) mi], m.loop_delta, T, D, rk);
++        basalt::kernels::loop_mixer_finish(m.R, m.loop_delta,
++                                           la.d_mix_one_plus_dkappa_eff[(size_t) lstep->pass][(size_t) mi],
++                                           la.d_mix_gamma_eff[(size_t) lstep->pass][(size_t) mi],
++                                           m.R, HC, N, T, la.delta_rms_match(), EPS, m.cs);
++        normed = false;
++    }
+     for (int half = 0; half < 2; ++half) {
+         // ---- the hyper-connection read of this half
+         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
+@@ -40,7 +58,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+         // the attention half reads only the BF16 and FP16 images of the mixed rows
+         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
+                half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+-        if (half == 0 && owner.dflash2_ != nullptr) {
++        if (half == 0 && owner.dflash2_ != nullptr && (!looped || lstep->is_final_pass)) {
+             if (const int slot = owner.dflash2_->tap_slot((int) l); slot >= 0) {
+                 if (!owner.dflash2_->prefill_tap_bf16(slot, m.mixed_bf, T, p0, run.pos0 + run.n, m.cs, err)) return false;
+             }
+@@ -58,8 +76,12 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+         // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
+         // control vector)
+         const int64_t nl = half == 0 ? l : l + 1;
+-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+-                          !(half == 1 && basalt::kernels::cvec().covers(l));
++        bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
++                    !(half == 1 && basalt::kernels::cvec().covers(l));
++        if (looped && half == 1) {
++            const bool next_mixer = (cur_step + 1 < la.n_steps()) && la.step(cur_step + 1).has_mixer;
++            if (lstep->is_prelude_end || lstep->is_core_end || next_mixer) fuse = false;
++        }
+         const core::WeightRef* wnn = nullptr;
+         if (fuse) {
+             const core::LayerView vn(*m.wt, nl);
+diff --git a/src/models/qwen4exp/prefill/layout.cpp b/src/models/qwen4exp/prefill/layout.cpp
+index 9b552bec9..3b706c755 100644
+--- a/src/models/qwen4exp/prefill/layout.cpp
++++ b/src/models/qwen4exp/prefill/layout.cpp
+@@ -11,6 +11,7 @@
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/models/qwen4exp/decode/layer.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+ #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+@@ -343,6 +344,19 @@ bool Prefill::carve(size_t T, void* alloc) {
+     }
+     m.ple_emb = o.take<float>(T * N, ok);
+     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
++    if (const auto& la = basalt::kernels::loop_adapter(); la.loaded()) {
++        m.loop_anchor = o.take<float>(T * D, ok);
++        m.loop_mprev = o.take<float>(T * D, ok);
++        m.loop_m0 = la.loopcd_omega() != 0.0f ? o.take<float>(T * D, ok) : nullptr;
++        m.loop_cat16 = o.take<uint16_t>(T * 2 * D, ok);
++        m.loop_mid = o.take<float>(T * (size_t) la.rank(), ok);
++        m.loop_mid16 = o.take<uint16_t>(T * (size_t) la.rank(), ok);
++        m.loop_delta = o.take<float>(T * D, ok);
++        m.loop_rms = o.take<float>(T * 2 * HC, ok);
++    } else {
++        m.loop_anchor = m.loop_m0 = m.loop_mprev = m.loop_mid = m.loop_delta = m.loop_rms = nullptr;
++        m.loop_cat16 = m.loop_mid16 = nullptr;
++    }
+     take_stage(o, ss, s, m.stage, ok);
+     m.T = (int64_t) T;
+     return ok;
+@@ -419,6 +433,16 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
+     for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+     f(T * N);
+     f((size_t) basalt::kernels::ple_hc_dim());
++    if (const auto& la = basalt::kernels::loop_adapter(); la.loaded()) {
++        f(T * D);
++        f(T * D);
++        if (la.loopcd_omega() != 0.0f) f(T * D);
++        o.take<uint16_t>(T * 2 * D, ok);
++        f(T * (size_t) la.rank());
++        o.take<uint16_t>(T * (size_t) la.rank(), ok);
++        f(T * D);
++        f(T * 2 * HC);
++    }
+     basalt::kernels::KvHostPools stage;
+     take_stage(o, ss, s, stage, ok);
+     return o.used + kSizingSlack;
+diff --git a/src/models/qwen4exp/prefill/run.cpp b/src/models/qwen4exp/prefill/run.cpp
+index 90882c73a..9c172e4c4 100644
+--- a/src/models/qwen4exp/prefill/run.cpp
++++ b/src/models/qwen4exp/prefill/run.cpp
+@@ -5,6 +5,7 @@
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/core/peer_experts.hpp"
+ #include "basalt/core/diag.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include <algorithm>
+ #include <string>
+ 
+@@ -68,8 +69,63 @@ bool Prefill::Run::Chunk::execute() {
+     if (!inputs()) return false;
+     if (!start_stream()) return false;
+     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
+-    for (int64_t l = LB; l < LE; ++l) {
+-        if (!layer(l)) return false;
++    const auto& la = basalt::kernels::loop_adapter();
++    if (!la.loaded()) {
++        for (int64_t l = LB; l < LE; ++l) {
++            cur_step = l;
++            if (!layer(l)) return false;
++        }
++        return true;
++    }
++
++    const int64_t n_steps = la.n_steps();
++    for (int64_t step = 0; step < n_steps; ++step) {
++        cur_step = step;
++        const auto& st = la.step(step);
++        if (!layer(st.phys_layer)) return false;
++        if (st.is_prelude_end) {
++            if (cudaMemcpyAsync(m.loop_anchor, m.R, (size_t) T * D * sizeof(float),
++                                cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
++                err = "prefill: loop anchor copy failed";
++                return false;
++            }
++        }
++        if (st.is_core_end) {
++            if (st.pass == 0 && la.loopcd_omega() != 0.0f && m.loop_m0 != nullptr) {
++                if (cudaMemcpyAsync(m.loop_m0, m.R, (size_t) T * D * sizeof(float),
++                                    cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
++                    err = "prefill: loop m0 copy failed";
++                    return false;
++                }
++            }
++            if (st.pass == la.num_passes() - 1 && la.loopcd_omega() != 0.0f) {
++                const float* m_ref = la.loopcd_ref_penult() ? m.loop_mprev : m.loop_m0;
++                basalt::kernels::loop_cd_hidden(m.R, m_ref, m.R, HC, N, T, la.loopcd_omega(), true,
++                                                la.loopcd_outlier_thresh(), EPS, m.cs);
++            }
++            if (st.pass + 1 < la.num_passes()) {
++                if (cudaMemcpyAsync(m.loop_mprev, m.R, (size_t) T * D * sizeof(float),
++                                    cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
++                    err = "prefill: loop mprev copy failed";
++                    return false;
++                }
++                const int next_pass = st.pass + 1;
++                const int64_t rk = la.rank();
++                float* rms_a = m.loop_rms;
++                float* rms_s = m.loop_rms + (size_t) T * HC;
++                basalt::kernels::loop_entry_prep_bf16(m.loop_anchor, m.loop_mprev, la.d_entry_norm_a,
++                                                      la.d_entry_norm_s, m.loop_cat16, rms_a, rms_s, HC, N, T, EPS,
++                                                      m.cs);
++                m.gemm.bf16(m.loop_cat16, la.d_entry_a, m.loop_mid, T, rk, 2 * D);
++                basalt::kernels::loop_f32_to_bf16(m.loop_mid, m.loop_mid16, T * rk, m.cs);
++                m.gemm.bf16(m.loop_mid16, la.d_entry_b, m.loop_delta, T, D, rk);
++                basalt::kernels::loop_entry_finish(m.loop_anchor, m.loop_mprev, la.d_entry_norm_s, rms_a, rms_s,
++                                                   m.loop_delta, la.d_entry_gs_tanh[(size_t) next_pass],
++                                                   la.d_entry_gm_eff[(size_t) next_pass], m.R, HC, N, T,
++                                                   la.delta_rms_match(), EPS, m.cs);
++                normed = false;
++            }
++        }
+     }
+     return true;
+ }
+diff --git a/src/models/qwen4exp/prefill/run.hpp b/src/models/qwen4exp/prefill/run.hpp
+index 49d68d577..432f61c38 100644
+--- a/src/models/qwen4exp/prefill/run.hpp
++++ b/src/models/qwen4exp/prefill/run.hpp
+@@ -11,6 +11,7 @@
+ #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+ #include "basalt/kernels/cpu/expert_layout.hpp"
+ #include "basalt/models/qwen4exp/geometry.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+ #include "basalt/models/qwen4exp/decode/layer.hpp"
+ #include "basalt/core/peer_experts.hpp"
+@@ -125,6 +126,7 @@ struct Prefill::Run::Chunk {
+     const int64_t T, p0;
+     bool ple_pending = ple_on;
+     int64_t qsa_index = 0, gdn_index = 0;
++    int64_t cur_step = 0;
+     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
+     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
+     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
+@@ -165,8 +167,8 @@ struct Prefill::Run::Chunk {
+     } issuer_join{&a_stop, &issuer};
+     const bool threaded_issue = stream_all;
+     bool peer_async = false;
+-    const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
+-                                m.guess_cap >= T * K
++    const int ahead_n = !basalt::kernels::loop_adapter().loaded() && !stream_all && m.host_res != nullptr &&
++                                m.cache != nullptr && m.src != nullptr && m.guess_cap >= T * K
+                             ? (m.ring - STAGE) / 2 : 0;
+     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
+     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
+diff --git a/src/models/qwen4exp/prefill/state.hpp b/src/models/qwen4exp/prefill/state.hpp
+index f6c1da14c..d78a8b374 100644
+--- a/src/models/qwen4exp/prefill/state.hpp
++++ b/src/models/qwen4exp/prefill/state.hpp
+@@ -42,6 +42,10 @@ struct Prefill::Impl {
+     float* mixed = nullptr;
+     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
+     float* bo = nullptr;
++    // Looped-Qwen4 scratch (allocated only when loop_adapter().loaded())
++    float *loop_anchor = nullptr, *loop_m0 = nullptr, *loop_mprev = nullptr;
++    float *loop_mid = nullptr, *loop_delta = nullptr, *loop_rms = nullptr;
++    uint16_t *loop_cat16 = nullptr, *loop_mid16 = nullptr;
+     // GDN
+     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
+     uint16_t* y_h = nullptr;
+diff --git a/src/models/qwen4exp/prefill/stream.cpp b/src/models/qwen4exp/prefill/stream.cpp
+index f32061a43..626f68703 100644
+--- a/src/models/qwen4exp/prefill/stream.cpp
++++ b/src/models/qwen4exp/prefill/stream.cpp
+@@ -8,6 +8,7 @@
+ #include "basalt/models/qwen4exp/decode/native_head.hpp"
+ #include "basalt/core/peer_experts.hpp"
+ #include "basalt/log.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include <algorithm>
+ #include <thread>
+ #include <utility>
+@@ -41,8 +42,8 @@ bool Prefill::Run::Chunk::start_stream() {
+ #else
+     const bool readbacks_stall = false;
+ #endif
+-    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on
+-        && !readbacks_stall) {
++    if (!basalt::kernels::loop_adapter().loaded() && stream_all && first_stage && single_chunk && LB == 0 &&
++        LE == g.n_layers && !ppc && m.hist_on && !readbacks_stall) {
+         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
+         route_snapshot.stream = cs;
+         uint32_t* counts = nullptr;
+@@ -61,10 +62,15 @@ bool Prefill::Run::Chunk::start_stream() {
+         }
+     }
+     if (stream_all) {
+-        seq_start.assign((size_t) g.n_layers + 1, 0);
++        const auto& la = basalt::kernels::loop_adapter();
++        const int64_t n_seq_steps = la.loaded() ? la.n_steps() : g.n_layers;
++        seq_start.assign((size_t) n_seq_steps + 1, 0);
+         std::vector<Stager::Job> js;
+-        for (int64_t l = LB; l < LE; ++l) {
+-            seq_start[(size_t) l] = seq.size();
++        const int64_t step_lo = la.loaded() ? 0 : LB;
++        const int64_t step_hi = la.loaded() ? n_seq_steps : LE;
++        for (int64_t step = step_lo; step < step_hi; ++step) {
++            const int64_t l = la.loaded() ? la.step(step).phys_layer : step;
++            seq_start[(size_t) step] = seq.size();
+             for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                 if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                 if (ppc && ppc->peer && ppc->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
+@@ -89,8 +95,8 @@ bool Prefill::Run::Chunk::start_stream() {
+                 seq.push_back({(int32_t) l, e, b, job, nullptr});
+             }
+         }
+-        for (int64_t l = LE; l <= g.n_layers; ++l) {
+-            seq_start[(size_t) l] = seq.size();
++        for (int64_t step = step_hi; step <= n_seq_steps; ++step) {
++            seq_start[(size_t) step] = seq.size();
+         }
+         std::function<bool(int32_t, int32_t)> skip_cb;
+         if (route_snapshot.counts != nullptr) {
+diff --git a/src/models/qwen4exp/qwen4exp.cmake b/src/models/qwen4exp/qwen4exp.cmake
+index dc20a88a8..09e29d3ce 100644
+--- a/src/models/qwen4exp/qwen4exp.cmake
++++ b/src/models/qwen4exp/qwen4exp.cmake
+@@ -48,7 +48,8 @@ add_library(model_qwen4exp_kernels STATIC
+   src/models/qwen4exp/kernels/mid_chain.cu
+   src/models/qwen4exp/kernels/qsa_mid.cu
+   src/models/qwen4exp/kernels/hc_fused.cu
+-  src/models/qwen4exp/kernels/hc8_gr.cu)
++  src/models/qwen4exp/kernels/hc8_gr.cu
++  src/models/qwen4exp/kernels/loop_ops.cu)
+ target_link_libraries(model_qwen4exp_kernels PUBLIC kernels)
+ 
+ # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
+diff --git a/tests/models/qwen4exp/kernels/loop_ops_parity.cpp b/tests/models/qwen4exp/kernels/loop_ops_parity.cpp
+new file mode 100644
+index 000000000..e55f7536f
+--- /dev/null
++++ b/tests/models/qwen4exp/kernels/loop_ops_parity.cpp
+@@ -0,0 +1,378 @@
++// tests/models/qwen4exp/kernels/loop_ops_parity.cpp
++// Parity and invariance tests for Looped-Qwen4-35B-A3B CUDA kernels and schedule builder.
++
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
++#include "basalt/kernels/bf16_bits.hpp"
++#include "basalt/kernels/bf16_gemv.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++namespace {
++
++using basalt::kernels::LoopAdapter;
++using basalt::kernels::LoopStep;
++
++constexpr int64_t kHC = 4;
++constexpr int64_t kN = 2048;
++constexpr int64_t kD = kHC * kN;
++constexpr int64_t kRank = 128;
++constexpr float kEps = 1e-6f;
++
++uint16_t f32_to_bf16(float v) {
++    uint32_t u = 0;
++    std::memcpy(&u, &v, 4);
++    const uint32_t lsb = (u >> 16) & 1u;
++    u += 0x7fffu + lsb;
++    return static_cast<uint16_t>(u >> 16);
++}
++
++float bf16_to_f32(uint16_t h) {
++    uint32_t u = static_cast<uint32_t>(h) << 16;
++    float f = 0.0f;
++    std::memcpy(&f, &u, 4);
++    return f;
++}
++
++template <typename T>
++T* dalloc(size_t n) {
++    T* p = nullptr;
++    if (cudaMalloc(&p, n * sizeof(T)) != cudaSuccess) {
++        std::fprintf(stderr, "cudaMalloc failed\n");
++        std::abort();
++    }
++    return p;
++}
++
++template <typename T>
++void h2d(T* dst, const std::vector<T>& src) {
++    if (cudaMemcpy(dst, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) {
++        std::fprintf(stderr, "cudaMemcpy H2D failed\n");
++        std::abort();
++    }
++}
++
++template <typename T>
++std::vector<T> d2h(const T* src, size_t n) {
++    std::vector<T> out(n);
++    if (cudaMemcpy(out.data(), src, n * sizeof(T), cudaMemcpyDeviceToHost) != cudaSuccess) {
++        std::fprintf(stderr, "cudaMemcpy D2H failed\n");
++        std::abort();
++    }
++    return out;
++}
++
++bool check_close(const char* name, const std::vector<float>& got, const std::vector<double>& ref,
++                 double max_abs_tol, double max_rel_tol) {
++    double max_abs = 0.0, max_rel = 0.0;
++    size_t worst_i = 0;
++    for (size_t i = 0; i < got.size(); ++i) {
++        const double g = static_cast<double>(got[i]);
++        const double r = ref[i];
++        if (!std::isfinite(g)) {
++            std::fprintf(stderr, "[FAIL] %s: non-finite at %zu\n", name, i);
++            return false;
++        }
++        const double ad = std::abs(g - r);
++        const double rd = ad / std::max(1.0, std::abs(r));
++        if (ad > max_abs) { max_abs = ad; worst_i = i; }
++        if (rd > max_rel) max_rel = rd;
++    }
++    const bool ok = (max_abs <= max_abs_tol) || (max_rel <= max_rel_tol);
++    std::printf("[%s] %s: max_abs=%.3e (tol %.3e) max_rel=%.3e (tol %.3e) worst@%zu\n",
++                ok ? "PASS" : "FAIL", name, max_abs, max_abs_tol, max_rel, max_rel_tol, worst_i);
++    return ok;
++}
++
++bool test_schedule() {
++    std::vector<LoopStep> steps;
++    int64_t gdn = 0, qsa = 0;
++    std::string err;
++    if (!LoopAdapter::build_schedule(40, 4, 12, 28, 3, {15, 19, 23, 27}, steps, gdn, qsa, err)) {
++        std::fprintf(stderr, "[FAIL] schedule T=3: %s\n", err.c_str());
++        return false;
++    }
++    if ((int64_t) steps.size() != 72 || gdn != 54 || qsa != 18) {
++        std::fprintf(stderr, "[FAIL] schedule T=3 counts: steps=%zu gdn=%lld qsa=%lld\n",
++                     steps.size(), (long long) gdn, (long long) qsa);
++        return false;
++    }
++    if (!LoopAdapter::build_schedule(40, 4, 12, 28, 2, {15, 19, 23, 27}, steps, gdn, qsa, err)) {
++        std::fprintf(stderr, "[FAIL] schedule T=2: %s\n", err.c_str());
++        return false;
++    }
++    if ((int64_t) steps.size() != 56 || gdn != 42 || qsa != 14) {
++        std::fprintf(stderr, "[FAIL] schedule T=2 counts: steps=%zu gdn=%lld qsa=%lld\n",
++                     steps.size(), (long long) gdn, (long long) qsa);
++        return false;
++    }
++    std::printf("[PASS] schedule invariants T=2 (56/42/14) and T=3 (72/54/18)\n");
++    return true;
++}
++
++}  // namespace
++
++int main() {
++    std::mt19937 rng(42);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    auto rand_f = [&](size_t n, float scale = 1.0f) {
++        std::vector<float> v(n);
++        for (float& x : v) x = nd(rng) * scale;
++        return v;
++    };
++    auto rand_bf16 = [&](size_t n, float scale = 0.1f) {
++        std::vector<uint16_t> v(n);
++        for (uint16_t& x : v) x = f32_to_bf16(nd(rng) * scale);
++        return v;
++    };
++
++    bool all_ok = test_schedule();
++
++    // 1. Test loop_hc_flush
++    {
++        const int64_t T = 64;
++        auto R = rand_f(T * kD), bo = rand_f(T * kN), inj = rand_f(T * kHC);
++        std::vector<double> ref(T * kD);
++        for (int64_t t = 0; t < T; ++t) {
++            for (int64_t h = 0; h < kHC; ++h) {
++                const double g = 2.0 / (1.0 + std::exp(-static_cast<double>(inj[t * kHC + h]) / static_cast<double>(kHC)));
++                for (int64_t d = 0; d < kN; ++d) {
++                    const size_t i = (size_t) ((t * kHC + h) * kN + d);
++                    ref[i] = static_cast<double>(R[i]) + static_cast<double>(bo[t * kN + d]) * g;
++                }
++            }
++        }
++        float *dR = dalloc<float>(T * kD), *dbo = dalloc<float>(T * kN), *dinj = dalloc<float>(T * kHC);
++        h2d(dR, R); h2d(dbo, bo); h2d(dinj, inj);
++        basalt::kernels::loop_hc_flush(dR, dbo, dinj, kHC, kN, T, nullptr);
++        cudaDeviceSynchronize();
++        all_ok &= check_close("loop_hc_flush(T=64)", d2h(dR, T * kD), ref, 1e-5, 1e-5);
++        cudaFree(dR); cudaFree(dbo); cudaFree(dinj);
++    }
++
++    // 2. Test WorkspaceEntry (T=1, T=8) + bit-exact T=1 vs T=8 invariance
++    {
++        LoopAdapter la;
++        la.hc_ = kHC; la.hidden_size_ = kN; la.rank_ = kRank; la.num_passes_ = 2; la.delta_rms_match_ = true;
++        auto na_w = rand_f(kD, 1.0f), ns_w = rand_f(kD, 1.0f);
++        auto gs = rand_f(kD, 0.5f), gm = rand_f(kD, 0.5f);
++        auto ea = rand_bf16(kRank * 2 * kD, 0.05f), eb = rand_bf16(kD * kRank, 0.05f);
++
++        la.d_entry_norm_a = dalloc<float>(kD); h2d(la.d_entry_norm_a, na_w);
++        la.d_entry_norm_s = dalloc<float>(kD); h2d(la.d_entry_norm_s, ns_w);
++        la.d_entry_a = dalloc<uint16_t>(kRank * 2 * kD); h2d(la.d_entry_a, ea);
++        la.d_entry_b = dalloc<uint16_t>(kD * kRank); h2d(la.d_entry_b, eb);
++        la.d_entry_gs_tanh.assign(2, nullptr); la.d_entry_gm_eff.assign(2, nullptr);
++        la.d_entry_gs_tanh[1] = dalloc<float>(kD); h2d(la.d_entry_gs_tanh[1], gs);
++        la.d_entry_gm_eff[1] = dalloc<float>(kD); h2d(la.d_entry_gm_eff[1], gm);
++
++        const int T = 8;
++        auto anchor = rand_f(T * kD), mprev = rand_f(T * kD);
++        float *da = dalloc<float>(T * kD), *ds = dalloc<float>(T * kD), *dout = dalloc<float>(T * kD);
++        float *dcat = dalloc<float>(T * 2 * kD), *dmid = dalloc<float>(T * kRank),
++              *ddelta = dalloc<float>(T * kD), *drms = dalloc<float>(T * 2 * kHC);
++        h2d(da, anchor); h2d(ds, mprev);
++
++        basalt::kernels::loop_apply_workspace_entry_decode(la, 1, da, ds, dout, dcat, dmid, ddelta, drms, T, nullptr);
++        cudaDeviceSynchronize();
++        auto got8 = d2h(dout, T * kD);
++
++        // CPU FP64 reference
++        std::vector<double> ref(T * kD);
++        for (int t = 0; t < T; ++t) {
++            std::vector<double> cat(2 * kD, 0.0), ra(kHC, 0.0), rs(kHC, 0.0);
++            for (int64_t h = 0; h < kHC; ++h) {
++                double sa = 0.0, ss = 0.0;
++                for (int64_t d = 0; d < kN; ++d) {
++                    const double va = anchor[(t * kHC + h) * kN + d];
++                    const double vs = mprev[(t * kHC + h) * kN + d];
++                    sa += va * va; ss += vs * vs;
++                }
++                ra[h] = std::sqrt(sa / kN + kEps);
++                rs[h] = std::sqrt(ss / kN + kEps);
++                for (int64_t d = 0; d < kN; ++d) {
++                    const size_t wi = (size_t) (h * kN + d);
++                    const double ns = (mprev[(t * kHC + h) * kN + d] / rs[h]) * ns_w[wi];
++                    const double na = (anchor[(t * kHC + h) * kN + d] / ra[h]) * na_w[wi];
++                    cat[wi] = ns;
++                    cat[kD + wi] = na;
++                }
++            }
++            std::vector<double> mid(kRank, 0.0);
++            for (int64_t r = 0; r < kRank; ++r) {
++                double acc = 0.0;
++                for (int64_t i = 0; i < 2 * kD; ++i) acc += cat[i] * bf16_to_f32(ea[r * 2 * kD + i]);
++                mid[r] = acc;
++            }
++            std::vector<double> delta(kD, 0.0);
++            for (int64_t o = 0; o < kD; ++o) {
++                double acc = 0.0;
++                for (int64_t r = 0; r < kRank; ++r) acc += mid[r] * bf16_to_f32(eb[o * kRank + r]);
++                delta[o] = acc;
++            }
++            for (int64_t h = 0; h < kHC; ++h) {
++                double sd = 0.0;
++                for (int64_t d = 0; d < kN; ++d) sd += delta[h * kN + d] * delta[h * kN + d];
++                const double rd = std::sqrt(sd / kN + kEps);
++                const double dscale = ra[h] / rd;
++                for (int64_t d = 0; d < kN; ++d) {
++                    const size_t wi = (size_t) (h * kN + d);
++                    const double a = anchor[(t * kHC + h) * kN + d];
++                    const double shat = (mprev[(t * kHC + h) * kN + d] / rs[h]) * ns_w[wi] * ra[h];
++                    ref[t * kD + wi] = a + gs[wi] * (shat - a) + gm[wi] * (delta[wi] * dscale);
++                }
++            }
++        }
++        all_ok &= check_close("workspace_entry_decode(T=8, delta_rms_match=1)", got8, ref, 1e-3, 1e-3);
++
++        // Bit-exact T=1 vs T=8 invariance at every row
++        double max_inv_diff = 0.0;
++        for (int t = 0; t < T; ++t) {
++            basalt::kernels::loop_apply_workspace_entry_decode(
++                la, 1, da + t * kD, ds + t * kD, dout, dcat, dmid, ddelta, drms, 1, nullptr);
++            cudaDeviceSynchronize();
++            auto got1 = d2h(dout, kD);
++            for (int64_t i = 0; i < kD; ++i) {
++                max_inv_diff = std::max(max_inv_diff, std::abs((double) got1[i] - (double) got8[t * kD + i]));
++            }
++        }
++        const bool inv_ok = (max_inv_diff == 0.0);
++        std::printf("[%s] workspace_entry T=1 vs T=8 invariance: max_diff=%.3e\n", inv_ok ? "PASS" : "FAIL", max_inv_diff);
++        all_ok &= inv_ok;
++
++        cudaFree(da); cudaFree(ds); cudaFree(dout);
++        cudaFree(dcat); cudaFree(dmid); cudaFree(ddelta); cudaFree(drms);
++    }
++
++    // 3. Test CrossPassMixer (T=8) + T=1 invariance
++    {
++        LoopAdapter la;
++        la.hc_ = kHC; la.hidden_size_ = kN; la.rank_ = kRank; la.num_passes_ = 2; la.delta_rms_match_ = true;
++        auto nw = rand_f(kD, 1.0f), g = rand_f(kD, 0.5f), kp = rand_f(kD, 1.0f);
++        auto ma = rand_bf16(kRank * kD, 0.05f), mb = rand_bf16(kD * kRank, 0.05f);
++        la.d_mix_norm.push_back(dalloc<float>(kD)); h2d(la.d_mix_norm[0], nw);
++        la.d_mix_a.push_back(dalloc<uint16_t>(kRank * kD)); h2d(la.d_mix_a[0], ma);
++        la.d_mix_b.push_back(dalloc<uint16_t>(kD * kRank)); h2d(la.d_mix_b[0], mb);
++        la.d_mix_gamma_eff.assign(2, {nullptr}); la.d_mix_one_plus_dkappa_eff.assign(2, {nullptr});
++        la.d_mix_gamma_eff[1][0] = dalloc<float>(kD); h2d(la.d_mix_gamma_eff[1][0], g);
++        la.d_mix_one_plus_dkappa_eff[1][0] = dalloc<float>(kD); h2d(la.d_mix_one_plus_dkappa_eff[1][0], kp);
++
++        const int T = 8;
++        auto x = rand_f(T * kD), mprev = rand_f(T * kD);
++        float *dx = dalloc<float>(T * kD), *ds = dalloc<float>(T * kD);
++        float *du = dalloc<float>(T * kD), *dmid = dalloc<float>(T * kRank), *ddelta = dalloc<float>(T * kD);
++        h2d(dx, x); h2d(ds, mprev);
++
++        // Test in-place R_out == x
++        basalt::kernels::loop_apply_mixer_decode(la, 1, 0, dx, ds, dx, du, dmid, ddelta, T, nullptr);
++        cudaDeviceSynchronize();
++        auto got8 = d2h(dx, T * kD);
++
++        std::vector<double> ref(T * kD);
++        for (int t = 0; t < T; ++t) {
++            std::vector<double> u(kD, 0.0);
++            for (int64_t h = 0; h < kHC; ++h) {
++                double ss = 0.0;
++                for (int64_t d = 0; d < kN; ++d) ss += mprev[(t * kHC + h) * kN + d] * mprev[(t * kHC + h) * kN + d];
++                const double rs = std::sqrt(ss / kN + kEps);
++                for (int64_t d = 0; d < kN; ++d) {
++                    const size_t wi = (size_t) (h * kN + d);
++                    u[wi] = (mprev[(t * kHC + h) * kN + d] / rs) * nw[wi];
++                }
++            }
++            std::vector<double> mid(kRank, 0.0), delta(kD, 0.0);
++            for (int64_t r = 0; r < kRank; ++r) {
++                double acc = 0.0;
++                for (int64_t i = 0; i < kD; ++i) acc += u[i] * bf16_to_f32(ma[r * kD + i]);
++                mid[r] = acc;
++            }
++            for (int64_t o = 0; o < kD; ++o) {
++                double acc = 0.0;
++                for (int64_t r = 0; r < kRank; ++r) acc += mid[r] * bf16_to_f32(mb[o * kRank + r]);
++                delta[o] = acc;
++            }
++            for (int64_t h = 0; h < kHC; ++h) {
++                double sx = 0.0, sd = 0.0;
++                for (int64_t d = 0; d < kN; ++d) {
++                    sx += x[(t * kHC + h) * kN + d] * x[(t * kHC + h) * kN + d];
++                    sd += delta[h * kN + d] * delta[h * kN + d];
++                }
++                const double dscale = std::sqrt(sx / kN + kEps) / std::sqrt(sd / kN + kEps);
++                for (int64_t d = 0; d < kN; ++d) {
++                    const size_t wi = (size_t) (h * kN + d);
++                    ref[t * kD + wi] = kp[wi] * x[t * kD + wi] + g[wi] * (delta[wi] * dscale);
++                }
++            }
++        }
++        all_ok &= check_close("mixer_decode(T=8, inplace, delta_rms_match=1)", got8, ref, 1e-3, 1e-3);
++
++        double max_inv_diff = 0.0;
++        for (int t = 0; t < T; ++t) {
++            h2d(dx, x);
++            basalt::kernels::loop_apply_mixer_decode(la, 1, 0, dx + t * kD, ds + t * kD, dx + t * kD, du, dmid, ddelta, 1, nullptr);
++            cudaDeviceSynchronize();
++            auto got1 = d2h(dx + t * kD, kD);
++            for (int64_t i = 0; i < kD; ++i) {
++                max_inv_diff = std::max(max_inv_diff, std::abs((double) got1[i] - (double) got8[t * kD + i]));
++            }
++        }
++        const bool inv_ok = (max_inv_diff == 0.0);
++        std::printf("[%s] mixer T=1 vs T=8 invariance: max_diff=%.3e\n", inv_ok ? "PASS" : "FAIL", max_inv_diff);
++        all_ok &= inv_ok;
++
++        cudaFree(dx); cudaFree(ds); cudaFree(du); cudaFree(dmid); cudaFree(ddelta);
++    }
++
++    // 4. Test loop_cd_hidden with outlier channels
++    {
++        const int64_t T = 16;
++        auto mp = rand_f(T * kD), mr = rand_f(T * kD);
++        // Inject massive outliers on a few channels
++        mp[7] = 50.0f;
++        mp[kN + 13] = -75.0f;
++        mp[5 * kD + 100] = 120.0f;
++
++        const float omega = 0.15f;
++        const float thresh = 8.0f;
++        std::vector<double> ref(T * kD);
++        for (int64_t th = 0; th < T * kHC; ++th) {
++            double sm = 0.0;
++            for (int64_t d = 0; d < kN; ++d) sm += mp[th * kN + d] * mp[th * kN + d];
++            const double lim = thresh * std::sqrt(sm / kN + kEps);
++            double cnt = 0.0, ref_s = 0.0, src_s = 0.0;
++            std::vector<bool> keep(kN);
++            std::vector<double> hcd(kN);
++            for (int64_t d = 0; d < kN; ++d) {
++                const double mf = mp[th * kN + d];
++                keep[d] = std::abs(mf) <= lim;
++                if (keep[d]) {
++                    hcd[d] = mf + omega * (mf - mr[th * kN + d]);
++                    cnt += 1.0;
++                    ref_s += mf * mf;
++                    src_s += hcd[d] * hcd[d];
++                }
++            }
++            const double scale = cnt > 0.0 ? std::sqrt(ref_s / cnt + kEps) / std::sqrt(src_s / cnt + kEps) : 1.0;
++            for (int64_t d = 0; d < kN; ++d) {
++                ref[th * kN + d] = keep[d] ? (hcd[d] * scale) : mp[th * kN + d];
++            }
++        }
++
++        float *dmp = dalloc<float>(T * kD), *dmr = dalloc<float>(T * kD);
++        h2d(dmp, mp); h2d(dmr, mr);
++        basalt::kernels::loop_cd_hidden(dmp, dmr, dmp, kHC, kN, T, omega, true, thresh, kEps, nullptr);
++        cudaDeviceSynchronize();
++        all_ok &= check_close("loop_cd_hidden(T=16, outlier_guard)", d2h(dmp, T * kD), ref, 1e-4, 1e-4);
++        cudaFree(dmp); cudaFree(dmr);
++    }
++
++    return all_ok ? 0 : 1;
++}
+-- 
+2.39.5
+

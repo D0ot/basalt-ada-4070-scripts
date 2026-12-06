@@ -9,7 +9,7 @@ PY="$BASALT_DIR/.venv/bin/python"
 
 usage() {
   cat <<'EOF'
-Usage: ./run-qwen4.sh [--build <v9|v8|build-v9|bin>] [MODE] [extra basalt serve args...]
+Usage: ./run-qwen4.sh [--build <v10|v9|build-v10|bin>] [MODE] [extra basalt serve args...]
 
 Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (6 JSON configs):
 
@@ -20,6 +20,7 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (6 JSON configs):
   2. Technical Research & Deep Learning (UD-Q5_K_XL · alias: qwen4-35b-a3b-ud-q5_k_xl):
      q5 | research            256K int8 KV + DFlash2 Listed + spec=8 + RAM PLE (qwen4-q5-256k.json)
      q5-lowram | q5-direct    Same as q5 + `--ple-io direct` (saves ~14.3 GiB RAM alongside IDE/containers)
+     q5-auto                  Same as q5 + `--ple-io auto` (locks PLE in RAM only if room stays above reserve)
      q5-512k                  512K k8v4 KV + YaRN 2x + DFlash2 Listed + NVMe Direct PLE (qwen4-q5-512k.json)
 
   3. Daily Multi-Task Agent / Hermes Agent (parallel=2 · kv-pool=true):
@@ -32,7 +33,7 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (6 JSON configs):
      iq4-nomtp                UD-IQ4_XS 256K + `--spec 0 --suffix-draft 0` (pure AR baseline)
 
 Wrapper flags:
-  --build <v9|v8|build-v9|bin>  Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
+  --build <v10|v9|build-v10|bin>  Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
 
 Common CLI override flags (passed directly to `basalt serve`, overriding JSON values):
   --port 8081                   Bind alternate port
@@ -46,7 +47,7 @@ Common CLI override flags (passed directly to `basalt serve`, overriding JSON va
   --debug                       Verbose request and raw output logging
 
 Environment variables:
-  BASALT_BUILD=v9               Same as --build v9
+  BASALT_BUILD=v10              Same as --build v10
   PORT=8081                     Shortcut for --port 8081
   HOST=127.0.0.1                Shortcut for --host 127.0.0.1
   BASALT_MODEL=/path/to.basalt  Run the chosen preset with a different .basalt model file
@@ -57,13 +58,13 @@ Examples:
   ./run-qwen4.sh q5
   ./run-qwen4.sh q5-lowram --request-lines
   ./run-qwen4.sh hermes --port 8081
-  ./run-qwen4.sh --build v8 iq4 --port 8081
+  ./run-qwen4.sh --build v9 iq4 --port 8081
 EOF
 }
 
 BUILD_SEL="${BASALT_BUILD:-}"
 if [[ "${1:-}" == "--build" ]]; then
-  BUILD_SEL="${2:?--build requires a version or directory (e.g. v9, v8, bin)}"
+  BUILD_SEL="${2:?--build requires a version or directory (e.g. v10, v9, bin)}"
   shift 2
 elif [[ "${1:-}" == --build=* ]]; then
   BUILD_SEL="${1#--build=}"
@@ -105,7 +106,7 @@ BIN_DIR="$(resolve_bin_dir "$BUILD_SEL")"
 BIN="$BIN_DIR/basalt"
 if [[ ! -x "$BIN" ]]; then
   echo "ERROR: Engine binary not found or not executable: $BIN" >&2
-  echo "       Run './build-basalt.sh ${BUILD_SEL:-v9}' first or check './build-basalt.sh --list'." >&2
+  echo "       Run './build-basalt.sh ${BUILD_SEL:-v10}' first or check './build-basalt.sh --list'." >&2
   exit 1
 fi
 
@@ -133,6 +134,10 @@ case "$MODE" in
   q5-lowram|q5-direct)
     CFG="$CFG_DIR/qwen4-q5-256k.json"
     MODE_OVERRIDES+=(--ple-io direct)
+    ;;
+  q5-auto)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"
+    MODE_OVERRIDES+=(--ple-io auto)
     ;;
   q5-512k)
     CFG="$CFG_DIR/qwen4-q5-512k.json"

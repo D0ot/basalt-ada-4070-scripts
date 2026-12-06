@@ -1,0 +1,125 @@
+From c30952dd014f15b149df1bdc1379b43215d4d1da Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sun, 6 Dec 2026 19:05:12 +0000
+Subject: [PATCH 27/30] qwen4exp: enable fused segmented GDN recurrence and
+ side-stream z overlap in batch verify windows
+
+---
+ .../basalt/models/qwen4exp/decode/verify.hpp  |  1 +
+ .../qwen4exp/decode/verify/batch_sessions.cpp |  5 ++-
+ .../qwen4exp/decode/verify/record_gdn.cpp     | 42 ++++++++++++-------
+ 3 files changed, 33 insertions(+), 15 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/decode/verify.hpp b/include/basalt/models/qwen4exp/decode/verify.hpp
+index e55f739e3..40577872b 100644
+--- a/include/basalt/models/qwen4exp/decode/verify.hpp
++++ b/include/basalt/models/qwen4exp/decode/verify.hpp
+@@ -484,6 +484,7 @@ private:
+     /// the commit, so the GDN kernels take slot identity as data.
+     basalt::kernels::SegRow* h_segb_ = nullptr; basalt::kernels::SegRow* m_segb_ = nullptr;
+     basalt::kernels::SegRow* segb_ = nullptr;
++    float* seg_gates_ = nullptr;           ///< [2 * max_t][h_v] precomputed GDN alpha/beta for batch windows
+     /// The QSA chain's segment tables (qsa_seg.hpp): one entry per row and per segment, staged with the segment table;
+     /// the per-layer, per-slot pointers are uploaded once.
+     basalt::kernels::QsaSeg* h_qseg_ = nullptr; basalt::kernels::QsaSeg* m_qseg_ = nullptr;
+diff --git a/src/models/qwen4exp/decode/verify/batch_sessions.cpp b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+index 5ef8b9ff2..196bff918 100644
+--- a/src/models/qwen4exp/decode/verify/batch_sessions.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+@@ -90,7 +90,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
+     const uint64_t HSb = (uint64_t) NG_HIST * (uint64_t) ple_hc_dim() * sizeof(float);
+     const uint64_t b4 = (b3 + (uint64_t) S * sizeof(float*) + 255) & ~255ull;
+     const uint64_t b5 = (b4 + (uint64_t) max_t_ * HSb + 255) & ~255ull;
+-    if (cudaMalloc(&d, b5 + (uint64_t) std::max<int64_t>(nQ, 1) * S * sizeof(QsaSegSlot)) != cudaSuccess) {
++    const uint64_t b6 = (b5 + (uint64_t) std::max<int64_t>(nQ, 1) * S * sizeof(QsaSegSlot) + 255) & ~255ull;
++    const uint64_t gates_b = (uint64_t) 2 * (uint64_t) max_t_ * (uint64_t) std::max<int64_t>(g_->ssm_v_heads, 1) * sizeof(float);
++    if (cudaMalloc(&d, b6 + gates_b) != cudaSuccess) {
+         err = "verify: the batch buffers do not fit";
+         return false;
+     }
+@@ -102,6 +104,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
+     d_qsegs_ = d_qrows_ + basalt::kernels::kQsaSegMaxRows;
+     d_ple_slots_ = (float**) ((uint8_t*) d + b3);
+     ple_work_ = (float*) ((uint8_t*) d + b4);
++    seg_gates_ = (float*) ((uint8_t*) d + b6);
+     {   // static per-slot pointers: the PLE histories and, per QSA layer, the slots' caches and indexer state
+         std::vector<float*> ph((size_t) S);
+         for (int64_t i = 0; i < S; ++i) ph[(size_t) i] = slots[(size_t) i]->ple_hist;
+diff --git a/src/models/qwen4exp/decode/verify/record_gdn.cpp b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+index dffd1af24..571a7c60d 100644
+--- a/src/models/qwen4exp/decode/verify/record_gdn.cpp
++++ b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+@@ -64,20 +64,35 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+                          kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
+                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
+     const bool ab_aligned = (((uintptr_t) wa->data | (uintptr_t) wb->data | (uintptr_t) xm) & 15u) == 0;
+-    const int gdnf = ((!v_.batch_rec_ || (BASALT_CUDA_CC >= 90 && pair_ok)) &&
++    const bool seg_split_ok = v_.batch_rec_ && v_.seg_gates_ != nullptr && n <= kDecMaxT;
++    const int gdnf = ((!v_.batch_rec_ || seg_split_ok || (BASALT_CUDA_CC >= 90 && pair_ok)) &&
+                       (N == 2560 || N == 2048) && ab_aligned && n <= kVerifyMaxT)
+                          ? dec_gdnf_mode()
+                          : 0;
+ #if BASALT_CUDA_CC >= 90
+-    auto rec = [&](const DecRecArgs& ra) {
+-        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, cs);
+-        else dec_gdn_rec(ra, n, cs);
++    auto rec = [&](DecRecArgs ra) {
++        if (v_.batch_rec_) {
++            if (v_.seg_gates_ != nullptr && n <= kDecMaxT) {
++                ra.o = v_.y_;
++                dec_gdn_gates(ra, n, v_.seg_gates_, cs);
++                dec_gdn_rec_seg_split(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, n, cs, nullptr, 0, 0, v_.seg_gates_, true);
++            } else {
++                dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, cs);
++            }
++        } else {
++            dec_gdn_rec(ra, n, cs);
++        }
+     };
+ #else
+     auto rec = [&](DecRecArgs ra) {
+         ra.o = v_.y_;
+-        dec_gdn_rec_split(ra, n, cs);
+-        dec_gdn_rec_norm(ra, n, cs);
++        if (v_.batch_rec_) {
++            dec_gdn_gates(ra, n, v_.seg_gates_, cs);
++            dec_gdn_rec_seg_split(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, n, cs, nullptr, 0, 0, v_.seg_gates_, true);
++        } else {
++            dec_gdn_rec_split(ra, n, cs);
++            dec_gdn_rec_norm(ra, n, cs);
++        }
+     };
+ #endif
+     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
+@@ -157,7 +172,12 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+         if (gdnf_fork) {
+             if (gdnf == 2) gdnf_z_side();
+             ra.o = v_.y_;
+-            dec_gdn_rec_split(ra, n, cs);
++            if (v_.batch_rec_) {
++                dec_gdn_gates(ra, n, v_.seg_gates_, cs);
++                dec_gdn_rec_seg_split(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, n, cs, nullptr, 0, 0, v_.seg_gates_, false);
++            } else {
++                dec_gdn_rec_split(ra, n, cs);
++            }
+             for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
+             cudaStreamWaitEvent(cs, v_.ev_join_, 0);
+             PdlScope pn(pdl, true);   // the norm follows the join
+@@ -167,13 +187,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+         } else {
+             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+             for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
+-#if BASALT_CUDA_CC >= 90
+-            dec_gdn_rec(ra, n, cs);
+-#else
+-            ra.o = v_.y_;
+-            dec_gdn_rec_split(ra, n, cs);
+-            dec_gdn_rec_norm(ra, n, cs);
+-#endif
++            rec(ra);
+             stamp(cur_step, 6);
+             dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+         }
+-- 
+2.39.5
+

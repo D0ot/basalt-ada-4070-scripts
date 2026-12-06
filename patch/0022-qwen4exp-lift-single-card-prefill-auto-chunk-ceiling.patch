@@ -1,0 +1,103 @@
+From efb805eca922d4a8f8f1587e7b36f21d3439b3b9 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sun, 6 Dec 2026 18:42:51 +0000
+Subject: [PATCH 22/30] qwen4exp: lift single-card prefill auto chunk ceiling
+ to 65536 when experts stream from RAM
+
+---
+ docs/models/qwen38-flash-next.md           | 7 +++++--
+ docs/precision/qwen38-flash-next.md        | 5 +++--
+ src/models/qwen4exp/cli/options.cpp        | 2 +-
+ src/models/qwen4exp/flags.cpp              | 7 +++++--
+ src/models/qwen4exp/load/resident_plan.cpp | 8 +++++++-
+ 5 files changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/docs/models/qwen38-flash-next.md b/docs/models/qwen38-flash-next.md
+index a8a1b47d2..449846434 100644
+--- a/docs/models/qwen38-flash-next.md
++++ b/docs/models/qwen38-flash-next.md
+@@ -45,8 +45,11 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
+ 
+ ## Long prompts
+ 
+-- `--prefill auto` reads up to 16,384 tokens per chunk (32,768 for NVFP4). The CPU computes 0.6 of the prompt experts that stream
+-  (`--prefill-cpu-share`).
++- `--prefill auto` reads a long prompt in the fewest equal chunks under a cap. On one card that holds every expert in VRAM the
++  cap is 16,384 tokens: a longer chunk's expert-cache loan costs more to refill over PCIe than it saves. When experts stream
++  from RAM, or the cards run in `gpu-mode peer` or a layer split, it is 65,536 (16,384 for experts under 1.5 MiB), since every
++  chunk streams the experts again. What the expert cache can lend a chunk can lower it. The CPU computes 0.6 of the prompt
++  experts that stream (`--prefill-cpu-share`).
+ - A fresh part of 64 tokens or fewer goes through decode windows (`--short-read`).
+ - With `gpu-mode peer`, a long prompt is read as a pipeline over the cards ([GPUs](../configuration/gpus.md#peer-mode)).
+ - Prompts beside decoding slots: [running](../running.md#prompts-beside-decoding-slots).
+diff --git a/docs/precision/qwen38-flash-next.md b/docs/precision/qwen38-flash-next.md
+index 43bd0ec74..a530c339f 100644
+--- a/docs/precision/qwen38-flash-next.md
++++ b/docs/precision/qwen38-flash-next.md
+@@ -67,8 +67,9 @@ scores the decode path.
+ | Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate (q4_0 KV: hi + lo fp16 parts) | output within 1.5e-3 of an FP64 reference |
+ | GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 and TF32 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
+ 
+-Rounding moves with the chunking: `--prefill auto` reads at most 16,384 tokens per chunk (32,768 for NVFP4), and the K/V rounding follows
+-the chunk boundaries. Prompts above the cap read a first chunk of 16,384 tokens. The CPU computes a fixed 0.6 of streamed prompt experts.
++Rounding moves with the chunking: the K/V rounding follows the chunk boundaries, and `--prefill auto` picks the chunk cap from the
++placement (16,384 tokens on one card that holds every expert in VRAM, up to 65,536 when experts stream from RAM;
++[guide](../models/qwen38-flash-next.md#long-prompts)). Prompts above the cap read in the fewest equal chunks under it. The CPU computes a fixed 0.6 of streamed prompt experts.
+ Split reads across cards match a main-card read: KLD mean 0.0008 (65,535 tokens) and 0.0005 (122,879), top-1 64 of 64 in both.
+ 
+ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8 KV, 100-chunk gate unless noted):
+diff --git a/src/models/qwen4exp/cli/options.cpp b/src/models/qwen4exp/cli/options.cpp
+index 832e8796f..63bae719d 100644
+--- a/src/models/qwen4exp/cli/options.cpp
++++ b/src/models/qwen4exp/cli/options.cpp
+@@ -37,7 +37,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
+     if (!o.spec_given && (!o.mtp.empty() || o.dflash2)) o.spec = 8;
+     if (!o.prefill_given) {
+         o.prefill_auto = o.prefill_auto_fit = true;
+-        o.prefill_auto_max = 32768;
++        o.prefill_auto_max = 65536;
+         o.prefill_chunk = o.prefill_auto_max;
+     }
+     if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty()) {
+diff --git a/src/models/qwen4exp/flags.cpp b/src/models/qwen4exp/flags.cpp
+index 297733a33..8d4546404 100644
+--- a/src/models/qwen4exp/flags.cpp
++++ b/src/models/qwen4exp/flags.cpp
+@@ -45,10 +45,13 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
+         const std::string v = args.next("--prefill");
+         o.prefill_given = true;
+         o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
+-        // auto:N (N = 16384 or 32768) lets auto take chunks above 8192
++        // auto:N (N = 16384, 32768, or 65536) lets auto take chunks above 8192
+         const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5) : 8192;
+         o.prefill_auto_fit = v == "auto";
+-        o.prefill_auto_max = o.prefill_auto_fit || want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
++        o.prefill_auto_max = o.prefill_auto_fit || want_max >= 65536 ? 65536
++                             : want_max >= 32768                     ? 32768
++                             : want_max >= 16384                     ? 16384
++                                                                     : 8192;
+         o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
+     }
+     else if (a == "--vram-elastic") o.vram_elastic = true;
+diff --git a/src/models/qwen4exp/load/resident_plan.cpp b/src/models/qwen4exp/load/resident_plan.cpp
+index dd74fe8c0..9817ff3e5 100644
+--- a/src/models/qwen4exp/load/resident_plan.cpp
++++ b/src/models/qwen4exp/load/resident_plan.cpp
+@@ -68,7 +68,13 @@ int resident_plan(Context& context) {
+     // but never below 8192.  A bare `auto` is cut back once the RAM complement is built (below) to what the lend can
+     // fund, and again to the fewest-equal-chunks cap when a prompt is read; without the resident RAM mode there is no
+     // complement to size it from, so it stays at 8192.
+-    const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 32768 : 16384;
++    // On one card that holds every expert in VRAM a chunk past 16384 tokens costs more than it saves: the loan it needs
++    // refills after the prompt, and the refill is the PCIe link's.  When experts stream from RAM, every chunk streams
++    // them again, so fewer, longer chunks read faster and that card keeps the larger cap; so do cards in a mode of their
++    // own (gpu-mode peer, layer split).
++    const bool experts_in_vram = cache_fill_bytes >= expert_total_bytes;
++    const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram ? 16384
++                                  : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
+     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
+     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
+-- 
+2.39.5
+
