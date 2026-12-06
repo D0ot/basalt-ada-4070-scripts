@@ -159,17 +159,17 @@ if parity_tsv.exists() and parity_tsv.stat().st_size > 0:
     hc8_log = work / "parity_hc8_parity.log"
     if hc8_log.exists():
         hc8_txt = hc8_log.read_text(encoding="utf-8", errors="replace")
-        hc8_rows = re.findall(
-            r"\[N=2048 LR=256\] read\+q8 T=(\d+) \(cold L2\): hc8_inline ([\d.]+) us \(([\d.]+) GB/s of ([\d.]+) MB\) \| hc8\+q8_sep ([\d.]+) us \| bf16\+q8 ([\d.]+) us",
+        hc8_base = re.findall(
+            r"read T (\d+) \(cold L2\): 8-bit ([\d.]+) us \(([\d.]+) GB/s of ([\d.]+) MB\) \| bf16 fused_gr ([\d.]+) us \(([\d.]+) GB/s of ([\d.]+) MB\)",
             hc8_txt
         )
-        if hc8_rows:
-            lines.append("### `hc8_parity --bench` 超连接读取 + 内联 `Q8_1` 冷 L2 微基准（`N=2048, HC=4, LR=256`）")
+        if hc8_base:
+            lines.append("### `hc8_parity --bench` 超连接冷 L2 读取基线（`N=2560, HC=4, LR=320`）")
             lines.append("")
-            lines.append("| 窗口宽度 `T` | 新版 `hc8_inline` (内联 `Q8_1`, us) | 有效带宽 | 分离 `hc8 + native_quantize_q8_1` (us) | `bf16 + q8_1` (us) |")
+            lines.append("| 窗口宽度 `T` | `hc8` 8-bit 读取 (us) | `hc8` 有效带宽 | `bf16 fused_gr` 分块读取 (us) | `bf16` 有效带宽 |")
             lines.append("| :---: | ---: | ---: | ---: | ---: |")
-            for t, u_in, bw, mb, u_sep, u_bf in hc8_rows:
-                lines.append(f"| `T={t}` | **{u_in} us** | `{bw} GB/s` (`{mb} MB`) | {u_sep} us | {u_bf} us |")
+            for t, u8, bw8, mb8, u16, bw16, mb16 in hc8_base:
+                lines.append(f"| `T={t}` | **{u8} us** | `{bw8} GB/s` (`{mb8} MB`) | {u16} us | `{bw16} GB/s` (`{mb16} MB`) |")
             lines.append("")
 
 # 2. basalt-bench section

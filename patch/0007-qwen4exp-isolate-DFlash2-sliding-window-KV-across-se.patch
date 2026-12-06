@@ -1,7 +1,7 @@
 From 4914023199349dae2bfb4e1b39d14778e94b765b Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Sat, 5 Dec 2026 15:18:48 +0800
-Subject: [PATCH 07/16] qwen4exp: isolate DFlash2 sliding-window KV across
+Subject: [PATCH 07/13] qwen4exp: isolate DFlash2 sliding-window KV across
  session restores and pin host I/O
 
 ---

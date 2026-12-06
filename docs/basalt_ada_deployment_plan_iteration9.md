@@ -1,20 +1,20 @@
 # Basalt-Ada Iteration 9 底层算子优化、配置矩阵精简与验证计划
 
-## 1. 背景与目标
+## 1. 背景与收口范围
 
 在 Iteration 8（`iter/v8@f530d79f170c`）完成 256-CTA 融合 Verify Router、`cm_` 异步提交事件定序与 `UD-IQ4_XS` `Q6_K` `Listed` 草稿头后，本机 RTX 4070 12 GB（`sm_89`）在 100% 严格无损（`relaxed-drafting = 0.0`）下的 `basalt-bench` 已推进至 `UD-IQ4_XS` `tg conv 196.4 / struct 345.7 / prose 153.7 tok/s` 与 `UD-Q5_K_XL` `tg conv 139.4 / struct 269.1 / prose 118.0 tok/s`。
 
-Iteration 9（`iter/v9`）聚焦于以下两项核心任务：
+Iteration 9（`iter/v9@495ff3f9daf0`，代码树与 `316763bb` 逐字节一致）最终锁定并收口以下两项核心交付：
 
-1. **解锁 `N=2048` 剩余两大验证窗口串行算子瓶颈（`0013` + `0014`）**：
-   - **P1（`0013`）**：解锁 30 层 GDN 解码融合递推（`dec_gdn_rec_split` + `dec_gdn_rec_norm`）与 `z` 投影侧流并发（`gdnf = 3`），消除每窗 `30 x 3 = 90` 次多余算子启动与中间全局内存往返，并升级 `dec_gdn_parity` 支持 `sm_89` 下 `<2048, 16, 32>` 与 `<2560, 16, 48>` 全套逐比特校验。
-   - **P2（`0014`）**：升级 81 次/窗的 8-bit 超连接读取 `hc8_gr_read_multi`，引入 `MAX_T` / `MAX_LR` 模板特化、零误差 `__byte_perm` 解码、`UP_COLS = 32` 合并写回与**双半区内联 `Q8_1` 输出量化**（同时覆盖 Attn/GDN/QSA 半区的 `v_.xq_` 与 FFN `shared_expert` 半区的 `sh_xq_`），每窗再消除 **80 次** `native_quantize_q8_1` 算子启动（其中 40 次位于高优先级侧流 `sh_hi_`，不再抢占主验证流 `fused_router` 的 SM），并升级 `hc8_parity` 覆盖 `<2048, 4, 256>` 与内联 `Q8_1` 逐字节一致性校验。
+1. **解锁 30 层 GDN `2048` 维解码融合递推与侧流 `z` 并发（`0013`）**：
+   - 启用 `N=2048, HK=16, HV=32` 下的融合递推核（`dec_gdn_rec_split` + `dec_gdn_rec_norm`）与 `z` 投影侧流并发（`gdnf = 3`），消除每窗 `30 x 3 = 90` 次多余算子启动与全局内存往返（实测 `T=8` 单层由 `136.15 us` 降至 `130.83 us`，全窗口宽度 `T=1..8` 零回退）。
+   - 升级 `dec_gdn_parity` 支持 `sm_89` 下 `<2048, 16, 32>` 与 `<2560, 16, 48>` 全套逐比特校验与 CUDA Graph 微基准。
 2. **精简收敛场景化配置矩阵（16 -> 6 套正交 v2 JSON 配置）**：
-   - 围绕 **Coding Agent**、**技术调研与深度学习**、**日常多任务 Agent（Hermes Agent）** 三大核心工作负载，将历史堆叠的 16 份 JSON 配置收敛为 **6 份正交、100% 严格无损的 v2 JSON 配置**，保留区分量化的模型别名（`qwen4-35b-a3b-ud-iq4_xs` 与 `qwen4-35b-a3b-ud-q5_k_xl`），并注入最优缺省采样与防思考死循环参数。
+   - 围绕 **Coding Agent**、**技术调研与深度学习**、**日常多任务 Agent（Hermes Agent）** 三大核心工作负载，将历史堆叠的 16 份 JSON 配置收敛为 **6 份正交、100% 严格无损的 v2 JSON 配置**，保留区分量化的模型别名（`qwen4-35b-a3b-ud-iq4_xs` 与 `qwen4-35b-a3b-ud-q5_k_xl`），并内置 `temperature: 0.6, top-p: 0.95, top-k: 20, kv-pool: true, answer-room: "auto", thinking-loop-tokens: 256`。
 
-## 2. 底层算子改动与边界安全性审计清单
+## 2. 底层算子审计与实验复盘（`iter/v10` 预备路线）
 
-### 2.1 P1（`0013`）：30 层 GDN `2048` 维融合递推 + 侧流 `z` 重叠
+### 2.1 已合入收口：30 层 GDN `2048` 维融合递推（`0013`）
 
 - **修改文件**：
   - `src/kernels/cuda/gdn_window.cu`
@@ -22,27 +22,18 @@ Iteration 9（`iter/v9`）聚焦于以下两项核心任务：
   - `src/models/qwen4exp/decode/verify/record_gdn.cpp`
   - `tests/models/qwen4exp/kernels/dec_gdn_parity.cpp`
 - **已验证并加固的边界点**：
-  1. **动态共享内存与 SM 驻留**：`N=2048, HK=16, HV=32` 下 `smem_rec = (2048*T + 64*T + 6144) * 4 B`（`T=8` 为 `92,160 B < 99 KiB` Ada opt-in 上限），16 个 Key Head CTA 恰好分布在 46 个 SM 上，余下 30 个 SM 供侧流 `sh_cs_` 并发执行 `attn_gate (z)` 投影（`gdnf = 3`）。
+  1. **动态共享内存与 SM 驻留**：`N=2048, HK=16, HV=32` 下 `smem_rec = (2048*T + 64*T + 6144) * 4 B`（`T=8` 为 `92,160 B`，低于 99 KiB Ada opt-in 上限），16 个 Key Head CTA 驻留在 46 个 SM 上，余下 30 个 SM 供侧流 `sh_cs_` 并发执行 `attn_gate (z)` 投影（`gdnf = 3`）。
   2. **`cp.async` 16B 对齐守卫**：在 `dec_gdn_rec_split` 与 `record_gdn.cpp` 双重校验 `w_alpha`、`w_beta`、`x` 的 16 字节对齐，若非对齐自动无损回退。
-  3. **次正规数（Subnormal）FTZ 逐字节对齐**：`norm_q8` 采用 `abs.ftz.f32` 计算 `amax`，与 `--use_fast_math` 编译的 `native_mmvq.cu` 在次正规数、极小正规数（`1.175e-38 <= amax < 1.49e-36`）及常规浮点数上 100% 逐字节一致。
-  4. **`NJ=8` 展开版 `gdn_ab_multi`**：补齐 `n_embd == 2048`（`32 * 8 * 8`）的寄存器预取展开分支，加速 `batch_rec_`（`parallel=2`）与非融合回退路径。
-  5. **`dec_gdn_parity` `sm_89` 门禁解锁**：检测 `cudaDevAttrClusterLaunch`，在 `sm_89` 上完整运行 `gdnf=2,3`、`parity_seg`、`parity_wide`（`T=1..16`）、次正规数 `Q8_1` 与 `--bench` 30 层 CUDA Graph 微基准。
+  3. **次正规数（Subnormal）FTZ 逐字节对齐**：`norm_q8` 采用 `abs.ftz.f32` 计算 `amax`，与 `--use_fast_math` 编译的 `native_mmvq.cu` 在次正规数、极小正规数及常规浮点数上 100% 逐字节一致。
+  4. **`NJ=8` 展开版 `gdn_ab_multi`**：补齐 `n_embd == 2048`（`32 * 8 * 8`）寄存器预取展开分支，加速 `batch_rec_`（`parallel=2`）与非融合回退路径。
 
-### 2.2 P2（`0014`）：`hc8_gr_read_multi` 双半区内联 `Q8_1` 量化与 32 列尾声
+### 2.2 实验复盘与 `iter/v10` 路线：`hc8_gr_read_multi` 三阶段共享内存分块重构
 
-- **修改文件**：
-  - `include/basalt/models/qwen4exp/kernels/fused_gr.hpp`
-  - `src/models/qwen4exp/kernels/hc8_gr.cu`
-  - `src/models/qwen4exp/kernels/fused_gr.cu`
-  - `include/basalt/models/qwen4exp/kernels/shared_expert.hpp`
-  - `src/models/qwen4exp/kernels/shared_expert.cu`
-  - `src/models/qwen4exp/decode/verify/record_layer.cpp`
-  - `tests/models/qwen4exp/kernels/hc8_parity.cpp`
-- **关键机制**：
-  1. **`UP_COLS = 32` 整块对齐**：每个 `hc8_up_kernel` CTA 负责全部 `HC=4` 流上的连续 `32` 列（`N=2048` 共 `64` 个 CTA），`lo` 共享内存读取次数减半，尾声由 `T` 个 Warp 并行完成 `32` 列合并写出，并在同一寄存器内通过 `hc8_q8_1_store_native`（`abs.ftz` / `max.ftz` / `add.ftz` / `div.approx.ftz`）直接写出 `Q8_1` 块。
-  2. **双半区全覆盖（每窗省 80 次 `native_quantize_q8_1`）**：
-     - `half == 0`（Attn/GDN/QSA 前置读取）：内联写出 `v_.xq_`，省去 30 层 GDN + 10 层 QSA 主流上的 40 次 `native_quantize_q8_1`。
-     - `half == 1`（FFN 前置读取）：在 `ev_fork_` 记录前内联写出 `sh_fork ? v_.sh_xq_ : v_.xq_`，配合 `shared_expert_multi(..., x_q8_ready = true)` 省去高优先级侧流 `sh_hi_` 上的 40 次 `native_quantize_q8_1`，避免 `sh_hi_` 抢占主流 `fused_router` 的 SM。
+在本轮实验分支（原 `0014`–`0016`，已回退顺延至 `iter/v10`）中，通过 `hc8_parity --bench` 冷 L2 实测定位了超连接读取的真实瓶颈：
+
+1. **独立 `native_quantize_q8_1` 实测仅耗时 `1.51 ~ 1.68 us`**：为内联省去该启动而将 `hc8_up` 缩减为 `UP_COLS = 32`（`N=2048` 仅 `64` 个 CTA）会导致 RTX 4070（`46` SM）出现严重波次尾块不均（18 个 SM 执行 2 个 CTA、28 个 SM 空转半程，有效利用率跌至 `69.6%`），在 `T=6, 8` 反而造成每窗 `+0.2 ~ +0.4 ms` 回退。
+2. **真正的性能金矿在 `hc8_down` 的非合并访存**：`N=2048` 的 `hc8`（`4.5 MB` INT8 权重）在 `T=8` 耗时 `90.17 us`（有效带宽仅 `50 GB/s`），甚至慢于 `N=2560` `fused_gr.cu` 读取 `13.1 MB` BF16 权重的 `89.25 us`（`148 GB/s`），根因是 `hc8_down` 按每线程 `col0 = g * 32`（相邻 lane 跨度 128 字节）读取 `R_out` 引发 8 倍 L2 扇区放大。
+3. **`iter/v10` 优化靶点**：按 `fused_gr.cu` 的三阶段高带宽架构重写 `hc8_gr.cu`（`hc8_norm` 一次写出 `xn_scratch` + `hc8_down` `1 warp / 输出行` 共享内存分块搬运 `xn` 与合并 INT8 权重读取 + `hc8_up` 保持 `256` CTA 均衡网格），目标将 `T=8` 单次读取从 `90 us` 压至 `25 ~ 32 us`。
 
 ## 3. 精简后 6 套正交 v2 配置矩阵
 
@@ -60,7 +51,7 @@ Iteration 9（`iter/v9`）聚焦于以下两项核心任务：
 ```bash
 cd /home/doot/repo/basalt-ada
 
-# 1. 双仓同步检出 iter/v9
+# 1. 双仓同步快进拉取 iter/v9 收口版本
 git fetch origin && git checkout iter/v9 && git pull --ff-only
 git -C Basalt-Ada fetch origin && git -C Basalt-Ada checkout iter/v9 && git -C Basalt-Ada pull --ff-only
 

@@ -26,7 +26,7 @@
 | :---: | :--- | :--- | :--- | :--- |
 | **`v7`** | `iter/v7` (`575a868`) | `iter/v7` (`3d2d653bc778`) | `Basalt-Ada/build-v7/` | Iteration 7 冻结基线（`0001`–`0009`，含 `q80p` `Listed` `DFlash2`） |
 | **`v8`** | `iter/v8` (`afbbe2e`) | `iter/v8` (`f530d79f170c`) | `Basalt-Ada/build-v8/` | Iteration 8 严格无损优化栈（`0001`–`0012`：256-CTA 权重共享 Verify Router + `cm_` 异步事件序 + `Q6_K` `Listed` 草稿头） |
-| **`v9`** | `iter/v9` | `iter/v9` (`bb2df810225a`) | `Basalt-Ada/build-v9/` | Iteration 9 严格无损优化栈（`0001`–`0014`：解锁 30 层 2048 维融合 GDN 递推 + `z` 侧流并发 `gdnf=3` + 80 次/窗 `hc8_gr_read_multi` 双半区内联 `Q8_1` 量化与 32 列尾声 + 6 套正交 v2 JSON 配置矩阵） |
+| **`v9`** | `iter/v9` | `iter/v9` (`495ff3f9daf0`) | `Basalt-Ada/build-v9/` | Iteration 9 严格无损收口栈（`0001`–`0013`：解锁 30 层 2048 维融合 GDN 递推 + `z` 侧流并发 `gdnf=3` + `sm_89` `dec_gdn_parity` + 6 套正交 v2 JSON 配置矩阵；`hc8` 共享内存分块重构顺延至 `iter/v10`） |
 
 ## 2. 硬件与工具链基线
 
@@ -36,7 +36,7 @@
 | **CPU / RAM** | AMD Ryzen 9 9950X（16C/32T，`avx512f/bw/vl/dq/vnni/vbmi/bf16 + bmi2`，RAM 读速 `76.6 GB/s`）/ 64 GB DDR5-6000 + 16 GiB ZRAM |
 | **CUDA / 编译器** | CUDA Toolkit `13.2.51`（`/opt/cuda/bin/nvcc`）+ `gcc-15` / `g++-15`（`15.3.0`）+ `cmake 4.5.1` + `ninja 1.13.2` |
 | **Python 环境** | `uv 0.13.10` + 独立虚拟环境 `Basalt-Ada/.venv`（`CPython 3.12.12`） |
-| **引擎基线** | 上游 `5d0151ade4ef` + 本地 `sm_89` 严格无损补丁栈 `patch/0001..0014-*.patch`（`relaxed-drafting = 0.0`） |
+| **引擎基线** | 上游 `5d0151ade4ef` + 本地 `sm_89` 严格无损补丁栈 `patch/0001..0013-*.patch`（`relaxed-drafting = 0.0`） |
 
 ## 3. 目录与 6 套正交配置矩阵索引
 
@@ -46,15 +46,15 @@
 | `run-qwen4.sh` | **统一服务启动脚本**（面向 3 大日常场景路由 6 套正交 v2 JSON 配置与零文件 CLI 诊断覆盖） |
 | `configs/qwen4-{iq4,q5}-{256k,512k,dual}.json` | **6 套精简正交 v2 生产配置**（区分量化 `alias`：`qwen4-35b-a3b-ud-iq4_xs` 与 `qwen4-35b-a3b-ud-q5_k_xl`，全程 `rd=0.0` 严格无损，内置 `temp=0.6, top-p=0.95, top-k=20, kv-pool=true, answer-room=auto`） |
 | `tests/test-iter8.sh`、`tests/test-iter9.sh` | 各轮确定性一键回归与 A/B 实测脚本（`seed=42`） |
-| `patch/0001..0014-*.patch` | 当前 `iter/v9` 相对上游 `5d0151ade4ef` 的 14 份可重放 `git format-patch` 序列（打包备份于 `iteration9_patches.tgz`） |
-| `docs/basalt_ada_deployment_plan_iteration9.md` | **Iteration 9 底层算子方案、配置矩阵重构与本地测试执行指南** |
+| `patch/0001..0013-*.patch` | 当前 `iter/v9` 相对上游 `5d0151ade4ef` 的 13 份可重放 `git format-patch` 序列（打包备份于 `iteration9_patches.tgz`） |
+| `docs/basalt_ada_deployment_plan_iteration9.md` | **Iteration 9 底层算子方案、配置矩阵重构、`hc8` 实测复盘与 `iter/v10` 路线图** |
 
 ## 4. 版本化编译与确定性回归标准流程
 
 ```bash
 cd /home/doot/repo/basalt-ada
 
-# 1. 双仓库同步检出 iter/v9
+# 1. 双仓库同步快进拉取 iter/v9 收口版本
 git fetch origin && git checkout iter/v9 && git pull --ff-only
 git -C Basalt-Ada fetch origin && git -C Basalt-Ada checkout iter/v9 && git -C Basalt-Ada pull --ff-only
 
