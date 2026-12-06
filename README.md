@@ -2,14 +2,14 @@
 
 本目录为本地工作站（**RTX 4070 12 GB + AMD Ryzen 9 9950X + 64 GB DDR5**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（`sm_89` / CUDA 13.2，基于上游 `5d0151a` + 本地 **Iteration 9 全无损 13 补丁栈** `iter/v9`）启动脚本、确定性测试套件与 **6 套正交场景化预设配置**，支持两套本地 `Qwen4-35B-A3B` 单文件 `.basalt` 模型包（均内嵌原生 `Q8_0` MTP 与 5 层 `DFlash2` 块扩散草稿器）：
 
-- **`UD-IQ4_XS`**（`31.20 GiB`，API 别名 `qwen4-35b-a3b-ud-iq4_xs`）：高吞吐 Coding Agent 默认主力包，`DFlash2 Listed` 草稿头（`Q6_K` 多行内核）+ **`4,941` 个显存常驻热专家槽**，在 Iteration 8 中 `basalt-bench` 严格无损达 `pp16384 = 5,251 tok/s`、`tg struct = 345.7` / `conv = 196.4` / `prose = 153.7 tok/s`，Iteration 9 进一步解锁 30 层 2048 维融合 GDN 递推与 `z` 侧流并发（`gdnf = 3`）。
+- **`UD-IQ4_XS`**（`31.20 GiB`，API 别名 `qwen4-35b-a3b-ud-iq4_xs`）：高吞吐 Coding Agent 默认主力包，`DFlash2 Listed` 草稿头（`Q6_K` 多行内核）+ **`4,941` 个显存常驻热专家槽**，在 Iteration 9 中 `basalt-bench` 严格无损达 `pp16384 = 5,252 tok/s`、`tg struct = 350.2` / `conv = 190.0` / `prose = 158.3`（热 `162.3`）`tok/s`。
 - **`UD-Q5_K_XL`**（`41.49 GiB`，API 别名 `qwen4-35b-a3b-ud-q5_k_xl`）：高精度技术调研与深度学习包，`DFlash2 Listed` 草稿头（`q80p_mmvq_rows_multi`）+ **`3,476` 个显存常驻热专家槽**，支持 `256K`、`q5-lowram`（NVMe Direct PLE 省 ~14.3 GiB 内存）、`512K` 与 `parallel=2` 弹性双并发。
 
 相关文档索引：
 - 开发构建、双仓版本对齐规范与维护红线：[AGENT.md](./AGENT.md)
 - 无根 Podman 容器化开发与推理指南：[container/README.md](./container/README.md)
 - Iteration 9 架构、配置重构与 `iter/v10` 路线计划：[docs/basalt_ada_deployment_plan_iteration9.md](./docs/basalt_ada_deployment_plan_iteration9.md)
-- 历轮实测报告归档：[Iter 8](./docs/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/basalt_ada_implementation_report_iteration7.md) · [Iter 6](./docs/basalt_ada_implementation_report_iteration6.md) · [Iter 5](./docs/basalt_ada_implementation_report_iteration5.md)
+- 历轮实测报告归档：[Iter 9](./docs/basalt_ada_implementation_report_iteration9.md) · [Iter 8](./docs/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/basalt_ada_implementation_report_iteration7.md) · [Iter 6](./docs/basalt_ada_implementation_report_iteration6.md) · [Iter 5](./docs/basalt_ada_implementation_report_iteration5.md)
 
 ## 1. 快速开始
 
