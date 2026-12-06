@@ -27,6 +27,7 @@
 | **`v7`** | `iter/v7` (`575a868`) | `iter/v7` (`3d2d653bc778`) | `Basalt-Ada/build-v7/` | Iteration 7 冻结基线（`0001`–`0009`，含 `q80p` `Listed` `DFlash2`） |
 | **`v8`** | `iter/v8` (`afbbe2e`) | `iter/v8` (`f530d79f170c`) | `Basalt-Ada/build-v8/` | Iteration 8 严格无损优化栈（`0001`–`0012`：256-CTA 权重共享 Verify Router + `cm_` 异步事件序 + `Q6_K` `Listed` 草稿头） |
 | **`v9`** | `iter/v9` | `iter/v9` (`495ff3f9daf0`) | `Basalt-Ada/build-v9/` | Iteration 9 严格无损收口栈（`0001`–`0013`：解锁 30 层 2048 维融合 GDN 递推 + `z` 侧流并发 `gdnf=3` + `sm_89` `dec_gdn_parity` + 6 套正交 v2 JSON 配置矩阵；`hc8` 共享内存分块重构顺延至 `iter/v10`） |
+| **`v9-gsq`** | `iter/v9-gsq` | `iter/v9-gsq` (`1d6b8fb0`) | `Basalt-Ada/build-v9-gsq/` | GSQ-RCO 专项分支（`0001`–`0014`：解锁 `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` 全部 27 组 i-quant `(TG, TD)` 专家配对的严格无损 `DEC_MOE` + `dec_moe_glue` 及 `dec_moe_parity --gsq`） |
 
 ## 2. 硬件与工具链基线
 
