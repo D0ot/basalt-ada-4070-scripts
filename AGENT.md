@@ -27,7 +27,7 @@
 | **`v7`** | `iter/v7` (`575a868`) | `iter/v7` (`3d2d653bc778`) | `Basalt-Ada/build-v7/` | Iteration 7 冻结基线（`0001`–`0009`，含 `q80p` `Listed` `DFlash2`） |
 | **`v8`** | `iter/v8` (`afbbe2e`) | `iter/v8` (`f530d79f170c`) | `Basalt-Ada/build-v8/` | Iteration 8 严格无损优化栈（`0001`–`0012`：256-CTA 权重共享 Verify Router + `cm_` 异步事件序 + `Q6_K` `Listed` 草稿头） |
 | **`v9`** | `iter/v9` | `iter/v9` (`495ff3f9daf0`) | `Basalt-Ada/build-v9/` | Iteration 9 严格无损收口栈（`0001`–`0013`：解锁 30 层 2048 维融合 GDN 递推 + `z` 侧流并发 `gdnf=3` + `sm_89` `dec_gdn_parity` + 6 套正交 v2 JSON 配置矩阵；`hc8` 共享内存分块重构顺延至 `iter/v10`） |
-| **`v10`** | `iter/v10` | `iter/v10` (`56faff009`) | `Basalt-Ada/build-v10/` | Iteration 10 严格无损优化栈（基于 `iter/v9` 新增 17 个独立可 bisect 原子提交：同步 `KurrynDev13/Basalt-Ada` 8 提交 + `jesdga95/basalt` 65K 预填充上限 / `value` 价值淘汰会话缓存 / 分段零溢出 GDN 批递推 / `DFlash2` BF16 尾融合与 `LM Head` 并发早提交 + `hc8_gr.cu` 三阶段共享内存分块重构） |
+| **`v10`** | `iter/v10` | `iter/v10` (`e39cb2166704`) | `Basalt-Ada/build-v10/` | Iteration 10 严格无损优化栈（基于 `iter/v9` 新增 19 个独立可 bisect 原子提交：同步 `KurrynDev13/Basalt-Ada` 8 提交 + `jesdga95/basalt` 65K 预填充上限 / `value` 价值淘汰会话缓存 / 分段零溢出 GDN 批递推 / `DFlash2` BF16 尾融合与 `LM Head` 并发早提交 + `dense_ops_parity` `sm_89` cluster 守卫 + `hc8_gr.cu` `uint4` 多行复用 & 零 Bank 冲突 8-lane 重构；`UD-IQ4_XS` `tg struct` 达 `420.5 tok/s`） |
 
 ## 2. 硬件与工具链基线
 
@@ -37,18 +37,19 @@
 | **CPU / RAM** | AMD Ryzen 9 9950X（16C/32T，`avx512f/bw/vl/dq/vnni/vbmi/bf16 + bmi2`，RAM 读速 `76.6 GB/s`）/ 64 GB DDR5-6000 + 16 GiB ZRAM |
 | **CUDA / 编译器** | CUDA Toolkit `13.2.51`（`/opt/cuda/bin/nvcc`）+ `gcc-15` / `g++-15`（`15.3.0`）+ `cmake 4.5.1` + `ninja 1.13.2` |
 | **Python 环境** | `uv 0.13.10` + 独立虚拟环境 `Basalt-Ada/.venv`（`CPython 3.12.12`） |
-| **引擎基线** | 上游 `5d0151ade4ef` + 本地 `sm_89` 严格无损补丁栈 `patch/0001..0030-*.patch`（`relaxed-drafting = 0.0`） |
+| **引擎基线** | 上游 `5d0151ade4ef` + 本地 `sm_89` 严格无损补丁栈 `patch/0001..0032-*.patch`（`relaxed-drafting = 0.0`） |
 
 ## 3. 目录与 6 套正交配置矩阵索引
 
 | 路径 | 角色与状态 |
 | :--- | :--- |
-| `build-basalt.sh` | **版本化构建与切换脚本**（支持 `./build-basalt.sh v9 --testing` 编译含 `dec_gdn_parity` 与 `hc8_parity` 在内的全部 15 个测试目标） |
+| `build-basalt.sh` | **版本化构建与切换脚本**（支持 `./build-basalt.sh v10 --testing` 编译含 `hc8_parity`、`gdn_seg_split_parity`、`dense_ops_parity`、`dec_gdn_parity` 在内的全部 25 个构建目标 / 22 项门禁测试） |
 | `run-qwen4.sh` | **统一服务启动脚本**（面向 3 大日常场景路由 6 套正交 v2 JSON 配置与零文件 CLI 诊断覆盖） |
-| `configs/qwen4-{iq4,q5}-{256k,512k,dual}.json` | **6 套精简正交 v2 生产配置**（区分量化 `alias`：`qwen4-35b-a3b-ud-iq4_xs` 与 `qwen4-35b-a3b-ud-q5_k_xl`，全程 `rd=0.0` 严格无损，内置 `temp=0.6, top-p=0.95, top-k=20, kv-pool=true, answer-room=auto`） |
+| `configs/qwen4-{iq4,q5}-{256k,512k,dual}.json` | **6 套精简正交 v2 生产配置**（区分量化 `alias`：`qwen4-35b-a3b-ud-iq4_xs` 与 `qwen4-35b-a3b-ud-q5_k_xl`，全程 `rd=0.0` 严格无损，内置 `temp=0.6, top-p=0.95, top-k=20, kv-pool=true, answer-room=auto, conversation-cache-eviction=value`） |
 | `tests/test-iter8.sh`、`tests/test-iter9.sh`、`tests/test-iter10.sh` | 各轮确定性一键回归与 A/B 实测脚本（`seed=42`） |
-| `patch/0001..0030-*.patch` | 当前 `iter/v9` 相对上游 `5d0151ade4ef` 的 13 份可重放 `git format-patch` 序列（打包备份于 `iteration10_patches.tgz`） |
+| `patch/0001..0032-*.patch` | 当前 `iter/v10` 相对上游 `5d0151ade4ef` 的 32 份可重放 `git format-patch` 序列（打包备份于 `iteration10_patches.tgz`） |
 | `docs/basalt_ada_deployment_plan_iteration10.md` | **Iteration 10 架构演进、17 笔原子提交 bisect 映射表与本地 Agent 标准实施手册** |
+| `docs/basalt_ada_implementation_report_iteration10.md` | **Iteration 10 实测验证与实施总结报告**（全 22 项门禁 + `v9` vs `v10` 严格无损 A/B 对标） |
 
 ## 4. 版本化编译与确定性回归标准流程
 
