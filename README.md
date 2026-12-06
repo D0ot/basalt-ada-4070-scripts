@@ -6,6 +6,7 @@
 - **`UD-Q5_K_XL`**（`41.49 GiB`，API 别名 `qwen4-35b-a3b-ud-q5_k_xl`）：高精度技术调研与深度学习包，`DFlash2 Listed` 草稿头（`q80p_mmvq_rows_multi`）+ **`3,476` 个显存常驻热专家槽**，支持 `256K`、`q5-lowram`（NVMe Direct PLE 省 ~14.3 GiB 内存）、`512K` 与 `parallel=2` 弹性双并发。
 
 相关文档索引：
+- 从零读懂 Qwen4-35B-A3B 架构、Basalt-Ada 与 CUDA 补丁栈学习手册：[docs/qwen4_basalt_from_zero_guide.md](./docs/qwen4_basalt_from_zero_guide.md)
 - 开发构建、双仓版本对齐规范与维护红线：[AGENT.md](./AGENT.md)
 - 无根 Podman 容器化开发与推理指南：[container/README.md](./container/README.md)
 - Iteration 9 架构、配置重构与 `iter/v10` 路线计划：[docs/basalt_ada_deployment_plan_iteration9.md](./docs/basalt_ada_deployment_plan_iteration9.md)
