@@ -9,6 +9,7 @@
 - 从零读懂 Qwen4-35B-A3B 架构、Basalt-Ada 与 CUDA 补丁栈学习手册：[docs/qwen4_basalt_from_zero_guide.md](./docs/qwen4_basalt_from_zero_guide.md)
 - 开发构建、双仓版本对齐规范与维护红线：[AGENT.md](./AGENT.md)
 - 无根 Podman 容器化开发与推理指南：[container/README.md](./container/README.md)
+- Iteration 10-GSQ (`GSQ-RCO-IQ3_XXS` + `INT8` Engram) 模型打包审计与试验方案：[docs/basalt_ada_deployment_plan_iteration10_gsq.md](./docs/basalt_ada_deployment_plan_iteration10_gsq.md)
 - Iteration 10 架构演进、原子提交映射与 Agent 实施手册：[docs/basalt_ada_deployment_plan_iteration10.md](./docs/basalt_ada_deployment_plan_iteration10.md)
 - Iteration 9 架构、配置重构与复盘：[docs/basalt_ada_deployment_plan_iteration9.md](./docs/basalt_ada_deployment_plan_iteration9.md)
 - 历轮实测报告归档：[Iter 10](./docs/basalt_ada_implementation_report_iteration10.md) · [Iter 9](./docs/basalt_ada_implementation_report_iteration9.md) · [Iter 8](./docs/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/basalt_ada_implementation_report_iteration7.md) · [Iter 6](./docs/basalt_ada_implementation_report_iteration6.md) · [Iter 5](./docs/basalt_ada_implementation_report_iteration5.md)
