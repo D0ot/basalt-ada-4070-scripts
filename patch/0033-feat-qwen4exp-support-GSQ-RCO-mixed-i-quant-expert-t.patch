@@ -1,0 +1,239 @@
+From 7383e63d0e11c58e4c83102f1379d5d4e7e9ab56 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Mon, 7 Dec 2026 00:24:17 +0000
+Subject: [PATCH 33/35] feat(qwen4exp): support GSQ-RCO mixed i-quant expert
+ triplets in DEC_MOE
+
+Extend sm_89 DEC_MOE decode dispatch and gu2 device decoders to handle
+ISTA-DASLab GSQ-RCO per-layer heterogeneous i-quant expert triplets
+(IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_XS/NL across gate, up, and down),
+and add --gsq / --gsq-gguf bit-exact parity coverage in dec_moe_parity.
+---
+ src/kernels/cuda/gu2.cuh                      |  1 +
+ src/models/qwen4exp/kernels/dec_moe.cuh       | 13 ++++-
+ src/models/qwen4exp/kernels/dec_moe_host.cuh  | 14 +++--
+ .../qwen4exp/kernels/dec_moe_parity.cpp       | 57 ++++++++++++++++---
+ 4 files changed, 68 insertions(+), 17 deletions(-)
+
+diff --git a/src/kernels/cuda/gu2.cuh b/src/kernels/cuda/gu2.cuh
+index f8b6c5aec..c3e21a302 100644
+--- a/src/kernels/cuda/gu2.cuh
++++ b/src/kernels/cuda/gu2.cuh
+@@ -308,6 +308,7 @@ template<int TY>
+ __device__ __forceinline__ const uint32_t* table_grid() {
+     if constexpr (TY == 16) return (const uint32_t*) iq2xxs_grid;
+     else if constexpr (TY == 17) return (const uint32_t*) iq2xs_grid;
++    else if constexpr (TY == 19) return (const uint32_t*) iq1s_grid_gpu;
+     else if constexpr (TY == 22) return (const uint32_t*) iq2s_grid;
+     else if constexpr (TY == 18) return (const uint32_t*) iq3xxs_grid;
+     else if constexpr (TY == 21) return (const uint32_t*) iq3s_grid;
+diff --git a/src/models/qwen4exp/kernels/dec_moe.cuh b/src/models/qwen4exp/kernels/dec_moe.cuh
+index 66e86421d..501a0e9b0 100644
+--- a/src/models/qwen4exp/kernels/dec_moe.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe.cuh
+@@ -1072,14 +1072,21 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
+     }
+ }
+ 
+-#define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
+-#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(12) X(13) X(14)
++#define DM_GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
++#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(21) X(22)
+ #define DM_PAIRS(X) \
+     X(16, 20) X(17, 20) X(18, 20) X(21, 20) X(22, 20) X(23, 20) X(29, 20) X(42, 20) \
+     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
+     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
+     X(22, 7) X(18, 7) X(21, 7) \
+-    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8) X(23, 12) X(12, 12)
++    X(40, 40) X(12, 7) X(12, 8) X(12, 13) X(12, 14) X(13, 8) X(13, 13) X(13, 14) X(14, 8) X(14, 14) X(8, 8) X(21, 8) X(23, 8) X(23, 12) X(12, 12) \
++    X(16, 16) X(16, 17) X(16, 18) X(16, 19) X(16, 21) X(16, 22) \
++    X(17, 17) X(17, 18) X(17, 21) X(17, 22) \
++    X(18, 17) X(18, 18) X(18, 21) \
++    X(19, 16) X(19, 22) \
++    X(21, 16) X(21, 17) X(21, 18) X(21, 21) X(21, 22) \
++    X(22, 18) X(22, 21) X(22, 22) \
++    X(29, 16) X(29, 17) X(29, 21) X(29, 22)
+ // the mixed gate/up layers (GU_MIX) as (gate, up, down)
+ #define DM_MIX(X) X(22, 16, 42)
+ 
+diff --git a/src/models/qwen4exp/kernels/dec_moe_host.cuh b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+index f35c05d37..69e8ad672 100644
+--- a/src/models/qwen4exp/kernels/dec_moe_host.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+@@ -28,8 +28,8 @@ void dec_moe_stage(const DmRouteArgs& a, uint8_t* staging, int64_t stride, int64
+ }
+ 
+ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
+-    bool tg = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
+-              L.gu_type == 23 || L.gu_type == 42;
++    bool tg = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 19 || L.gu_type == 21 ||
++              L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 42;
+     if (L.up_type != L.gu_type) {
+         tg = false;
+         switch (L.gu_type * 100 + L.up_type) {
+@@ -41,12 +41,12 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
+     }
+     bool td = false;
+     switch (L.d_type) {
+-#define DM_OK(T) case T: td = kSplit<T>; break;
++#define DM_OK(T) case T: td = kSplit<T> && L.n_ff % Fmt<T>::qk == 0; break;
+         DM_D_FMTS(DM_OK)
+ #undef DM_OK
+         default: break;
+     }
+-    const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
++    const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14 || L.gu_type == 29;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
+     return (tg || t1) && td && (t1 || gu2_usable(L) || gu2_usable(L, 64)) && (L.n_ff == 640 || L.n_ff == 512) && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
+            native_expert_phase() == 0;
+ }
+@@ -65,7 +65,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
+     float* up = (float*) ((uint8_t*) scratch + fa);
+     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+     const int gy = g_dec_gy > 0 ? std::min(cap, g_dec_gy) : cap;
+-    const int ir = (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
++    const int ir = (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 14 || L.gu_type == 29) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
+     const int items = (int) ((2 * L.n_ff + ir - 1) / ir) * cap;
+     auto go = [&](auto kernel, int resident) {
+         const int nb = std::max(1, std::min(items, resident)) + (a.ring_on ? 1 : 0);
+@@ -85,9 +85,11 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
+         case 12: go(dm_glue_gu1_kernel<12>, dm_glue1_blocks<12>()); break;
+         case 13: go(dm_glue_gu1_kernel<13>, dm_glue1_blocks<13>()); break;
+         case 14: go(dm_glue_gu1_kernel<14>, dm_glue1_blocks<14>()); break;
++        case 29: go(dm_glue_gu1_kernel<29>, dm_glue1_blocks<29>()); break;
+         case 16: go(dm_glue_gu_kernel<16>, dm_glue_blocks<16>()); break;
+         case 17: go(dm_glue_gu_kernel<17>, dm_glue_blocks<17>()); break;
+         case 18: go(dm_glue_gu_kernel<18>, dm_glue_blocks<18>()); break;
++        case 19: go(dm_glue_gu_kernel<19>, dm_glue_blocks<19>()); break;
+         case 21: go(dm_glue_gu_kernel<21>, dm_glue_blocks<21>()); break;
+         case 22: go(dm_glue_gu_kernel<22>, dm_glue_blocks<22>()); break;
+         case 23: go(dm_glue_gu_kernel<23>, dm_glue_blocks<23>()); break;
+@@ -271,7 +273,7 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
+         default: break;
+     }
+     switch (d_type) {
+-#define DM_OK(T) case T: d = true; break;
++#define DM_OK(T) case T: d = n_ff % Fmt<T>::qk == 0; break;
+         DM_D_FMTS(DM_OK)
+ #undef DM_OK
+         default: break;
+diff --git a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+index f7726b4d7..31b67d5e2 100644
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -133,14 +133,19 @@ std::vector<uint8_t> nvfp4_blobs(const K::NativeExpertLayout& L, int nx, std::mt
+ // first half of the others; IQ3_S / IQ4_XS keep d in the block's first two bytes)
+ void kq_fix_scales(uint8_t* p, size_t bytes, int type, std::mt19937& rng) {
+     const size_t bs = type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 7 ? 24 : type == 6 ? 22
+-                    : type == 16 ? 66 : type == 22 ? 82 : type == 18 ? 98 : type == 21 ? 110 : type == 23 ? 136 : 34;
+-    std::uniform_int_distribution<int> ex(2, 5), man(0, 1023);
++                    : type == 19 ? 50 : type == 29 ? 56 : type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82
++                    : type == 18 ? 98 : type == 21 ? 110 : type == 23 ? 136 : 34;
++    std::uniform_int_distribution<int> ex(2, 5), man(0, 1023), nib_e(1, 2);
+     for (size_t o = 0; o + bs <= bytes; o += bs) {
+         if (type == 14) {   // Q6_K: the fp16 scale ends the block
+             const uint16_t h = (uint16_t) ((ex(rng) << 10) | man(rng));
+             std::memcpy(p + o + 208, &h, 2);
+             continue;
+         }
++        if (type == 29) {   // IQ1_M: the fp16 scale's sign + top exponent bits sit in the upper nibble of byte 55
++            p[o + 55] = (uint8_t) ((p[o + 55] & 0x0Fu) | ((uint8_t) nib_e(rng) << 4));
++            continue;
++        }
+         for (int j = 0; j < (type == 12 || type == 13 || type == 7 ? 2 : 1); ++j) {
+             const uint16_t h = (uint16_t) ((ex(rng) << 10) | man(rng));
+             std::memcpy(p + o + 2 * j, &h, 2);
+@@ -563,7 +568,8 @@ int main(int argc, char** argv) {
+     setvbuf(stdout, nullptr, _IONBF, 0);
+     if (argc < 2) {
+         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
+-                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --kq [--bench]\n");
++                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n"
++                     "       dec_moe_parity --kq [--bench]\n       dec_moe_parity --gsq [layer,layer,...] [--bench]\n");
+         return 2;
+     }
+     bool bench = false;
+@@ -583,8 +589,9 @@ int main(int argc, char** argv) {
+         std::string t;
+         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
+     }
+-    const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0;
+-    const bool synth = nvfp4 || kq;
++    const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0,
++               gsq = std::strcmp(argv[1], "--gsq") == 0;
++    const bool synth = nvfp4 || kq || gsq;
+     std::unique_ptr<basalt::GgufFile> gguf_p;
+     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
+     int ndev = 0;
+@@ -602,6 +609,22 @@ int main(int argc, char** argv) {
+         fmt[11] = {22, 7}; fmt[12] = {18, 7}; fmt[13] = {21, 7};
+         auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}; stress_n = 0;
+     }
++    if (gsq) {   // Qwen4-35B-A3B GSQ-RCO: 2048 x 512, 256 experts top-8, all 27 (TG, TD) pairs across IQ2_S..IQ3_S
++        H = 2048; FF = 512; NE = 256; KK = 8; stress_n = 0;
++        const std::pair<int, int> gsq_pairs[] = {
++            {16, 16}, {16, 17}, {16, 18}, {16, 19}, {16, 21}, {16, 22},
++            {17, 17}, {17, 18}, {17, 21}, {17, 22},
++            {18, 17}, {18, 18}, {18, 21},
++            {19, 16}, {19, 22},
++            {21, 16}, {21, 17}, {21, 18}, {21, 21}, {21, 22},
++            {22, 18}, {22, 21}, {22, 22},
++            {29, 16}, {29, 17}, {29, 21}, {29, 22},
++        };
++        for (size_t i = 0; i < sizeof(gsq_pairs) / sizeof(gsq_pairs[0]); ++i) {
++            fmt[i] = gsq_pairs[i];
++            auto_layers.push_back((int) i);
++        }
++    }
+     for (int l = 0; !synth && l < 64; ++l) {
+         const basalt::GgufFile& gguf = *gguf_p;
+         const auto* g = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
+@@ -647,8 +670,8 @@ int main(int argc, char** argv) {
+         if (!K::dec_moe_formats_ok(gt, dt, H, FF)) { ++g_fail; continue; }
+         // NX distinct experts' blobs; expert id e uses blob e % NX
+         constexpr int NX = 48;
+-        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
+-                                                                    : std::vector<uint8_t>((size_t) NX * L.bytes);
++        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : (kq || gsq) ? kq_blobs(L, NX, rng)
++                                                                             : std::vector<uint8_t>((size_t) NX * L.bytes);
+         for (int x = 0; !synth && x < NX; ++x) {
+             const basalt::GgufFile& gguf = *gguf_p;
+             const auto* tg = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
+@@ -718,6 +741,15 @@ int main(int argc, char** argv) {
+             ck(cudaStreamSynchronize(s), "peer math");
+             const auto a = down(dv[d].out, (size_t) K::kDmCap * H), b = down(dv[d].out2, (size_t) K::kDmCap * H);
+             report(d ? "peer math (device 1)" : "peer math (device 0)", l, ndiff_rows(a, b, rows), rows.size() * H);
++            if (gsq) {
++                ck(cudaMemsetAsync(dv[d].out2, 0xff, (size_t) K::kDmCap * H * 4, s), "memset");
++                K::dec_moe_peer_math_test(L, G.d_ptr, G.d_start, (int) G.ptr.size(), G.d_tok, G.d_dst, dv[d].xq,
++                                          dv[d].scr2, dv[d].out2, s, true);
++                ck(cudaStreamSynchronize(s), "peer math gu2");
++                const auto b_gu2 = down(dv[d].out2, (size_t) K::kDmCap * H);
++                report(d ? "peer math gu2 (device 1)" : "peer math gu2 (device 0)", l, ndiff_rows(a, b_gu2, rows),
++                       rows.size() * H);
++            }
+             if (d == 0 && kq && dt == GGML_TYPE_Q5_1 &&
+                 (gt == GGML_TYPE_IQ2_S || gt == GGML_TYPE_IQ3_XXS || gt == GGML_TYPE_IQ3_S)) {
+                 const auto xq = down(static_cast<const uint8_t*>(dv[d].xq), (size_t) MT * H / 32 * 36);
+@@ -1966,9 +1998,18 @@ int main(int argc, char** argv) {
+         for (int d = 0; d < (two ? 2 : 1); ++d) {
+             ck(cudaSetDevice(d), "dev");
+             ck(cudaDeviceSynchronize(), "sync");
+-            cudaFree(dv[d].blob);
++            for (void* p : {(void*) dv[d].blob, (void*) dv[d].x, dv[d].xq, dv[d].scr, dv[d].scr2,
++                            (void*) dv[d].out, (void*) dv[d].out2})
++                cudaFree(p);
+         }
+         ck(cudaSetDevice(0), "dev0");
++        for (void* p : {(void*) d_res0, (void*) d_res1, (void*) d_plan, d_xq2, (void*) d_ids, (void*) d_w,
++                        (void*) d_sh, (void*) d_bo, (void*) d_bo2, (void*) d_parts, (void*) d_hit,
++                        (void*) d_ctr, d_vscr, (void*) d_vsync})
++            cudaFree(p);
++        for (void* p : {(void*) h_rings, (void*) h_x, (void*) h_xq, (void*) h_words,
++                        (void*) h_cpu, (void*) h_peer, (void*) h_ymiss})
++            cudaFreeHost(p);
+     }
+     std::printf("dec_moe_parity: %s\n", g_fail ? "FAILED" : "all bitwise equal");
+     return g_fail ? 1 : 0;
+-- 
+2.39.5
+

@@ -11,7 +11,7 @@ usage() {
   cat <<'EOF'
 Usage: ./run-qwen4.sh [--build <v10|v9|build-v10|bin>] [MODE] [extra basalt serve args...]
 
-Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (6 JSON configs):
+Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs):
 
   1. Coding Agent (UD-IQ4_XS · alias: qwen4-35b-a3b-ud-iq4_xs):
      iq4 | code               [DEFAULT] 256K int8 KV + DFlash2 Listed + spec=8 + 4,941 VRAM slots (qwen4-iq4-256k.json)
@@ -27,10 +27,17 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (6 JSON configs):
      iq4-dual | hermes | dual 2 concurrent slots up to 256K int8 KV + lossless MTP spec=8 (qwen4-iq4-dual.json)
      q5-dual | q5-hermes      2 concurrent slots up to 256K int8 KV + lossless MTP + Direct PLE (qwen4-q5-dual.json)
 
-  4. Zero-file CLI diagnostic overlays (reuse qwen4-iq4-256k.json):
+  4. High-Residency 3.25-bpw RCO + INT8 Engram (GSQ-RCO-IQ3_XXS · alias: qwen4-35b-a3b-gsq-rco-iq3_xxs):
+     gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + spec=8 + RAM Q8_0 PLE (~6.2K VRAM slots, qwen4-gsq-256k.json)
+     gsq-lowram | gsq-direct  Same as gsq + `--ple-io direct` (saves ~20.3 GiB RAM via NVMe Direct PLE)
+     gsq-auto                 Same as gsq + `--ple-io auto` (locks Q8_0 PLE in RAM only if room stays above reserve)
+     gsq-512k                 512K k8v4 KV + YaRN 2x + DFlash2 Listed + Direct Q8_0 PLE (qwen4-gsq-512k.json)
+     gsq-dual | gsq-hermes    2 concurrent slots up to 256K int8 KV + Direct Q8_0 PLE (qwen4-gsq-dual.json)
+
+  5. Zero-file CLI diagnostic overlays:
      iq4-lowram               UD-IQ4_XS 256K + `--ple-io direct`
-     iq4-mtp                  UD-IQ4_XS 256K + `--drafter mtp` (lossless MTP comparison)
-     iq4-nomtp                UD-IQ4_XS 256K + `--spec 0 --suffix-draft 0` (pure AR baseline)
+     iq4-mtp | gsq-mtp        256K + `--drafter mtp` (lossless MTP comparison)
+     iq4-nomtp | gsq-nomtp    256K + `--spec 0 --suffix-draft 0` (pure AR baseline)
 
 Wrapper flags:
   --build <v10|v9|build-v10|bin>  Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
@@ -155,6 +162,31 @@ case "$MODE" in
     ;;
   iq4-nomtp)
     CFG="$CFG_DIR/qwen4-iq4-256k.json"
+    MODE_OVERRIDES+=(--spec 0 --suffix-draft 0)
+    ;;
+  gsq|iq3|gsq-256k)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"
+    ;;
+  gsq-lowram|gsq-direct|iq3-lowram)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"
+    MODE_OVERRIDES+=(--ple-io direct)
+    ;;
+  gsq-auto|iq3-auto)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"
+    MODE_OVERRIDES+=(--ple-io auto)
+    ;;
+  gsq-512k|iq3-512k)
+    CFG="$CFG_DIR/qwen4-gsq-512k.json"
+    ;;
+  gsq-dual|gsq-hermes|iq3-dual)
+    CFG="$CFG_DIR/qwen4-gsq-dual.json"
+    ;;
+  gsq-mtp)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"
+    MODE_OVERRIDES+=(--drafter mtp)
+    ;;
+  gsq-nomtp)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"
     MODE_OVERRIDES+=(--spec 0 --suffix-draft 0)
     ;;
   *)
