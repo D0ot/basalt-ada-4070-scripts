@@ -54,6 +54,8 @@
 | `tests/test-iter12.sh` | **Iteration 12 五阶段自动化门禁、`BASALT_HC8_FFN_Q8` / `BASALT_DF2_DYN_HEAD` ABBA 消融、`v11` vs `v12` 对标与报告合成脚本** |
 | `tests/eval-relaxed-drafting.py` | **有损投机 `relaxed-drafting` 独立精度评估套件**（C++20 `g++ -std=c++20 -O2` 编译级 `Pass@1`/`Pass@5` + 64K 多跳状态账本 + `<tool_call>` 零放行校验，支持 `--self-test`） |
 | `tests/bench-longctx.py`、`tests/test-iter11.sh` | `64K->480K` 增量前缀缓存超长上下文 3-Needle 交叉评测套件与 Iteration 11 回归脚本 |
+| `scripts/graft-mtp-v2.py`、`tests/test-mtp-v2.sh` | **MTP v2 原位原子嫁接与 A/B 对照套件**（以 `mtp-Qwen4-35B-A3B-BF16.gguf` 为源一次性更新 `mtp/*` + `hc8` + `meta`，支持 `--selftest`、`--dry-run`、0.2 秒逐比特 `--rollback` 及双并发 `*-dual` 评测） |
+| `docs/basalt_ada_mtp_v2_graft_plan.md` | **MTP v2 原位原子嫁接与 4 级离线量化（`Q2_0`/`Q8_0`/`hc8`）本地 Agent 实施手册** |
 
 ## 4. 版本化编译与确定性回归标准流程
 
