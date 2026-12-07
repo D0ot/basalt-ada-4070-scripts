@@ -1,0 +1,71 @@
+From 0ec0d28efe1d3e1a9d32180927c4676355d58aa3 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Mon, 7 Dec 2026 17:34:05 +0800
+Subject: [PATCH] fix(qwen4exp): guard sm_90 TMA dispatch in dec_moe_vram and
+ pass explicit stream in hc8_parity
+
+- Guard dm_vram_tma_blocks / dm_vram_tma_kernel dispatch in dec_moe_vram.cu with BASALT_CUDA_CC >= 90 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900) to match dec_moe.cuh and fix sm_89 host-pass compilation.
+- Create an explicit non-null CUDA stream (st_q8) for inline q8_1 parity checks in hc8_parity.cpp so native_quantize_q8_1 does not reject the null stream.
+---
+ src/models/qwen4exp/kernels/dec_moe_vram.cu  |  2 +-
+ tests/models/qwen4exp/kernels/hc8_parity.cpp | 11 +++++++----
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/models/qwen4exp/kernels/dec_moe_vram.cu b/src/models/qwen4exp/kernels/dec_moe_vram.cu
+index fb2217686522..bbae66b328b3 100644
+--- a/src/models/qwen4exp/kernels/dec_moe_vram.cu
++++ b/src/models/qwen4exp/kernels/dec_moe_vram.cu
+@@ -28,7 +28,7 @@ int dm_vram_pair_launch(const NativeExpertLayout& L, bool tma, const DmPlan* pla
+                         float* up, float* out, unsigned int* sync, void* stream) {
+     int blocks = 0;
+     if (tma) {
+-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
++#if BASALT_CUDA_CC >= 90 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)  // the TMA kernel exists on this build
+         switch (L.gu_type * 100 + L.d_type) {
+ #define DM_T(TG, TD) case TG * 100 + TD: \
+             blocks = dm_vram_tma_blocks<TG, TD>(); \
+diff --git a/tests/models/qwen4exp/kernels/hc8_parity.cpp b/tests/models/qwen4exp/kernels/hc8_parity.cpp
+index 2e16fdb95aed..56c1bb51bae5 100644
+--- a/tests/models/qwen4exp/kernels/hc8_parity.cpp
++++ b/tests/models/qwen4exp/kernels/hc8_parity.cpp
+@@ -237,6 +237,8 @@ int main(int argc, char** argv) {
+         expect(ok2, "2048x256 bitwise independence");
+ 
+         // Inline q8_1 activation quantization parity against native_quantize_q8_1 (incl. subnormals & subsets)
++        cudaStream_t st_q8 = nullptr;
++        cudaStreamCreate(&st_q8);
+         const size_t xq_row = K::native_q8_1_bytes(N2, 1);
+         uint8_t *dxq_fused = nullptr, *dxq_ref = nullptr;
+         cudaMalloc((void**) &dxq_fused, (size_t) TM * xq_row);
+@@ -257,16 +259,16 @@ int main(int argc, char** argv) {
+                 x.inject_out = out.io + (size_t) t * HC; x.mixed = out.mix + (size_t) t * N2;
+                 x.xq = xq_buf + (size_t) t * xq_row;
+             }
+-            expect(K::hc8_gr_read_multi(a, (int) tok.size(), N2, HC, nullptr, xn_buf), "hc8_gr_read_multi 2048 q8");
+-            cudaDeviceSynchronize();
++            expect(K::hc8_gr_read_multi(a, (int) tok.size(), N2, HC, st_q8, xn_buf), "hc8_gr_read_multi 2048 q8");
++            cudaStreamSynchronize(st_q8);
+         };
+         bool ok_q8 = true;
+         for (int inject : {1, 0}) {
+             run2048_q8(o[2], dxq_fused, all, true, o[2].xn, inject != 0);
+             const std::vector<float> q8_mix = get(o[2].mix, (size_t) TM * N2);
+             ok_q8 = ok_q8 && std::memcmp(q8_mix.data(), ref_mix.data(), (size_t) TM * N2 * 4) == 0;
+-            K::native_quantize_q8_1(o[2].mix, dxq_ref, N2, TM, nullptr);
+-            cudaDeviceSynchronize();
++            K::native_quantize_q8_1(o[2].mix, dxq_ref, N2, TM, st_q8);
++            cudaStreamSynchronize(st_q8);
+             std::vector<uint8_t> hq_f((size_t) TM * xq_row), hq_r((size_t) TM * xq_row);
+             cudaMemcpy(hq_f.data(), dxq_fused, hq_f.size(), cudaMemcpyDeviceToHost);
+             cudaMemcpy(hq_r.data(), dxq_ref, hq_r.size(), cudaMemcpyDeviceToHost);
+@@ -284,6 +286,7 @@ int main(int argc, char** argv) {
+         }
+         std::printf("read 2048x256 inline q8_1 vs native_quantize_q8_1: %s\n", ok_q8 ? "bitwise" : "DIFFERS");
+         expect(ok_q8, "2048x256 inline q8_1 bitwise parity");
++        cudaStreamDestroy(st_q8);
+         cudaFree(dxq_fused); cudaFree(dxq_ref);
+         cudaFree(dwd2); cudaFree(dwu2); cudaFree(dwi2);
+     }
+-- 
+2.56.1
+
