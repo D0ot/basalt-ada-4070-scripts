@@ -290,8 +290,9 @@ BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
 if [[ "$TESTING_FLAG" == "ON" ]]; then
   BUILD_TARGETS+=(
     conversation_cache_test qwen4exp_ple_io_test qwen4exp_pin_plan_test
-    grammar_guard_test iq1_avx2_test
-    draft_policy_test platform_system_test tokenizer_test prefill_mmq_kq_test
+    grammar_guard_test iq1_avx2_test iq_avx512_test
+    draft_policy_test platform_system_test tokenizer_test
+    prefill_mmq_kq_test prefill_mmq_iq1s_test
     gdn_seg_split_parity dense_ops_parity
     route_window_parity dec_gdn_parity hc8_parity q6k_head_parity q80_vhead_parity
     native_grouped_parity qsa_dec_attn_parity ple_q5_1_parity dec_moe_parity

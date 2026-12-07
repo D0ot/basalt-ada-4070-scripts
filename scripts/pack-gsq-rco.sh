@@ -13,6 +13,7 @@ PY="$BASALT_DIR/.venv/bin/python"
 TRUNK_GGUF="${TRUNK_GGUF:-}"
 ENGRAM_GGUF="${ENGRAM_GGUF:-}"
 SECTIONS_FROM="${SECTIONS_FROM:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt}"
+MMPROJ_GGUF="${MMPROJ_GGUF:-}"
 OUT_PACK="${OUT_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt}"
 PACK_NAME="${PACK_NAME:-}"
 RUNNER="${RUNNER:-manual}"
@@ -49,6 +50,8 @@ Options:
   --sections-from <BASE>      Existing .basalt pack supplying `dflash2/data`, `mtp/*`, `vision/*`
                               (default: /mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt;
                                pass `none` to build with `--no-vision` and without copied drafter sections)
+  --mmproj <FILE.gguf>        Optional vision projector GGUF to attach as `vision/mmproj` via `--into`
+                              (used when `--sections-from` base pack has no `vision/mmproj`)
   --out <OUT.basalt>          Destination .basalt file
                               (default: /mnt/storage/doot/models/basalt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt)
   --name <NAME>               Explicit model name in meta (default: auto-derived from GGUF header + stem)
@@ -69,6 +72,7 @@ while [[ $# -gt 0 ]]; do
     --gguf) TRUNK_GGUF="${2:?--gguf requires a file path}"; shift 2 ;;
     --engram) ENGRAM_GGUF="${2:?--engram requires a file path}"; shift 2 ;;
     --sections-from) SECTIONS_FROM="${2:?--sections-from requires a file path or none}"; shift 2 ;;
+    --mmproj) MMPROJ_GGUF="${2:?--mmproj requires a file path}"; shift 2 ;;
     --out) OUT_PACK="${2:?--out requires a destination .basalt path}"; shift 2 ;;
     --name) PACK_NAME="${2:?--name requires a string}"; shift 2 ;;
     --runner) RUNNER="${2:?--runner requires manual or agent}"; shift 2 ;;
@@ -101,6 +105,10 @@ if [[ "$SECTIONS_FROM" != "none" && ! -f "$SECTIONS_FROM" ]]; then
   echo "ERROR: --sections-from base pack not found: $SECTIONS_FROM" >&2
   exit 1
 fi
+if [[ -n "$MMPROJ_GGUF" && ! -f "$MMPROJ_GGUF" ]]; then
+  echo "ERROR: --mmproj GGUF not found: $MMPROJ_GGUF" >&2
+  exit 1
+fi
 if [[ "$DRY_RUN" -eq 0 && "$FORCE" -eq 0 && -e "$OUT_PACK" ]]; then
   echo "ERROR: Output pack already exists: $OUT_PACK (pass --force to overwrite or --dry-run to inspect)" >&2
   exit 1
@@ -117,7 +125,7 @@ trap cleanup EXIT
 echo "========================================================================"
 echo "[Stage 1/5] Pre-flight Read-Only Source & DEC_MOE Geometry Audit"
 echo "========================================================================"
-"$PY" - "$BASALT_DIR" "$TRUNK_GGUF" "$ENGRAM_GGUF" "$SECTIONS_FROM" "$OUT_PACK" "$WORK_DIR/preflight.json" <<'PYEOF'
+"$PY" - "$BASALT_DIR" "$TRUNK_GGUF" "$ENGRAM_GGUF" "$SECTIONS_FROM" "$MMPROJ_GGUF" "$OUT_PACK" "$WORK_DIR/preflight.json" <<'PYEOF'
 import hashlib, json, os, re, struct, sys
 from collections import Counter
 from pathlib import Path
@@ -126,13 +134,14 @@ basalt_dir = Path(sys.argv[1])
 trunk_p = Path(sys.argv[2]).resolve()
 engram_p = Path(sys.argv[3]).resolve()
 sec_from_arg = sys.argv[4]
-out_p = Path(sys.argv[5]).resolve()
-out_json = Path(sys.argv[6])
+mmproj_arg = sys.argv[5]
+out_p = Path(sys.argv[6]).resolve()
+out_json = Path(sys.argv[7])
 
 sys.path.insert(0, str(basalt_dir / "tools"))
 sys.path.insert(0, str(basalt_dir / "tools" / "convert"))
 from gguf_reader import GGUFFile
-from model_file import ModelFile
+from model_file import ModelFile, SECTION_ALIGN
 import model_sections as S
 
 FINGERPRINT_BYTES = 64 << 20
@@ -147,20 +156,18 @@ def fast_fp(p: Path) -> str:
     h.update(struct.pack("<Q", sz))
     return h.hexdigest()
 
-# Exact 27 GSQ-RCO + K-quant DEC_MOE (TG, TD) pairs supported on sm_89 in iter/v10-gsq
-DM_PAIRS = {
-    (12, 12), (12, 13), (12, 14), (12, 8),
-    (13, 13), (13, 14), (13, 8),
-    (14, 12), (14, 14), (14, 8),
-    (20, 12), (20, 13), (20, 14), (20, 8),
-    (19, 19), (19, 16), (19, 17), (19, 22),
-    (29, 19), (29, 16), (29, 17), (29, 22), (29, 18), (29, 21),
-    (16, 16), (16, 17), (16, 22), (16, 18),
-    (17, 17), (17, 22), (17, 18),
-    (22, 17), (22, 22), (22, 18), (22, 21),
-    (18, 22), (18, 18), (18, 21),
-    (21, 18), (21, 21), (21, 20),
-}
+def load_dm_pairs(cuh_path: Path) -> set[tuple[int, int]]:
+    txt = cuh_path.read_text(encoding="utf-8")
+    m = re.search(r"#define\s+DM_PAIRS\(X\)\s*(.*?)\n(?://|#define)", txt, re.S)
+    if not m:
+        raise SystemExit(f"PREFLIGHT FAIL: could not parse DM_PAIRS from {cuh_path}")
+    pairs = {(int(a), int(b)) for a, b in re.findall(r"X\(\s*(\d+)\s*,\s*(\d+)\s*\)", m.group(1))}
+    if not pairs:
+        raise SystemExit(f"PREFLIGHT FAIL: empty DM_PAIRS parsed from {cuh_path}")
+    return pairs
+
+# Parse exact sm_89 DEC_MOE (TG, TD) pairs directly from the engine's dec_moe.cuh so preflight never drifts
+DM_PAIRS = load_dm_pairs(basalt_dir / "src" / "models" / "qwen4exp" / "kernels" / "dec_moe.cuh")
 
 g_trunk = GGUFFile(trunk_p)
 g_eng = GGUFFile(engram_p)
@@ -216,8 +223,30 @@ ple_bytes = t_ple.expected_bytes()
 eng_size = engram_p.stat().st_size
 if ple_bytes is None or g_eng.data_start + t_ple.offset + ple_bytes > eng_size:
     raise SystemExit(f"PREFLIGHT FAIL: per_layer_token_embd.weight in {engram_p} is truncated or unsupported")
-if t_ple.type_name not in ("Q8_0", "Q2_0", "BF16", "F16"):
-    raise SystemExit(f"PREFLIGHT FAIL: unsupported PLE type {t_ple.type_name} (PleTable supports Q8_0/Q2_0/BF16/F16)")
+if t_ple.type_name not in ("IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16"):
+    raise SystemExit(f"PREFLIGHT FAIL: unsupported PLE type {t_ple.type_name} (PleTable supports IQ4_NL/Q5_0/Q5_1/Q8_0/BF16)")
+
+mmproj_info = None
+if mmproj_arg:
+    mm_p = Path(mmproj_arg).resolve()
+    g_mm = GGUFFile(mm_p)
+    mm_kv = g_mm.metadata
+    mm_arch = mm_kv.get("general.architecture")
+    mm_proj = mm_kv.get("clip.vision.projection_dim")
+    n_embd = kv.get("qwen4exp.embedding_length")
+    if mm_arch != "clip" or not mm_kv.get("clip.has_vision_encoder"):
+        raise SystemExit(f"PREFLIGHT FAIL: {mm_p.name} is not a CLIP vision projector GGUF (arch={mm_arch!r})")
+    if n_embd and mm_proj and int(mm_proj) != int(n_embd):
+        raise SystemExit(f"PREFLIGHT FAIL: {mm_p.name} projection_dim={mm_proj} != model embedding_length={n_embd}")
+    mmproj_info = {
+        "path": str(mm_p),
+        "name": mm_p.name,
+        "size_bytes": mm_p.stat().st_size,
+        "fingerprint": fast_fp(mm_p),
+        "projector_type": mm_kv.get("clip.projector_type"),
+        "projection_dim": mm_proj,
+        "tensor_count": len(g_mm.tensors),
+    }
 
 base_info = None
 if sec_from_arg != "none":
@@ -237,6 +266,7 @@ if sec_from_arg != "none":
         "sections": list(bm.names()),
         "has_dflash2": "dflash2/data" in bm.sections and "dflash2" in bmeta,
         "dflash2_meta": bmeta.get("dflash2"),
+        "has_vision_mmproj": "vision/mmproj" in bm.sections,
         "has_mtp_draft_vocab": "mtp/draft_vocab" in bm.sections,
         "mtp_draft_vocab_rows": (bm.section("mtp/draft_vocab")[1] // 4) if "mtp/draft_vocab" in bm.sections else 0,
         "vocab_exact_match": vocab_match,
@@ -282,15 +312,19 @@ info = {
         "ple_bytes": ple_bytes,
     },
     "sections_from": base_info,
+    "mmproj": mmproj_info,
+    "dm_pairs_count": len(DM_PAIRS),
     "dest_dir": str(out_p.parent),
     "dest_free_bytes": free_bytes,
 }
 out_json.write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
 print(f"  Trunk GGUF   : {trunk_p.name} ({trunk_p.stat().st_size / (1<<30):.3f} GiB, {len(g_trunk.tensors)} raw tensors, {n_trunk} trunk layers)")
-print(f"  Output Head  : {info['trunk']['output_weight_type']} | Token Embd: {info['trunk']['token_embd_type']} | Expert Layers Checked: {len(expert_layers)}/{n_trunk} DEC_MOE OK")
+print(f"  Output Head  : {info['trunk']['output_weight_type']} | Token Embd: {info['trunk']['token_embd_type']} | Expert Layers Checked: {len(expert_layers)}/{n_trunk} DEC_MOE OK ({len(DM_PAIRS)} engine pairs)")
 print(f"  Engram GGUF  : {engram_p.name} ({t_ple.type_name}, shape={list(t_ple.shape)}, {ple_bytes / (1<<30):.3f} GiB)")
+if mmproj_info:
+    print(f"  Vision mmproj: {mmproj_info['name']} ({mmproj_info['size_bytes'] / (1<<20):.1f} MiB, projector={mmproj_info['projector_type']}, proj_dim={mmproj_info['projection_dim']})")
 if base_info:
-    print(f"  Sections From: {base_info['name']} (vocab match={base_info['vocab_exact_match']}, dflash2={base_info['has_dflash2']}, draft_vocab={base_info['mtp_draft_vocab_rows']} rows)")
+    print(f"  Sections From: {base_info['name']} (vocab match={base_info['vocab_exact_match']}, dflash2={base_info['has_dflash2']}, vision={base_info['has_vision_mmproj']}, draft_vocab={base_info['mtp_draft_vocab_rows']} rows)")
 print(f"  Free Disk    : {free_bytes / (1<<30):.2f} GiB on {out_p.parent}")
 PYEOF
 
@@ -310,7 +344,11 @@ CONV_COMMON_ARGS=(
   --out "$OUT_PACK"
 )
 if [[ "$SECTIONS_FROM" == "none" ]]; then
-  CONV_COMMON_ARGS+=(--no-vision)
+  if [[ -n "$MMPROJ_GGUF" ]]; then
+    CONV_COMMON_ARGS+=(--mmproj "$MMPROJ_GGUF")
+  else
+    CONV_COMMON_ARGS+=(--no-vision)
+  fi
 else
   CONV_COMMON_ARGS+=(--sections-from "$SECTIONS_FROM")
 fi
@@ -333,6 +371,12 @@ if not m:
     raise SystemExit("DRY-RUN FAIL: could not parse planned byte total from convert.py --dry-run")
 planned_sections = int(m.group(1))
 planned_bytes = int(m.group(2))
+# Account for post-pack --mmproj --into attachment when --sections-from base lacks vision/mmproj
+if pf.get("mmproj") and pf.get("sections_from") and not pf["sections_from"].get("has_vision_mmproj"):
+    mm_sz = int(pf["mmproj"]["size_bytes"])
+    align = 2 << 20
+    planned_sections += 1
+    planned_bytes = ((planned_bytes + align - 1) // align) * align + ((mm_sz + align - 1) // align) * align
 req_bytes = int(planned_bytes * 1.15)
 free_bytes = pf["dest_dir"] and pf["dest_free_bytes"]
 pf["planned_sections"] = planned_sections
@@ -359,6 +403,15 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   BUILD_ARGS=("${CONV_COMMON_ARGS[@]}")
   [[ "$FORCE" -eq 1 ]] && BUILD_ARGS+=(--force)
   "$PY" "${BUILD_ARGS[@]}" | tee "$WORK_DIR/build.log"
+  if [[ -n "$MMPROJ_GGUF" && "$SECTIONS_FROM" != "none" ]]; then
+    echo "------------------------------------------------------------------------"
+    echo "[Stage 3b/5] Attaching vision/mmproj via convert.py --mmproj --into"
+    echo "------------------------------------------------------------------------"
+    "$PY" "$BASALT_DIR/tools/convert/convert.py" \
+      --mmproj "$MMPROJ_GGUF" \
+      --into "$OUT_PACK" \
+      --undo-dir "$WORK_DIR/undo_mmproj" | tee "$WORK_DIR/mmproj_attach.log"
+  fi
   BUILD_SECS=$(( $(date +%s) - T0 ))
 
   echo "========================================================================"
@@ -419,6 +472,7 @@ invariants = []
 trunk = pf["trunk"]
 engram = pf["engram"]
 base_info = pf["sections_from"]
+mmproj_info = pf.get("mmproj")
 
 inv_arch = trunk["arch"] == "qwen4exp" and len(trunk["expert_layers"]) in (trunk["trunk_layers"],)
 invariants.append({
@@ -445,11 +499,14 @@ invariants.append({
 })
 
 if base_info is not None:
+    vocab_note = (f"pack mtp/draft_vocab={base_info['mtp_draft_vocab_rows']} rows"
+                  if base_info["has_mtp_draft_vocab"]
+                  else "engine default BPE+special+ctx fallback (42,304 rows)")
     invariants.append({
         "id": "INV-4",
-        "name": "Base .basalt 词表一致性与 DFlash2 / Draft Vocab 源节完备性",
+        "name": "Base .basalt 词表一致性与 DFlash2 源节完备性",
         "passed": bool(base_info["vocab_exact_match"] and base_info["has_dflash2"]),
-        "detail": f"vocab_match={base_info['vocab_exact_match']}, dflash2={base_info['has_dflash2']}, mtp_draft_vocab_rows={base_info['mtp_draft_vocab_rows']}",
+        "detail": f"vocab_match={base_info['vocab_exact_match']}, dflash2={base_info['has_dflash2']}, draft_vocab={vocab_note}",
     })
 
 if not is_dry and out_pack.is_file():
@@ -492,6 +549,7 @@ if not is_dry and out_pack.is_file():
         "conversion_max_abs_err": max_err,
         "ple_tensor_meta": ple_meta,
         "dflash2_meta": meta.get("dflash2"),
+        "vision_meta": meta.get("vision"),
         "sections_from_meta": meta.get("sections_from"),
         "verify_tail": verify_txt.strip().splitlines()[-8:],
     }
@@ -509,11 +567,15 @@ if not is_dry and out_pack.is_file():
         "detail": f"meta.tensors['per_layer_token_embd.weight']={ple_meta}",
     })
     if base_info is not None:
+        want_vis = bool(mmproj_info or base_info.get("has_vision_mmproj"))
+        vis_ok = (not want_vis) or ("vision/mmproj" in mf.sections and bool(meta.get("vision")))
+        if mmproj_info and "vision/mmproj" in mf.sections:
+            vis_ok = vis_ok and (mf.section("vision/mmproj")[1] == mmproj_info["size_bytes"])
         invariants.append({
             "id": "INV-7",
-            "name": "DFlash2 草稿器与 hc8 8-bit 超连接表就位",
-            "passed": bool("dflash2/data" in mf.sections and meta.get("dflash2") and hc8_entries > 0),
-            "detail": f"dflash2_in_pack={'dflash2/data' in mf.sections}, hc8_entries={hc8_entries}, conversions={conv_summary} (max_abs_err={max_err:.6g})",
+            "name": "DFlash2 草稿器、vision/mmproj 与 hc8 8-bit 超连接表就位",
+            "passed": bool("dflash2/data" in mf.sections and meta.get("dflash2") and hc8_entries > 0 and vis_ok),
+            "detail": f"dflash2_in_pack={'dflash2/data' in mf.sections}, vision_mmproj={'vision/mmproj' in mf.sections}, hc8_entries={hc8_entries}, conversions={conv_summary} (max_abs_err={max_err:.6g})",
         })
     invariants.append({
         "id": "INV-8",
@@ -558,8 +620,10 @@ md.append("| 角色 | 文件名 | 大小 (GiB) | 首尾 64 MiB + 长度 SHA-256 
 md.append("| :--- | :--- | ---: | :--- |")
 md.append(f"| 主干 GGUF (`--gguf`) | `{trunk['name']}` | `{trunk['size_bytes']/(1<<30):.3f}` | `{trunk['fingerprint']}` |")
 md.append(f"| Engram 词表 (`--engram`) | `{engram['name']}` | `{engram['size_bytes']/(1<<30):.3f}` | `{engram['fingerprint']}` |")
+if mmproj_info:
+    md.append(f"| 视觉投影器 (`--mmproj`) | `{mmproj_info['name']}` | `{mmproj_info['size_bytes']/(1<<30):.3f}` | `{mmproj_info['fingerprint']}` |")
 if base_info:
-    md.append(f"| 草稿/视觉源 (`--sections-from`) | `{base_info['name']}` | `{base_info['size_bytes']/(1<<30):.3f}` | `{base_info['fingerprint']}` |")
+    md.append(f"| 草稿源 (`--sections-from`) | `{base_info['name']}` | `{base_info['size_bytes']/(1<<30):.3f}` | `{base_info['fingerprint']}` |")
 md.append("")
 
 if pack_summary:

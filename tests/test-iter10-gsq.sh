@@ -166,33 +166,46 @@ if (work / "parity_results.tsv").exists() and (work / "parity_results.tsv").stat
 if (work / "bench_list.tsv").exists() and (work / "bench_list.tsv").stat().st_size > 0:
     lines.append("## 3. `basalt-bench` 严格无损吞吐与显存常驻槽位对比（`seed=42, rd=0.0`）")
     lines.append("")
-    lines.append("| 组别 | 显存热专家槽位 | 热缓存命中率 | 接受率 | `pp2048` | `pp16384` | `tg conv` (冷 / 热) | `tg struct` (冷 / 热) | `tg prose` (冷 / 热) |")
-    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| 组别 | 显存热专家槽位 | 热缓存命中率 | `pp2048` (均 / 热) | `pp16384` (均 / 热) | `tg conv` (冷 / 热 · acc% · dl) | `tg struct` (冷 / 热 · acc% · dl) | `tg prose` (冷 / 热 · acc% · dl) | Lossy |")
+    lines.append("| :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- | :---: |")
+    window_tables = []
     for row in (work / "bench_list.tsv").read_text(encoding="utf-8").splitlines():
         tag, label, jpath, ldir = row.split("\t")
         jp = Path(jpath)
         if not jp.exists() or jp.stat().st_size == 0:
             continue
         data = json.loads(jp.read_text(encoding="utf-8"))
-        runs = data.get("runs") or data.get("results") or (data if isinstance(data, list) else [])
-        by_name = {}
-        for r in runs:
-            k = r.get("name") or r.get("test") or ""
-            vals = r.get("samples_tps") or r.get("tps_samples") or ([r["tps"]] if "tps" in r else [])
-            by_name[k] = vals
+        lossy = data.get("lossy") or []
+        lossy_str = "`none`" if not lossy else f"`{','.join(lossy)}`"
+        s_map = {item["test"]: item for item in data.get("summary", [])}
+        res_by_test = {}
+        for r in data.get("results", []):
+            res_by_test.setdefault(r["test"], []).append(r)
 
         def fmt_pp(key):
-            for cand in (key, f"pp{key}", f"prompt_{key}"):
-                if cand in by_name and by_name[cand]:
-                    return f"{max(by_name[cand]):.1f}"
-            return "-"
+            it = s_map.get(key)
+            if not it:
+                return "—"
+            reps = res_by_test.get(key, [])
+            mean_v = it.get("tok_s_mean", 0.0)
+            warm_v = reps[-1].get("engine_tok_s") or reps[-1].get("tok_s") if reps else None
+            if warm_v and len(reps) > 1:
+                return f"**{mean_v:.0f}** / `{warm_v:.0f}`"
+            return f"**{mean_v:.0f}**"
 
         def fmt_tg(key):
-            for cand in (key, f"tg_{key}", f"tg {key}"):
-                if cand in by_name and by_name[cand]:
-                    vs = by_name[cand]
-                    return f"{vs[0]:.1f}" if len(vs) == 1 else f"{vs[0]:.1f} / **{vs[-1]:.1f}**"
-            return "-"
+            it = s_map.get(key)
+            if not it:
+                return "—"
+            reps = res_by_test.get(key, [])
+            acc = it.get("accept_pct_mean", 0.0)
+            dl = it.get("draft_len_mean", 0.0)
+            if len(reps) > 1:
+                c0 = reps[0].get("tok_s", 0.0)
+                w1 = reps[-1].get("tok_s", 0.0)
+                return f"{c0:.1f} / **{w1:.1f}** · {acc:.1f}% · {dl:.2f}"
+            mean_v = it.get("tok_s_mean", 0.0)
+            return f"**{mean_v:.1f}** · {acc:.1f}% · {dl:.2f}"
 
         log_blob = ""
         lp = Path(ldir)
@@ -206,22 +219,33 @@ if (work / "bench_list.tsv").exists() and (work / "bench_list.tsv").stat().st_si
 
         m_slots = re.search(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", log_blob)
         m_hits = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", log_blob)
-        m_acc = re.findall(r"drafts\s+accepted\s+(\d+)\s+of\s+(\d+)", log_blob)
-        slots_s = f"`{m_slots.group(1)}` ({m_slots.group(2)})" if m_slots else "-"
-        hit_s = f"{float(m_hits[-1]):.1f}%" if m_hits else "-"
-        if m_acc:
-            a_sum = sum(int(x[0]) for x in m_acc)
-            o_sum = sum(int(x[1]) for x in m_acc)
-            acc_s = f"{100.0 * a_sum / o_sum:.1f}%" if o_sum else "-"
-        else:
-            acc_s = "-"
+        slots_s = f"`{m_slots.group(1)}` ({m_slots.group(2)})" if m_slots else "—"
+        hit_s = f"{float(m_hits[-1]):.1f}%" if m_hits else "—"
 
         lines.append(
-            f"| {label} | {slots_s} | {hit_s} | {acc_s} | {fmt_pp('pp2048')} | {fmt_pp('pp16384')} | "
-            f"{fmt_tg('conv')} | {fmt_tg('struct')} | {fmt_tg('prose')} |"
+            f"| {label} | {slots_s} | {hit_s} | {fmt_pp('pp2048')} | {fmt_pp('pp16384')} | "
+            f"{fmt_tg('tg conv')} | {fmt_tg('tg struct')} | {fmt_tg('tg prose')} | {lossy_str} |"
         )
+        for tname in ("tg conv", "tg struct", "tg prose"):
+            reps = res_by_test.get(tname, [])
+            wr = reps[-1] if reps else {}
+            vbt = wr.get("verify_ms_by_t") or {}
+            if vbt:
+                window_tables.append((label, tname, wr.get("ms_per_window"), vbt))
     lines.append("")
-    lines.append("> 参考基线（`iter/v10` 已验证实测）：`UD-IQ4_XS`（`4,921` 槽）：`pp2048=4058`, `pp16384=5244`, `conv=215.8 / 226.4`, `struct=420.5 / 420.8`, `prose=187.9 / 188.5 tok/s`；`UD-Q5_K_XL`（`3,456` 槽）：`pp2048=2961`, `pp16384=5017`, `conv=163.9 / 167.6`, `struct=328.6 / 329.2`, `prose=145.6 / 146.7 tok/s`。")
+    if window_tables:
+        lines.append("### 单窗验证耗时按窗口宽度 `T` 分解（`verify_ms_by_t` 热态中位数）")
+        lines.append("")
+        lines.append("| 组别 | 场景 | 总均 `ms/win` | `T=1` | `T=2` | `T=3` | `T=4` | `T=6` | `T=8` |")
+        lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for label, tname, mspw, vbt in window_tables:
+            def g(k):
+                val = vbt.get(str(k))
+                return f"{val:.2f}" if val is not None else "—"
+            mspw_s = f"{mspw:.2f} ms" if mspw else "—"
+            lines.append(f"| {label} | `{tname}` | {mspw_s} | {g(1)} | {g(2)} | {g(3)} | {g(4)} | {g(6)} | {g(8)} |")
+        lines.append("")
+    lines.append("> 参考基线（`iter/v10` 已验证实测）：`UD-IQ4_XS`（`IQ4_NL` PLE, `4,921` 槽）：`pp2048=4049 (热 4058)`, `pp16384=5250 (热 5244)`, `conv=215.8 (热 226.4)`, `struct=420.5 (热 420.8)`, `prose=187.9 (热 188.5) tok/s`；`UD-Q5_K_XL`（`Q5_1` PLE, `3,456` 槽）：`pp2048=2956 (热 2961)`, `pp16384=5018 (热 5017)`, `conv=163.9 (热 167.6)`, `struct=328.6 (热 329.2)`, `prose=145.6 (热 146.7) tok/s`。")
     lines.append("")
 
 if (work / "http_results.jsonl").exists() and (work / "http_results.jsonl").stat().st_size > 0:
@@ -235,9 +259,14 @@ if (work / "http_results.jsonl").exists() and (work / "http_results.jsonl").stat
         r = json.loads(raw)
         acc_w = f"{r.get('accept_pct', '-')}% / {r.get('draft_len', '-')}" if "accept_pct" in r else "-"
         hit_v = f"{r['hit_pct']:.1f}%" if r.get("hit_pct") is not None else "-"
+        if r.get("reused_tokens", 0) > 0 and r.get("prompt_read_tokens", 0) <= 16:
+            pp_s = f"cached ({r.get('prefill_ms', 0)} ms)"
+        else:
+            pp_s = str(r.get("prefill_tps", "-"))
+        ttft_s = r.get("srv_ttft_s") if r.get("srv_ttft_s") is not None else r.get("ttft_s", "-")
         lines.append(
             f"| {r['label']} | `{r['temperature']}` | `{r.get('draft_head', '')}` | `{r.get('vram_slots', '')}` | "
-            f"{r.get('ttft_s', '-')} | {r.get('prefill_tps', '-')} | **{r.get('engine_tps', '-')}** | "
+            f"{ttft_s} | {pp_s} | **{r.get('engine_tps', '-')}** | "
             f"{r.get('wall_tps', '-')} | {acc_w} | {hit_v} | {r.get('mem_avail_gib', '-')} | "
             f"`{'PASS' if r.get('rare_ident_echoed') else 'CHECK'}` |"
         )
@@ -388,7 +417,8 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   run_gate "dec_moe_parity --nvfp4" "$DEC_MOE_BIN" --nvfp4
 
   if [[ -n "$GSQ_GGUF" && -f "$GSQ_GGUF" ]]; then
-    run_gate "dec_moe_parity <GSQ_GGUF> --bench" "$DEC_MOE_BIN" "$GSQ_GGUF" --bench
+    run_gate "dec_moe_parity <GSQ_GGUF> 0..39 (all 40 trunk layers)" "$DEC_MOE_BIN" "$GSQ_GGUF" "$(seq -s, 0 39)"
+    run_gate "dec_moe_parity <GSQ_GGUF> --bench (14 unique pairs)" "$DEC_MOE_BIN" "$GSQ_GGUF" --bench
   fi
 
   for pair in \
@@ -396,21 +426,30 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     "gdn_seg_split_parity:" \
     "dense_ops_parity:" \
     "dec_gdn_parity:--bench" \
+    "route_window_parity:" \
+    "q6k_head_parity:" \
+    "q80_vhead_parity:" \
     "native_grouped_parity:--glue" \
-    "iq_avx512_parity:" \
-    "moe_mmq_parity:" \
+    "qsa_dec_attn_parity:" \
+    "ple_q5_1_parity:" \
+    "iq_avx512_test:" \
+    "iq1_avx2_test:" \
+    "prefill_mmq_kq_test:" \
+    "prefill_mmq_iq1s_test:" \
     "conversation_cache_test:" \
     "qwen4exp_ple_io_test:" \
     "qwen4exp_pin_plan_test:"; do
     tname="${pair%%:*}"
     targ="${pair#*:}"
     tbin="$(find_test_bin "$tname")"
-    if [[ -n "$tbin" ]]; then
-      if [[ -n "$targ" ]]; then
-        run_gate "$tname $targ" "$tbin" "$targ"
-      else
-        run_gate "$tname" "$tbin"
-      fi
+    if [[ -z "$tbin" ]]; then
+      echo "ERROR: Required test binary '$tname' not found in $BUILD_DIR (rebuild with ./build-basalt.sh v10-gsq --testing)" >&2
+      exit 1
+    fi
+    if [[ -n "$targ" ]]; then
+      run_gate "$tname $targ" "$tbin" "$targ"
+    else
+      run_gate "$tname" "$tbin"
     fi
   done
 fi
@@ -647,28 +686,51 @@ m_srv = re.findall(
     r"(\d+)\s+generated\s+in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\),\s*drafts\s+accepted\s+(\d+)\s+of\s+(\d+)",
     new_log
 )
+m_done = re.findall(
+    r"\[server\]\s+s\d+\s+done\s+pp=(\d+)/(\d+)c(?:\s+([\d.]+)s(?:\s+([\d.]+)t/s)?)?\s+"
+    r"tg=(\d+)(?:\s+([\d.]+)t/s)?(?:\s+acc=(\d+)%)?(?:\s+dl=([\d.]+))?(?:\s+ttft=([\d.]+)s)?.*?\bend=(\S+)",
+    new_log
+)
 m_hit = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", new_log)
 m_head = re.search(r"basalt dflash2: draft head:\s*(.+)", full_head)
 m_slots = re.search(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", full_head)
 
 eng = {}
 if m_srv:
-    p_tot, p_reuse, p_read, p_ms, p_tps, gen_tok, dec_ms, dec_tps, acc, off = m_srv[-1]
-    gen_i, acc_i, off_i = int(gen_tok), int(acc), int(off)
-    wins = max(gen_i - acc_i, 1)
+    p_tot, p_reuse, p_read, p_ms, p_tps = m_srv[0][:5]
+    gen_sum = sum(int(x[5]) for x in m_srv)
+    dec_ms_sum = sum(int(x[6]) for x in m_srv)
+    acc_sum = sum(int(x[8]) for x in m_srv)
+    off_sum = sum(int(x[9]) for x in m_srv)
+    wins_sum = max(gen_sum - acc_sum, 1)
+    dec_tps_agg = round(1000.0 * gen_sum / dec_ms_sum, 1) if dec_ms_sum > 0 else float(m_srv[-1][7])
     eng = {
         "prompt_tokens": int(p_tot),
         "reused_tokens": int(p_reuse),
+        "prompt_read_tokens": int(p_read),
         "prefill_ms": int(p_ms),
         "prefill_tps": float(p_tps),
-        "gen_tokens": gen_i,
-        "decode_ms": int(dec_ms),
-        "engine_tps": float(dec_tps),
-        "accepted": acc_i,
-        "offered": off_i,
-        "accept_pct": round(100.0 * acc_i / off_i, 1) if off_i > 0 else 0.0,
-        "draft_len": round(off_i / wins, 2),
+        "gen_tokens": gen_sum,
+        "decode_ms": dec_ms_sum,
+        "engine_tps": dec_tps_agg,
+        "accepted": acc_sum,
+        "offered": off_sum,
+        "accept_pct": round(100.0 * acc_sum / off_sum, 1) if off_sum > 0 else 0.0,
+        "draft_len": round(gen_sum / wins_sum, 2),
     }
+
+srv_end = None
+srv_ttft_s = None
+if m_done:
+    d_pp, d_ppc, d_pps, d_pptps, d_tg, d_tgtps, d_acc, d_dl, d_ttft, d_end = m_done[-1]
+    srv_end = d_end
+    if d_ttft:
+        srv_ttft_s = round(float(d_ttft), 2)
+    if d_tgtps and not eng.get("engine_tps"):
+        eng["engine_tps"] = float(d_tgtps)
+    if d_acc and d_dl:
+        eng["srv_accept_pct"] = float(d_acc)
+        eng["srv_draft_len"] = float(d_dl)
 
 mem_avail_gib = 0.0
 try:
@@ -680,6 +742,11 @@ except OSError:
     pass
 
 comp_toks = usage.get("completion_tokens") or eng.get("gen_tokens") or 0
+if comp_toks <= 0 or not m_srv or srv_end == "error":
+    raise SystemExit(
+        f"Stage 3 HTTP failure for {label} (T={temp}): comp_toks={comp_toks}, "
+        f"m_srv={len(m_srv)}, srv_end={srv_end!r}. Check {srv_log} and {eng_log_path}"
+    )
 wall_dec_s = (t_end - t_first) if (t_first and t_end > t_first) else max(t_end - t_start, 1e-6)
 
 rec = {
@@ -688,6 +755,7 @@ rec = {
     "model_id": model_id,
     "temperature": temp,
     "ttft_s": round((t_first - t_start) if t_first else (t_end - t_start), 2),
+    "srv_ttft_s": srv_ttft_s,
     "wall_tps": round(comp_toks / wall_dec_s, 1) if comp_toks else 0.0,
     "rare_ident_echoed": sampled_rare_hit,
     "hit_pct": float(m_hit[-1]) if m_hit else None,
@@ -765,6 +833,8 @@ with open("/proc/meminfo") as mf:
 
 with open(out_p, "w", encoding="utf-8") as f:
     json.dump({"passed": ta > 32 and tb > 32, "wall_s": wall, "tok_a": ta, "tok_b": tb, "mem_avail_gib": mem_avail}, f, indent=2)
+if not (ta > 32 and tb > 32):
+    raise SystemExit(f"Stage 3 gsq-dual check FAILED: tok_a={ta}, tok_b={tb}")
 PYEOF
 
   pkill -TERM -P "$ACTIVE_SRV_PID" 2>/dev/null || true
