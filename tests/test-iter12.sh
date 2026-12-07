@@ -129,9 +129,12 @@ lines = [
     "",
     f"- **Timestamp**: `{meta.get('timestamp', 'unknown')}` · **Runner**: `{runner}` · **Seed**: `{meta.get('seed', 42)}`",
     f"- **Basalt-Ada**: `{meta.get('engine_branch', '?')}@{meta.get('engine_sha', '?')}` · **Scripts**: `{meta.get('scripts_branch', '?')}@{meta.get('scripts_sha', '?')}`",
-    f"- **Build Dir**: `{meta.get('build_dir', 'build-v12')}` · **Production Defaults**: `relaxed-drafting = 0.0` (strictly lossless), `vision = \"off\"`",
+    f"- **GPU / System**: `{meta.get('gpu_csv', 'unknown')}` · Free VRAM `{meta.get('free_mib', '?')} MiB` · `{meta.get('uname', '')}` · `ulimit -l = {meta.get('ulimit_l', '?')}`",
+    f"- **Build Dir**: `{meta.get('build_dir', 'build-v12')}` · **Work Dir**: `{src}` · **Production Defaults**: `relaxed-drafting = 0.0` (strictly lossless), `vision = \"off\"`",
     "",
 ]
+
+import re
 
 # Stage 0 & Stage 1 Gates
 gates_tsv = src / "gates.tsv"
@@ -146,8 +149,62 @@ if gates_tsv.exists():
     ])
     for r in rows:
         name, st, dur, note = (r + ["", "", "", ""])[:4]
-        lines.append(f"| `{name}` | **{st}** | {dur} | {note} |")
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name)
+        log_f = src / f"gate_{safe}.log"
+        if st == "PASS" and log_f.exists():
+            tail_lines = [ln.strip() for ln in log_f.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            if tail_lines:
+                note = tail_lines[-1][:120].replace("|", "/")
+        lines.append(f"| `{name}` | **{st}** | {dur} | `{note}` |")
     lines.append("")
+
+    hc8_log = next(src.glob("gate_hc8_parity*"), None)
+    if hc8_log and hc8_log.exists():
+        htxt = hc8_log.read_text(encoding="utf-8", errors="replace")
+        m_hc8 = re.findall(
+            r"read 2048x256 T (\d+): cold ([\d.]+) us.*?warm ([\d.]+) us \| "
+            r"cold\+q8 sep ([\d.]+) vs fused ([\d.]+) \(([+-]?[\d.]+) us\) \| "
+            r"warm\+q8 sep ([\d.]+) vs fused ([\d.]+) \(([+-]?[\d.]+) us\)",
+            htxt,
+        )
+        m_par = [ln.strip() for ln in htxt.splitlines() if "inline q8_1" in ln]
+        if m_par or m_hc8:
+            lines.append("### `hc8_parity --bench` (Half-0 FTZ & Half-1 IEEE `q8_1` Inline Quantization)")
+            lines.append("")
+            for ln in m_par:
+                lines.append(f"- `{ln}`")
+            if m_hc8:
+                lines.extend([
+                    "",
+                    "| `T` | `hc8_gr` Cold L2 (us) | `hc8_gr` Warm L2 (us) | Cold `sep` vs `fused` (us) | Cold Delta | Warm `sep` vs `fused` (us) | Warm Delta |",
+                    "| :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                ])
+                for t, c_gr, w_gr, c_sep, c_fus, c_d, w_sep, w_fus, w_d in m_hc8:
+                    lines.append(f"| `T={t}` | {c_gr} | {w_gr} | {c_sep} vs **{c_fus}** | `{c_d} us` | {w_sep} vs **{w_fus}** | `{w_d} us` |")
+            lines.append("")
+
+    gguf_bench_log = next(src.glob("gate_dec_moe_parity*GSQ_GGUF*bench*"), None)
+    if gguf_bench_log and gguf_bench_log.exists():
+        gtxt = gguf_bench_log.read_text(encoding="utf-8", errors="replace")
+        m_layers = re.findall(
+            r"(layer\s+(\d+):\s+gate/up type (\d+),\s+down type (\d+).*?)(?=\nlayer\s+\d+:|\ndec_moe_parity:|\Z)",
+            gtxt,
+            re.S,
+        )
+        if m_layers:
+            lines.extend([
+                "### `dec_moe_parity <GSQ_GGUF> --bench` (32-row `sub8` Down + `IQ3_S` Shared LUT + `glue`)",
+                "",
+                "| Layer | Types (`GU/Down`) | `T=3` `route+grouped` vs `glue` (landed) | `T=8` `route+grouped` vs `glue` (landed) |",
+                "| :---: | :---: | :--- | :--- |",
+            ])
+            for sec, lno, tgu, tdn in m_layers:
+                m_t3 = re.search(r"bench:\s+T=3 route \+ grouped\s+([\d.]+)\s+us,\s+glue\s+([\d.]+)\s+us,\s+glue with landed words\s+([\d.]+)\s+us\s+\(([^)]+)\)", sec)
+                m_t8 = re.search(r"bench:\s+T=8 route \+ grouped\s+([\d.]+)\s+us,\s+glue\s+([\d.]+)\s+us,\s+glue with landed words\s+([\d.]+)\s+us\s+\(([^)]+)\)", sec)
+                t3_s = f"{m_t3.group(1)} vs **{m_t3.group(2)}** ({m_t3.group(3)} us · {m_t3.group(4)})" if m_t3 else "—"
+                t8_s = f"{m_t8.group(1)} vs **{m_t8.group(2)}** ({m_t8.group(3)} us · {m_t8.group(4)})" if m_t8 else "—"
+                lines.append(f"| L{lno} | `{tgu}/{tdn}` | {t3_s} | {t8_s} |")
+            lines.append("")
 
 # Stage 2 basalt-bench
 bench_tsv = src / "bench_list.tsv"
@@ -155,53 +212,96 @@ if bench_tsv.exists() and bench_tsv.read_text(encoding="utf-8").strip():
     lines.extend([
         "## 2. Stage 2 Seeded `basalt-bench` & ABBA Ablations (`seed=42, rd=0.0`)",
         "",
-        "| Run Label | `pp2048` (tok/s) | `pp16384` (tok/s) | `tg conv` (tok/s · acc · dl) | `tg struct` (tok/s · acc · dl) | `tg prose` (tok/s · acc · dl) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: |",
+        "| Run Label | VRAM Slots | Hit Rate | `pp2048` (mean / warm) | `pp16384` (mean / warm) | `tg conv` (cold / warm · acc · dl) | `tg struct` (cold / warm · acc · dl) | `tg prose` (cold / warm · acc · dl) | Lossy |",
+        "| :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- | :---: |",
     ])
+    window_tables = []
     for raw in bench_tsv.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
-        tag, label, jpath = raw.split("\t")[:3]
+        parts = raw.split("\t")
+        tag, label, jpath = parts[:3]
+        ldir = parts[3] if len(parts) > 3 else ""
         jp = pathlib.Path(jpath)
-        if not jp.exists():
+        if not jp.exists() or jp.stat().st_size == 0:
             continue
         try:
             data = json.loads(jp.read_text(encoding="utf-8"))
         except Exception:
             continue
-        runs = data if isinstance(data, list) else (data.get("results") or data.get("benchmarks") or [])
-        by_name = {}
-        for item in runs:
-            nm = str(item.get("name") or item.get("test") or item.get("prompt") or "")
-            by_name[nm] = item
+        lossy = data.get("lossy") or []
+        lossy_str = "`none`" if not lossy else f"`{','.join(lossy)}`"
+        s_map = {item["test"]: item for item in data.get("summary", [])}
+        res_by_test = {}
+        for item in data.get("results", []):
+            res_by_test.setdefault(item["test"], []).append(item)
 
         def fmt_pp(key: str) -> str:
-            for k, v in by_name.items():
-                if key in k:
-                    tps = v.get("tps") or v.get("tok_per_s") or v.get("tokens_per_sec")
-                    if isinstance(tps, (int, float)):
-                        return f"{tps:,.1f}"
-            return "—"
+            it = s_map.get(key)
+            if not it:
+                return "—"
+            reps = res_by_test.get(key, [])
+            mean_v = it.get("tok_s_mean", 0.0)
+            warm_v = reps[-1].get("engine_tok_s") or reps[-1].get("tok_s") if reps else None
+            if warm_v and len(reps) > 1:
+                return f"**{mean_v:,.0f}** / `{warm_v:,.0f}`"
+            return f"**{mean_v:,.0f}**"
 
         def fmt_tg(key: str) -> str:
-            for k, v in by_name.items():
-                if key in k:
-                    tps = v.get("tps") or v.get("tok_per_s") or v.get("tokens_per_sec")
-                    acc = v.get("accept_rate") or v.get("acc")
-                    dl = v.get("draft_len") or v.get("dl")
-                    if isinstance(tps, (int, float)):
-                        extra = []
-                        if isinstance(acc, (int, float)):
-                            extra.append(f"{acc*100 if acc <= 1.0 else acc:.1f}%")
-                        if isinstance(dl, (int, float)):
-                            extra.append(f"dl={dl:.2f}")
-                        return f"**{tps:.1f}**" + (f" ({' · '.join(extra)})" if extra else "")
-            return "—"
+            it = s_map.get(key)
+            if not it:
+                return "—"
+            reps = res_by_test.get(key, [])
+            acc = it.get("accept_pct_mean", 0.0)
+            dl = it.get("draft_len_mean", 0.0)
+            if len(reps) > 1:
+                c0 = reps[0].get("tok_s", 0.0)
+                w1 = reps[-1].get("tok_s", 0.0)
+                return f"{c0:.1f} / **{w1:.1f}** · {acc:.1f}% · dl={dl:.2f}"
+            mean_v = it.get("tok_s_mean", 0.0)
+            return f"**{mean_v:.1f}** · {acc:.1f}% · dl={dl:.2f}"
+
+        log_blob = ""
+        if ldir:
+            lp = pathlib.Path(ldir)
+            if lp.is_dir():
+                for lf in sorted(lp.glob("*")):
+                    if lf.is_file():
+                        log_blob += lf.read_text(encoding="utf-8", errors="replace") + "\n"
+        sl_p = src / f"{tag}.stderr.log"
+        if sl_p.exists():
+            log_blob += sl_p.read_text(encoding="utf-8", errors="replace")
+
+        m_slots = re.search(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", log_blob)
+        m_hits = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", log_blob)
+        slots_s = f"`{m_slots.group(1)}` ({m_slots.group(2)})" if m_slots else "—"
+        hit_s = f"{float(m_hits[-1]):.1f}%" if m_hits else "—"
 
         lines.append(
-            f"| {label} | {fmt_pp('2048')} | {fmt_pp('16384')} | {fmt_tg('conv')} | {fmt_tg('struct')} | {fmt_tg('prose')} |"
+            f"| {label} | {slots_s} | {hit_s} | {fmt_pp('pp2048')} | {fmt_pp('pp16384')} | "
+            f"{fmt_tg('tg conv')} | {fmt_tg('tg struct')} | {fmt_tg('tg prose')} | {lossy_str} |"
         )
+        for tname in ("tg conv", "tg struct", "tg prose"):
+            reps = res_by_test.get(tname, [])
+            wr = reps[-1] if reps else {}
+            vbt = wr.get("verify_ms_by_t") or {}
+            if vbt:
+                window_tables.append((label, tname, wr.get("ms_per_window"), vbt))
     lines.append("")
+    if window_tables:
+        lines.extend([
+            "### Stage 2 Per-Width Verify Latency Breakdown (`verify_ms_by_t`, warm median)",
+            "",
+            "| Run Label | Test | Mean `ms/win` | `T=1` | `T=2` | `T=3` | `T=4` | `T=6` | `T=8` |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for label, tname, mspw, vbt in window_tables:
+            def gv(k: int) -> str:
+                val = vbt.get(str(k))
+                return f"{val:.2f}" if val is not None else "—"
+            mspw_s = f"{mspw:.2f} ms" if mspw else "—"
+            lines.append(f"| {label} | `{tname}` | {mspw_s} | {gv(1)} | {gv(2)} | {gv(3)} | {gv(4)} | {gv(6)} | {gv(8)} |")
+        lines.append("")
 
 # Stage 3 HTTP ~13.8K <think> + C++20
 http_jl = src / "http_results.jsonl"
@@ -209,22 +309,28 @@ if http_jl.exists() and http_jl.read_text(encoding="utf-8").strip():
     lines.extend([
         "## 3. Stage 3 Open-Ended `~13.8K <think> + C++20` Decode & `dl = 2.5` Window Budget",
         "",
-        "| Configuration | Temp | Prompt / Output | TTFT (s) | Decode `tok/s` | `server_dl` | Window `ms/win` | Norm `@ dl=2.5` (`tok/s`) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Configuration | Temp | Prompt / Out | TTFT (s) | Prefill | Engine `tok/s` | Client `tok/s` | `acc% / dl` | `ms/win` | Norm `@ dl=2.5` | Hit% | Rare ID |",
+        "| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :---: |",
     ])
     for raw in http_jl.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
         r = json.loads(raw)
         tps = r.get("server_decode_tps") or r.get("client_decode_tps") or 0.0
+        ctps = r.get("client_decode_tps") or 0.0
         dl = r.get("server_dl") or 0.0
         ms_win = (1000.0 * dl / tps) if (tps > 0 and dl > 0) else 0.0
         norm25 = (2500.0 / ms_win) if ms_win > 0 else 0.0
+        acc_s = f"{r['accept_pct']:.1f}%" if r.get("accept_pct") is not None else "—"
+        dl_s = f"{dl:.2f}" if dl > 0 else "—"
+        hit_s = f"{r['hit_pct']:.1f}%" if r.get("hit_pct") is not None else "—"
+        pp_s = r.get("prefill_str") or "—"
+        rare_s = "`PASS`" if r.get("rare_ident_echoed") else "`CHECK`"
         lines.append(
             f"| {r['label']} | `{r['temp']}` | `{r['prompt_tokens']} / {r['completion_tokens']}` | "
-            f"{r['ttft_s']:.2f} | **{tps:.1f}** | {dl:.2f} | "
+            f"{r['ttft_s']:.2f} | {pp_s} | **{tps:.1f}** | {ctps:.1f} | {acc_s} / {dl_s} | "
             f"{f'{ms_win:.2f}' if ms_win > 0 else '—'} | "
-            f"{f'**{norm25:.1f}**' if norm25 > 0 else '—'} |"
+            f"{f'**{norm25:.1f}**' if norm25 > 0 else '—'} | {hit_s} | {rare_s} |"
         )
     lines.append("")
 
@@ -234,15 +340,41 @@ if dual_jl.exists() and dual_jl.read_text(encoding="utf-8").strip():
     lines.extend([
         "## 4. Dual-Slot (`parallel=2`) Concurrency Check",
         "",
-        "| Mode | Aggregate `tok/s` | Slot-0 `tok/s` | Slot-1 `tok/s` | Total Completion Tokens |",
-        "| :--- | :---: | :---: | :---: | :---: |",
+        "| Mode | Init Slots | Wall (s) | Aggregate `tok/s` | Slot-0 `tok/s` | Slot-1 `tok/s` | Total Tokens | Hit% |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | :---: | ---: |",
     ])
     for raw in dual_jl.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
         r = json.loads(raw)
+        hit_s = f"{r['hit_pct']:.1f}%" if r.get("hit_pct") is not None else "—"
         lines.append(
-            f"| `{r['mode']}` | **{r['agg_tps']:.1f}** | {r['slot0_tps']:.1f} | {r['slot1_tps']:.1f} | {r['total_tokens']} |"
+            f"| `{r['mode']}` | `{r.get('init_slots', '—')}` | {r.get('wall_s', 0.0):.2f} | "
+            f"**{r['agg_tps']:.1f}** | {r['slot0_tps']:.1f} | {r['slot1_tps']:.1f} | {r['total_tokens']} | {hit_s} |"
+        )
+    lines.append("")
+
+# Long-context smoke check results
+longctx_jl = src / "longctx_v12.jsonl"
+if longctx_jl.exists() and longctx_jl.read_text(encoding="utf-8").strip():
+    lines.extend([
+        "## 5. Long-Context (`64K -> 192K`) 3-Needle Regression Check (`build-v12`)",
+        "",
+        "| Mode | Prompt Tokens | Reused / Read | Live Slots (`init -> live`) | Prefill (`tok/s`) | TTFT (s) | Engine Decode (`tok/s`) | `acc% / dl` | Hit% | 3-Needle | Free RAM (GiB) |",
+        "| :--- | ---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: | :---: | ---: |",
+    ])
+    for raw in longctx_jl.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        r = json.loads(raw)
+        acc_w = f"{r.get('accept_pct', '-')}% / {r.get('draft_len', '-')}" if "accept_pct" in r else "—"
+        hit_s = f"{r['hit_pct']:.1f}%" if r.get("hit_pct") is not None else "—"
+        needles = f"{r.get('needles_hit', r.get('needles_found', 0))}/{r.get('needles_total', 3)}"
+        slots_s = f"`{r.get('init_slots', '?')} -> {r.get('live_slots', '?')}`"
+        lines.append(
+            f"| `{r.get('mode', 'gsq')}` | `{r.get('prompt_tokens', 0)}` | `{r.get('reused_tokens', 0)} / {r.get('prompt_read_tokens', 0)}` | "
+            f"{slots_s} | {r.get('prefill_tps', '-')} | {r.get('srv_ttft_s', r.get('ttft_s', '-'))} | "
+            f"**{r.get('engine_tps', '-')}** | {acc_w} | {hit_s} | **{needles}** | {r.get('mem_avail_gib', '-')} |"
         )
     lines.append("")
 
@@ -283,6 +415,11 @@ ENGINE_SHA="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo
 SCRIPTS_BR="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)"
 SCRIPTS_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 
+GPU_CSV="$(nvidia-smi --query-gpu=name,driver_version,memory.total,clocks.max.memory,power.limit --format=csv,noheader 2>/dev/null | head -n 1 || echo unknown)"
+FREE_MIB_INIT="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d ' ' || echo unknown)"
+UNAME_S="$(uname -srm 2>/dev/null || echo unknown)"
+ULIMIT_L="$(ulimit -l 2>/dev/null || echo unknown)"
+
 cat > "$WORK_DIR/meta.json" <<EOF
 {
   "timestamp": "$(date -Is)",
@@ -292,7 +429,11 @@ cat > "$WORK_DIR/meta.json" <<EOF
   "engine_sha": "$ENGINE_SHA",
   "scripts_branch": "$SCRIPTS_BR",
   "scripts_sha": "$SCRIPTS_SHA",
-  "build_dir": "$BUILD_DIR"
+  "build_dir": "$BUILD_DIR",
+  "gpu_csv": "$GPU_CSV",
+  "free_mib": "$FREE_MIB_INIT",
+  "uname": "$UNAME_S",
+  "ulimit_l": "$ULIMIT_L"
 }
 EOF
 
@@ -606,7 +747,20 @@ prompt = (
     "allocations on the hot path. Think step by step in English first, then provide complete C++20 code."
 )
 
-srv_before = os.path.getsize(srv_log) if os.path.exists(srv_log) else 0
+eng_log_path = ""
+srv_before = 0
+eng_before = 0
+try:
+    with open(srv_log, "r", encoding="utf-8", errors="replace") as sf:
+        stxt = sf.read()
+        srv_before = len(stxt.encode("utf-8"))
+        m_el = re.search(r"\[server\] engine log:\s*(\S+)", stxt)
+        if m_el and os.path.exists(m_el.group(1)):
+            eng_log_path = m_el.group(1)
+            eng_before = os.path.getsize(eng_log_path)
+except OSError:
+    pass
+
 payload = json.dumps({
     "model": model_id,
     "messages": [{"role": "user", "content": prompt}],
@@ -628,6 +782,8 @@ req = urllib.request.Request(
 t0 = time.perf_counter()
 t_first = None
 usage = {}
+full_reasoning = []
+full_content = []
 with urllib.request.urlopen(req, timeout=600) as resp:
     for raw in resp:
         line = raw.decode("utf-8", errors="replace").strip()
@@ -642,23 +798,95 @@ with urllib.request.urlopen(req, timeout=600) as resp:
         ch = obj.get("choices") or []
         if ch:
             delta = ch[0].get("delta") or {}
-            if (delta.get("reasoning_content") or delta.get("reasoning") or delta.get("content")) and t_first is None:
+            rc = delta.get("reasoning_content") or delta.get("reasoning") or ""
+            cc = delta.get("content") or ""
+            if (rc or cc) and t_first is None:
                 t_first = time.perf_counter()
+            if rc:
+                full_reasoning.append(rc)
+            if cc:
+                full_content.append(cc)
 t1 = time.perf_counter()
-time.sleep(0.3)
+time.sleep(0.5)
+
+rare_echo = ("BasaltSm89VerifyRouterWindowState" in "".join(full_reasoning)) or ("BasaltSm89VerifyRouterWindowState" in "".join(full_content))
+
+if not eng_log_path and os.path.exists(srv_log):
+    try:
+        with open(srv_log, "r", encoding="utf-8", errors="replace") as sf:
+            m_el = re.search(r"\[server\] engine log:\s*(\S+)", sf.read())
+            if m_el and os.path.exists(m_el.group(1)):
+                eng_log_path = m_el.group(1)
+    except OSError:
+        pass
+
+new_log = ""
+full_head = ""
+for lpath, off in ((eng_log_path, eng_before), (srv_log, srv_before)):
+    if not lpath or not os.path.exists(lpath):
+        continue
+    try:
+        with open(lpath, "rb") as lf:
+            full_head += lf.read(max(off, 524288)).decode("utf-8", errors="replace") + "\n"
+            lf.seek(off)
+            new_log += lf.read().decode("utf-8", errors="replace") + "\n"
+    except OSError:
+        pass
 
 srv_tps = 0.0
 srv_dl = 0.0
-if os.path.exists(srv_log):
-    with open(srv_log, "rb") as sf:
-        sf.seek(srv_before)
-        chunk = sf.read().decode("utf-8", errors="replace")
-    m_tps = re.findall(r"decode\s+([0-9]+(?:\.[0-9]+)?)\s*tok/s", chunk)
-    if m_tps:
-        srv_tps = float(m_tps[-1])
-    m_dl = re.findall(r"\bdl[=:\s]+([0-9]+(?:\.[0-9]+)?)", chunk)
-    if m_dl:
-        srv_dl = float(m_dl[-1])
+acc_pct = None
+hit_pct = None
+prefill_str = "—"
+vram_slots = ""
+draft_head = ""
+
+m_slots = re.search(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", full_head)
+if m_slots:
+    vram_slots = f"{m_slots.group(1)} ({m_slots.group(2)})"
+m_head = re.search(r"basalt dflash2: draft head:\s*(.+)", full_head)
+if m_head:
+    draft_head = m_head.group(1).strip()
+
+m_srv = re.findall(
+    r"prompt\s+(\d+)\s+tokens\s*=\s*(\d+)\s+reused\s*\+\s*(\d+)\s+read\s+in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\),\s*"
+    r"(\d+)\s+generated\s+in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\),\s*drafts\s+accepted\s+(\d+)\s+of\s+(\d+)",
+    new_log,
+)
+if m_srv:
+    p_tot, p_reuse, p_read, p_ms, p_tps = m_srv[0][:5]
+    gen_sum = sum(int(x[5]) for x in m_srv)
+    dec_ms_sum = sum(int(x[6]) for x in m_srv)
+    acc_sum = sum(int(x[8]) for x in m_srv)
+    off_sum = sum(int(x[9]) for x in m_srv)
+    wins_sum = max(gen_sum - acc_sum, 1)
+    srv_tps = round(1000.0 * gen_sum / dec_ms_sum, 1) if dec_ms_sum > 0 else float(m_srv[-1][7])
+    srv_dl = round(gen_sum / wins_sum, 2)
+    acc_pct = round(100.0 * acc_sum / off_sum, 1) if off_sum > 0 else 0.0
+    if int(p_reuse) > 0 and int(p_read) <= 16:
+        prefill_str = f"cached ({p_ms} ms)"
+    else:
+        prefill_str = f"{float(p_tps):,.1f}"
+
+m_done = re.findall(
+    r"\[server\]\s+s\d+\s+done\s+pp=(\d+)/(\d+)c(?:\s+([\d.]+)s(?:\s+([\d.]+)t/s)?)?\s+"
+    r"tg=(\d+)(?:\s+([\d.]+)t/s)?(?:\s+acc=(\d+)%)?(?:\s+dl=([\d.]+))?(?:\s+ttft=([\d.]+)s)?.*?(?:hit=([\d.]+)%)?",
+    new_log,
+)
+if m_done:
+    d_last = m_done[-1]
+    if srv_tps == 0.0 and d_last[5]:
+        srv_tps = float(d_last[5])
+    if acc_pct is None and d_last[6]:
+        acc_pct = float(d_last[6])
+    if srv_dl == 0.0 and d_last[7]:
+        srv_dl = float(d_last[7])
+    if d_last[9]:
+        hit_pct = float(d_last[9])
+
+m_hit = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", new_log)
+if m_hit:
+    hit_pct = float(m_hit[-1])
 
 comp_n = int(usage.get("completion_tokens") or 0)
 prompt_n = int(usage.get("prompt_tokens") or 0)
@@ -672,9 +900,15 @@ print(json.dumps({
     "prompt_tokens": prompt_n,
     "completion_tokens": comp_n,
     "ttft_s": (t_first - t0) if t_first is not None else (t1 - t0),
+    "prefill_str": prefill_str,
     "client_decode_tps": client_tps,
     "server_decode_tps": srv_tps,
     "server_dl": srv_dl,
+    "accept_pct": acc_pct,
+    "hit_pct": hit_pct,
+    "vram_slots": vram_slots,
+    "draft_head": draft_head,
+    "rare_ident_echoed": rare_echo,
 }))
 PYEOF
   done
@@ -695,10 +929,10 @@ run_dual_mode() {
   ACTIVE_SRV_PID=$!
   wait_http_ready "$TEST_PORT" "$srv_log"
 
-  "$PY" - "$TEST_PORT" "$SEED" "$mode" >> "$DUAL_JSONL" <<'PYEOF'
-import concurrent.futures, json, sys, time, urllib.request
+  "$PY" - "$TEST_PORT" "$SEED" "$mode" "$srv_log" >> "$DUAL_JSONL" <<'PYEOF'
+import concurrent.futures, json, os, re, sys, time, urllib.request
 
-port, seed, mode = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+port, seed, mode, srv_log = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
 with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as r:
     model_id = json.loads(r.read().decode("utf-8"))["data"][0]["id"]
 
@@ -733,12 +967,29 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
     futs = [ex.submit(one_call, 0), ex.submit(one_call, 1)]
     (n0, tps0), (n1, tps1) = [f.result() for f in futs]
 dt_all = max(1e-6, time.perf_counter() - t_all)
+time.sleep(0.5)
+
+blob = ""
+if os.path.exists(srv_log):
+    txt = open(srv_log, "r", encoding="utf-8", errors="replace").read()
+    blob += txt + "\n"
+    m_el = re.search(r"\[server\] engine log:\s*(\S+)", txt)
+    if m_el and os.path.exists(m_el.group(1)):
+        blob += open(m_el.group(1), "r", encoding="utf-8", errors="replace").read() + "\n"
+m_slots = re.search(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", blob)
+m_hits = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", blob)
+init_slots = f"{m_slots.group(1)} ({m_slots.group(2)})" if m_slots else "—"
+hit_pct = float(m_hits[-1]) if m_hits else None
+
 print(json.dumps({
     "mode": mode,
+    "init_slots": init_slots,
+    "wall_s": dt_all,
     "total_tokens": n0 + n1,
     "agg_tps": (n0 + n1) / dt_all,
     "slot0_tps": tps0,
     "slot1_tps": tps1,
+    "hit_pct": hit_pct,
 }))
 PYEOF
 
@@ -779,17 +1030,21 @@ fi
 if [[ "$WITH_LONGCTX" -eq 1 && -f "$GSQ_PACK" ]]; then
   echo "[Stage 4] Running 64K->192K long-context 3-needle regression check on build-v12..."
   setsid env BASALT_MODEL="$GSQ_PACK" "$ROOT/run-qwen4.sh" --build v12 gsq \
-    --port "$TEST_PORT" --request-lines --idle-sleep 0 \
+    --port "$TEST_PORT" --request-lines --idle-sleep 0 --conversation-cache-disk-mib 0 \
     > "$WORK_DIR/longctx_srv.log" 2>&1 &
   ACTIVE_SRV_PID=$!
   wait_http_ready "$TEST_PORT" "$WORK_DIR/longctx_srv.log"
   "$PY" "$ROOT/tests/bench-longctx.py" \
-    --url "http://127.0.0.1:${TEST_PORT}" \
+    --port "$TEST_PORT" \
+    --srv-log "$WORK_DIR/longctx_srv.log" \
+    --phase "v12" \
+    --mode "gsq" \
+    --label "GSQ-RCO-IQ3_XXS (v12 256K int8)" \
+    --expected-alias "qwen4-35b-a3b-gsq-rco-iq3_xxs" \
     --depths "65536,196608" \
     --seed "$SEED" \
     --max-tokens 384 \
-    --server-log "$WORK_DIR/longctx_srv.log" \
-    --out "$WORK_DIR/longctx_v12.json"
+    --out-jsonl "$WORK_DIR/longctx_v12.jsonl"
   stop_active_server
 fi
 

@@ -53,11 +53,13 @@ def pass_at_k(n: int, c: int, k: int) -> float:
 
 
 def extract_cpp_code(text: str) -> str:
-    """Extract C++ code from Markdown fenced blocks (preferring ```cpp / ```c++)."""
-    blocks = re.findall(r"```(?:cpp|c\+\+|cc|cxx)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    """Extract C++ code from Markdown fenced blocks (preferring ```cpp / ```c++), handling 3-4 backticks and unclosed fences."""
+    blocks = re.findall(r"`{3,4}(?:cpp|c\+\+|cc|cxx)?[^\n]*\n(.*?)`{3,4}", text, flags=re.DOTALL | re.IGNORECASE)
     if blocks:
-        # Pick the block that defines the target symbol or the longest substantive block
         return max(blocks, key=lambda b: len(b.strip())).strip()
+    m_open = re.search(r"`{3,4}(?:cpp|c\+\+|cc|cxx)?[^\n]*\n(.*)", text, flags=re.DOTALL | re.IGNORECASE)
+    if m_open:
+        return m_open.group(1).strip()
     return text.strip()
 
 
@@ -942,7 +944,10 @@ def compile_and_test_cpp(gxx: str, candidate_code: str, harness: str, timeout_s:
         except subprocess.TimeoutExpired:
             return False, False, "compile timeout"
         if comp.returncode != 0:
-            return False, False, (comp.stderr or comp.stdout).strip()[:400]
+            raw_err = (comp.stderr or comp.stdout).strip()
+            err_lines = [ln for ln in raw_err.splitlines() if "error:" in ln or "fatal error:" in ln]
+            concise = err_lines[0] if err_lines else raw_err
+            return False, False, concise[:400]
         try:
             bin_p.chmod(0o755)
             run = subprocess.run(
@@ -1134,21 +1139,75 @@ def validate_tool_call_response(tool_calls: List[Dict[str, Any]], case: Dict[str
     return True, f"valid ({fn}: {args})"
 
 
-def parse_server_metrics(srv_log: Path, offset: int) -> Dict[str, float]:
-    out: Dict[str, float] = {}
+def find_engine_log(srv_log: Path) -> Optional[Path]:
     if not srv_log.exists():
-        return out
-    data = srv_log.read_bytes()[offset:].decode("utf-8", errors="replace")
-    # Match `[request] ... decode 238.4 tok/s ... dl 2.48` or `dl=2.48`
-    m_tps = re.findall(r"decode\s+([0-9]+(?:\.[0-9]+)?)\s*tok/s", data)
-    if m_tps:
-        out["server_decode_tps"] = float(m_tps[-1])
-    m_dl = re.findall(r"\bdl[=:\s]+([0-9]+(?:\.[0-9]+)?)", data)
-    if m_dl:
-        out["server_dl"] = float(m_dl[-1])
-    m_rk = re.findall(r"relaxed[_\-\s]*kept[=:\s]+([0-9]+)", data)
+        return None
+    try:
+        txt = srv_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = re.search(r"\[server\] engine log:\s*(\S+)", txt)
+    if m:
+        p = Path(m.group(1))
+        if p.exists():
+            return p
+    return None
+
+
+def parse_server_metrics(
+    srv_log: Path,
+    offset: int,
+    eng_log: Optional[Path] = None,
+    eng_offset: int = 0,
+) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    time.sleep(0.15)
+    srv_data = ""
+    if srv_log.exists():
+        try:
+            srv_data = srv_log.read_bytes()[offset:].decode("utf-8", errors="replace")
+        except OSError:
+            pass
+    eng_data = ""
+    if eng_log and eng_log.exists():
+        try:
+            eng_data = eng_log.read_bytes()[eng_offset:].decode("utf-8", errors="replace")
+        except OSError:
+            pass
+    combined = eng_data + "\n" + srv_data
+
+    # Exact engine line: `prompt ... tokens = ... , 1024 generated in 4120 ms (248.5 tok/s), drafts accepted 610 of 1023`
+    m_eng = re.findall(
+        r"(\d+)\s+generated\s+in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\),\s*drafts\s+accepted\s+(\d+)\s+of\s+(\d+)",
+        combined,
+    )
+    if m_eng:
+        gen_sum = sum(int(x[0]) for x in m_eng)
+        ms_sum = sum(int(x[1]) for x in m_eng)
+        acc_sum = sum(int(x[3]) for x in m_eng)
+        wins = max(gen_sum - acc_sum, 1)
+        out["server_decode_tps"] = (1000.0 * gen_sum / ms_sum) if ms_sum > 0 else float(m_eng[-1][2])
+        out["server_dl"] = gen_sum / wins
+        out["draft_accepted"] = float(acc_sum)
+
+    # Server request-lines summary: `[server] s0 done  pp=... tg=1024 248.5t/s acc=60% dl=2.5 ...`
+    m_done = re.findall(
+        r"\[server\]\s+s\d+\s+done\s+pp=\d+/\d+c(?:\s+[\d.]+s(?:\s+[\d.]+t/s)?)?\s+"
+        r"tg=(\d+)(?:\s+([\d.]+)t/s)?(?:\s+acc=(\d+)%)?(?:\s+dl=([\d.]+))?",
+        srv_data,
+    )
+    if m_done:
+        last = m_done[-1]
+        if "server_decode_tps" not in out and last[1]:
+            out["server_decode_tps"] = float(last[1])
+        if "server_dl" not in out and last[3]:
+            out["server_dl"] = float(last[3])
+
+    # Engine relaxed-drafting line: `relaxed drafting 0.35: 84 of the 610 accepted drafts were kept by it`
+    m_rk = re.findall(r"relaxed drafting\s+[\d.]+:\s+(\d+)\s+of\s+the\s+(\d+)\s+accepted drafts were kept by it", combined)
     if m_rk:
-        out["relaxed_kept"] = float(m_rk[-1])
+        out["relaxed_kept"] = float(sum(int(x[0]) for x in m_rk))
+        out["relaxed_accepted"] = float(sum(int(x[1]) for x in m_rk))
     return out
 
 
@@ -1186,6 +1245,7 @@ def chat_completion(
     reasoning_parts: List[str] = []
     tc_map: Dict[int, Dict[str, Any]] = {}
     usage: Dict[str, Any] = {}
+    finish_reason: str = ""
 
     with urllib.request.urlopen(req, timeout=600) as resp:
         for raw in resp:
@@ -1201,6 +1261,8 @@ def chat_completion(
             choices = obj.get("choices") or []
             if not choices:
                 continue
+            if choices[0].get("finish_reason"):
+                finish_reason = str(choices[0]["finish_reason"])
             delta = choices[0].get("delta") or {}
             rc = delta.get("reasoning_content") or delta.get("reasoning") or ""
             cc = delta.get("content") or ""
@@ -1232,6 +1294,7 @@ def chat_completion(
         "tool_calls": [tc_map[k] for k in sorted(tc_map)],
         "completion_tokens": comp_tokens,
         "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "finish_reason": finish_reason,
         "ttft_s": (t_first - t0) if t_first is not None else (t1 - t0),
         "client_decode_tps": client_tps,
     }
@@ -1323,14 +1386,14 @@ def render_markdown_report(results: Dict[str, Any], out_md: Path) -> None:
         "",
         f"- **Generated At**: `{results['timestamp']}`",
         f"- **Preset / Build**: `mode={results['mode']}` · `build={results['build']}` · `temperature={results['temperature']}`",
-        f"- **Seeds**: `{results['seeds']}` · **C++20 Compiler**: `{results['compiler']}` · **Ledger Context**: `~{results['ledger_tokens']} tokens`",
+        f"- **Seeds**: `{results['seeds']}` · **C++20 Compiler**: `{results['compiler']}` · **Max Tokens**: `{results.get('max_tokens', 4096)}` · **Ledger Context**: `~{results['ledger_tokens']} tokens`",
         "",
         "## 1. Pareto Summary Across `relaxed-drafting` Thresholds",
         "",
         "> Polarity reminder: `cv->draft_prob(a) >= P` accepts a draft token only when the target model assigns it probability `>= P` (outside `<tool_call>` and non-special tokens `< 248044`). **`P = 0.0` is 100% strictly lossless**; larger `P` (`0.40`) is stricter, smaller `P` (`0.20`) is looser.",
         "",
-        "| `rd` (`P`) | C++20 Compile % | C++20 `Pass@1` | C++20 `Pass@k` | Multi-Hop Ledger EM | `<tool_call>` Valid % | Mean Decode `tok/s` | Mean `server_dl` | Speedup vs `rd=0.0` |",
-        "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| `rd` (`P`) | C++20 Compile % | C++20 `Pass@1` | C++20 `Pass@k` | Multi-Hop Ledger EM | `<tool_call>` Valid % | Mean Decode `tok/s` | Mean `server_dl` | `relaxed_kept` % | Speedup vs `rd=0.0` |",
+        "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     base_tps = 0.0
     for row in results["thresholds"]:
@@ -1341,10 +1404,12 @@ def render_markdown_report(results: Dict[str, Any], out_md: Path) -> None:
     for row in results["thresholds"]:
         sp = f"{row['mean_tps'] / base_tps:.3f}x" if base_tps > 0 else "—"
         dl_s = f"{row['mean_dl']:.2f}" if row["mean_dl"] > 0 else "—"
+        rk_pct = row.get("relaxed_kept_pct", 0.0)
+        rk_s = f"{rk_pct*100:.1f}%" if row["rd"] > 0.0 else "0.0%"
         lines.append(
             f"| **`{row['rd']:.2f}`** | {row['cpp_compile_rate']*100:.1f}% | **{row['cpp_pass_at_1']*100:.1f}%** | "
             f"**{row['cpp_pass_at_k']*100:.1f}%** (`k={k_val}`) | **{row['ledger_em']*100:.1f}%** | "
-            f"**{row['tool_valid_rate']*100:.1f}%** | **{row['mean_tps']:.1f}** | {dl_s} | {sp} |"
+            f"**{row['tool_valid_rate']*100:.1f}%** | **{row['mean_tps']:.1f}** | {dl_s} | {rk_s} | {sp} |"
         )
     lines.extend([
         "",
@@ -1375,7 +1440,8 @@ def main() -> int:
     ap.add_argument("--rds", default="0.0,0.40,0.35,0.30,0.20", help="Comma-separated relaxed-drafting thresholds (0.0 = lossless)")
     ap.add_argument("--seeds", default="42,43,44,45,46", help="Comma-separated integer seeds")
     ap.add_argument("--temperature", type=float, default=0.6, help="Sampling temperature (default: 0.6)")
-    ap.add_argument("--max-tokens", type=int, default=2048, help="Max completion tokens per task (default: 2048)")
+    ap.add_argument("--max-tokens", type=int, default=6144, help="Max completion tokens per task (default: 6144)")
+    ap.add_argument("--reasoning-budget", type=int, default=3072, help="Max thinking tokens before wrapping up to answer (default: 3072, 0=uncapped)")
     ap.add_argument("--ledger-tokens", type=int, default=32768, help="Approximate prompt length for multi-hop ledger tasks (default: 32768)")
     ap.add_argument("--quick", action="store_true", help="Fast smoke evaluation (rds=0.0,0.35,0.20, 2 seeds, 4 C++ tasks, 2 ledgers)")
     ap.add_argument("--compiler", default="", help="C++20 compiler binary (auto-detects g++-15 or g++)")
@@ -1411,6 +1477,8 @@ def main() -> int:
             "--port", str(args.port), "--request-lines", "--idle-sleep", "0",
             "--conversation-cache-disk-mib", "0",
         ]
+        if args.reasoning_budget > 0:
+            cmd.extend(["--reasoning-budget-tokens", str(args.reasoning_budget)])
         if rd > 0.0:
             cmd.extend(["--relaxed-drafting", f"{rd:.2f}"])
 
@@ -1420,26 +1488,37 @@ def main() -> int:
             with srv_log.open("w", encoding="utf-8") as lf:
                 proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, preexec_fn=os.setsid)
             model_id = wait_server_ready(args.port, proc, srv_log)
+            eng_log = find_engine_log(srv_log)
 
             cpp_compiled = 0
             cpp_total = 0
             cpp_passed_total = 0
+            cpp_truncated = 0
             per_cpp: Dict[str, Dict[str, int]] = {}
             pass_at_k_list: List[float] = []
             tps_samples: List[float] = []
             dl_samples: List[float] = []
+            relaxed_kept_sum = 0
+            relaxed_acc_sum = 0
 
             for prob in cpp_suite:
                 c_pass = 0
                 for sd in seeds:
+                    if eng_log is None:
+                        eng_log = find_engine_log(srv_log)
                     off = srv_log.stat().st_size if srv_log.exists() else 0
+                    eng_off = eng_log.stat().st_size if (eng_log and eng_log.exists()) else 0
                     resp = chat_completion(args.port, model_id, prob.prompt, args.temperature, sd, args.max_tokens)
-                    s_met = parse_server_metrics(srv_log, off)
+                    s_met = parse_server_metrics(srv_log, off, eng_log, eng_off)
                     tps = s_met.get("server_decode_tps") or resp["client_decode_tps"]
                     if tps > 0:
                         tps_samples.append(tps)
                     if s_met.get("server_dl"):
                         dl_samples.append(s_met["server_dl"])
+                    relaxed_kept_sum += int(s_met.get("relaxed_kept", 0))
+                    relaxed_acc_sum += int(s_met.get("relaxed_accepted") or s_met.get("draft_accepted") or 0)
+                    if resp.get("finish_reason") == "length":
+                        cpp_truncated += 1
                     comp_ok, test_ok, diag = compile_and_test_cpp(gxx, resp["content"], prob.test_harness)
                     cpp_total += 1
                     if comp_ok:
@@ -1447,7 +1526,11 @@ def main() -> int:
                     if test_ok:
                         c_pass += 1
                         cpp_passed_total += 1
-                    print(f"  [C++20] {prob.pid} seed={sd}: compile={comp_ok} pass={test_ok} tps={tps:.1f} ({diag[:80]})")
+                    print(
+                        f"  [C++20] {prob.pid} seed={sd}: compile={comp_ok} pass={test_ok} "
+                        f"tok={resp['completion_tokens']} end={resp.get('finish_reason','?')} "
+                        f"tps={tps:.1f} dl={s_met.get('server_dl', 0.0):.2f} ({diag[:80]})"
+                    )
                 per_cpp[prob.pid] = {"passed": c_pass, "total": len(seeds)}
                 pass_at_k_list.append(pass_at_k(len(seeds), c_pass, len(seeds)))
 
@@ -1456,32 +1539,44 @@ def main() -> int:
             for lidx in range(n_ledgers):
                 lprompt, lexp = build_multihop_ledger_case(lidx, approx_tokens=args.ledger_tokens)
                 for sd in seeds[: (1 if args.quick else 2)]:
+                    if eng_log is None:
+                        eng_log = find_engine_log(srv_log)
                     off = srv_log.stat().st_size if srv_log.exists() else 0
+                    eng_off = eng_log.stat().st_size if (eng_log and eng_log.exists()) else 0
                     resp = chat_completion(args.port, model_id, lprompt, args.temperature, sd, args.max_tokens)
-                    s_met = parse_server_metrics(srv_log, off)
+                    s_met = parse_server_metrics(srv_log, off, eng_log, eng_off)
                     tps = s_met.get("server_decode_tps") or resp["client_decode_tps"]
                     if tps > 0:
                         tps_samples.append(tps)
                     if s_met.get("server_dl"):
                         dl_samples.append(s_met["server_dl"])
+                    relaxed_kept_sum += int(s_met.get("relaxed_kept", 0))
+                    relaxed_acc_sum += int(s_met.get("relaxed_accepted") or s_met.get("draft_accepted") or 0)
                     ok_l, ldiag = check_ledger_answer(resp["content"], lexp)
                     ledger_total += 1
                     if ok_l:
                         ledger_hits += 1
-                    print(f"  [Ledger-{lidx+1}] seed={sd}: EM={ok_l} tps={tps:.1f} ({ldiag})")
+                    print(f"  [Ledger-{lidx+1}] seed={sd}: EM={ok_l} tps={tps:.1f} dl={s_met.get('server_dl', 0.0):.2f} ({ldiag})")
 
             tool_hits = 0
             tool_total = 0
             for tcase in TOOL_CASES:
                 for sd in seeds[: (1 if args.quick else 2)]:
+                    if eng_log is None:
+                        eng_log = find_engine_log(srv_log)
                     off = srv_log.stat().st_size if srv_log.exists() else 0
+                    eng_off = eng_log.stat().st_size if (eng_log and eng_log.exists()) else 0
                     resp = chat_completion(
                         args.port, model_id, tcase["prompt"], args.temperature, sd, 1024, tools=tcase["tools"]
                     )
-                    s_met = parse_server_metrics(srv_log, off)
+                    s_met = parse_server_metrics(srv_log, off, eng_log, eng_off)
                     tps = s_met.get("server_decode_tps") or resp["client_decode_tps"]
                     if tps > 0:
                         tps_samples.append(tps)
+                    if s_met.get("server_dl"):
+                        dl_samples.append(s_met["server_dl"])
+                    relaxed_kept_sum += int(s_met.get("relaxed_kept", 0))
+                    relaxed_acc_sum += int(s_met.get("relaxed_accepted") or s_met.get("draft_accepted") or 0)
                     ok_t, tdiag = validate_tool_call_response(resp["tool_calls"], tcase)
                     tool_total += 1
                     if ok_t:
@@ -1493,12 +1588,34 @@ def main() -> int:
                 "cpp_compile_rate": cpp_compiled / max(1, cpp_total),
                 "cpp_pass_at_1": cpp_passed_total / max(1, cpp_total),
                 "cpp_pass_at_k": sum(pass_at_k_list) / max(1, len(pass_at_k_list)),
+                "cpp_truncated": cpp_truncated,
+                "cpp_total": cpp_total,
                 "ledger_em": ledger_hits / max(1, ledger_total),
                 "tool_valid_rate": tool_hits / max(1, tool_total),
                 "mean_tps": sum(tps_samples) / max(1, len(tps_samples)),
                 "mean_dl": sum(dl_samples) / len(dl_samples) if dl_samples else 0.0,
+                "relaxed_kept": relaxed_kept_sum,
+                "relaxed_accepted": relaxed_acc_sum,
+                "relaxed_kept_pct": (relaxed_kept_sum / relaxed_acc_sum) if relaxed_acc_sum > 0 else 0.0,
                 "per_cpp": per_cpp,
             })
+            # Checkpoint report after each threshold so partial progress survives disconnects
+            _partial = {
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "mode": args.mode,
+                "build": args.build,
+                "temperature": args.temperature,
+                "seeds": seeds,
+                "compiler": gxx,
+                "max_tokens": args.max_tokens,
+                "reasoning_budget": args.reasoning_budget,
+                "ledger_tokens": args.ledger_tokens,
+                "problem_ids": [p.pid for p in cpp_suite],
+                "thresholds": all_rows,
+            }
+            Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out_json).write_text(json.dumps(_partial, indent=2) + "\n", encoding="utf-8")
+            render_markdown_report(_partial, Path(args.out_md))
         finally:
             stop_server(proc)
             time.sleep(2.0)
@@ -1510,6 +1627,7 @@ def main() -> int:
         "temperature": args.temperature,
         "seeds": seeds,
         "compiler": gxx,
+        "max_tokens": args.max_tokens,
         "ledger_tokens": args.ledger_tokens,
         "problem_ids": [p.pid for p in cpp_suite],
         "thresholds": all_rows,
