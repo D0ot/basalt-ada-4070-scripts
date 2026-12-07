@@ -118,7 +118,8 @@ wait_http_ready() {
   local port="$1"
   local log_f="$2"
   for _ in $(seq 1 180); do
-    if curl -fsS "http://127.0.0.1:${port}/v1/models" >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:${port}/v1/models" >/dev/null 2>&1 \
+       && grep -q "weights  loaded" "$log_f" 2>/dev/null; then
       return 0
     fi
     if [[ -n "$ACTIVE_SRV_PID" ]] && ! kill -0 "$ACTIVE_SRV_PID" 2>/dev/null; then
@@ -128,7 +129,7 @@ wait_http_ready() {
     fi
     sleep 1
   done
-  echo "ERROR: server on port $port did not become ready within 180s" >&2
+  echo "ERROR: server on port $port did not finish loading weights within 180s" >&2
   tail -n 40 "$log_f" >&2 || true
   exit 1
 }
@@ -250,6 +251,16 @@ port, seed, phase, mode, srv_log = int(sys.argv[1]), int(sys.argv[2]), sys.argv[
 with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as r:
     model_id = json.loads(r.read().decode("utf-8"))["data"][0]["id"]
 
+# Record engine.log byte offset before sending requests so historical runs are never mixed in.
+eng_path = None
+eng_off = 0
+if os.path.exists(srv_log):
+    txt0 = open(srv_log, "r", encoding="utf-8", errors="replace").read()
+    m_el = re.search(r"\[server\] engine log:\s*(\S+)", txt0)
+    if m_el and os.path.exists(m_el.group(1)):
+        eng_path = m_el.group(1)
+        eng_off = os.path.getsize(eng_path)
+
 prompts = [
     "Implement a C++20 lock-free MPSC intrusive queue with ABA-safe tagged pointers and explain memory orderings.",
     "Derive the roofline arithmetic intensity crossover for 4-bit MoE grouped GEMV on a 571.2 GB/s Ada GPU.",
@@ -283,26 +294,37 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
 dt_all = max(1e-6, time.perf_counter() - t_all)
 time.sleep(0.5)
 
-blob = ""
-if os.path.exists(srv_log):
-    txt = open(srv_log, "r", encoding="utf-8", errors="replace").read()
-    blob += txt + "\n"
-    m_el = re.search(r"\[server\] engine log:\s*(\S+)", txt)
-    if m_el and os.path.exists(m_el.group(1)):
-        blob += open(m_el.group(1), "r", encoding="utf-8", errors="replace").read() + "\n"
+srv_txt = open(srv_log, "r", encoding="utf-8", errors="replace").read() if os.path.exists(srv_log) else ""
+eng_delta = ""
+if eng_path and os.path.exists(eng_path):
+    with open(eng_path, "rb") as ef:
+        ef.seek(eng_off)
+        eng_delta = ef.read().decode("utf-8", errors="replace")
 
-m_srv = re.findall(
-    r"(\d+)\s+generated\s+in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\),\s*drafts\s+accepted\s+(\d+)\s+of\s+(\d+)",
-    blob,
-)
 acc_pct = None
 mean_dl = None
-if m_srv:
-    gen_sum = sum(int(x[0]) for x in m_srv)
-    acc_sum = sum(int(x[3]) for x in m_srv)
-    off_sum = sum(int(x[4]) for x in m_srv)
-    mean_dl = round(gen_sum / max(gen_sum - acc_sum, 1), 2)
-    acc_pct = round(100.0 * acc_sum / off_sum, 1) if off_sum > 0 else 0.0
+batch_tps = None
+draft_ms_win = None
+windows = None
+
+m_bs = re.findall(
+    r"basalt batch spec:\s*([\d.]+)\s+tokens/window/slot.*?drafts\s+(\d+)\s+accepted\s+of\s+(\d+),\s*draft\s+([\d.]+)\s+ms/window.*?,\s*([\d.]+)\s+tokens/s",
+    eng_delta,
+)
+m_bw = re.findall(r"basalt batch:\s*(\d+)\s+windows,", eng_delta)
+if m_bs:
+    tpw_s, acc_s, off_s, dms_s, btps_s = m_bs[-1]
+    mean_dl = round(float(tpw_s), 2)
+    acc_pct = round(100.0 * int(acc_s) / max(int(off_s), 1), 1)
+    draft_ms_win = round(float(dms_s), 2)
+    batch_tps = round(float(btps_s), 1)
+    if m_bw:
+        windows = int(m_bw[-1])
+else:
+    m_done = re.findall(r"\[server\]\s+s\d+\s+done.*?acc=(\d+)%\s+dl=([\d.]+)", srv_txt)
+    if m_done:
+        acc_pct = round(sum(float(x[0]) for x in m_done) / len(m_done), 1)
+        mean_dl = round(sum(float(x[1]) for x in m_done) / len(m_done), 2)
 
 print(json.dumps({
     "phase": phase,
@@ -310,10 +332,13 @@ print(json.dumps({
     "wall_s": round(dt_all, 3),
     "total_tokens": n0 + n1,
     "agg_tps": round((n0 + n1) / dt_all, 1),
+    "batch_tps": batch_tps,
     "slot0_tps": round(tps0, 1),
     "slot1_tps": round(tps1, 1),
     "accept_pct": acc_pct,
     "mean_dl": mean_dl,
+    "draft_ms_win": draft_ms_win,
+    "windows": windows,
 }))
 PYEOF
   stop_active_server
@@ -479,17 +504,20 @@ if dual_f.exists() and dual_f.read_text(encoding="utf-8").strip():
     lines.extend([
         "## 3. 双并发 `parallel=2` (`*-dual`) HTTP 实测对照（MTP v1 vs MTP v2）",
         "",
-        "| 阶段 | 配置预设 | 聚合吞吐 (`agg tok/s`) | Slot 0 (`tok/s`) | Slot 1 (`tok/s`) | 接受率 (`acc%`) | 平均窗口 (`dl`) | 总生成 Tokens |",
-        "| :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 阶段 | 配置预设 | 引擎 Batch (`tok/s`) | 客户端聚合 (`agg tok/s`) | Slot 0 / Slot 1 (`tok/s`) | 接受率 (`acc%`) | 每槽窗口 (`tok/win/slot`) | 草稿耗时 (`ms/win`) | 窗口数 | 总 Tokens |",
+        "| :---: | :---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for raw in dual_f.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
         d = json.loads(raw)
+        btps_s = f"**{d['batch_tps']:.1f}**" if d.get("batch_tps") is not None else "—"
         acc_s = f"{d['accept_pct']:.1f}%" if d.get("accept_pct") is not None else "—"
         dl_s = f"{d['mean_dl']:.2f}" if d.get("mean_dl") is not None else "—"
+        dms_s = f"{d['draft_ms_win']:.2f}" if d.get("draft_ms_win") is not None else "—"
+        win_s = str(d["windows"]) if d.get("windows") is not None else "—"
         lines.append(
-            f"| **{d['phase']}** | `{d['mode']}` | **{d['agg_tps']:.1f}** | {d['slot0_tps']:.1f} | {d['slot1_tps']:.1f} | `{acc_s}` | `{dl_s}` | {d['total_tokens']} |"
+            f"| **{d['phase']}** | `{d['mode']}` | {btps_s} | **{d['agg_tps']:.1f}** | {d['slot0_tps']:.1f} / {d['slot1_tps']:.1f} | `{acc_s}` | `{dl_s}` | `{dms_s}` | `{win_s}` | {d['total_tokens']} |"
         )
     lines.append("")
 
