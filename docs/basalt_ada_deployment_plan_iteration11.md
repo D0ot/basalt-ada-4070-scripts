@@ -56,6 +56,7 @@
 | **`0040`** | `perf(qwen4exp): add gu2 Fmt2<29> 2-row shared-LUT decoder for IQ1_M experts` | 为 56 字节 `block_iq1_m` 实现 `gu2::Fmt2<29>`（2048-word `iq1s_grid_gpu` 共享内存 LUT + 4 次对齐 `__ldg` + 双行激活复用），将 `dec_moe_glue` 的 `case 29` 从单行 `dm_glue_gu1_kernel<29>` 升级至双行 `dm_glue_gu_kernel<29>`，消除 `GSQ-RCO` Layer 1 全局内存 LUT 抖动 |
 | **`0041`** | `perf(qwen4exp): fuse Half-0 and output_hc inline q8_1 activation quantization into hc8_up` | 新增 `hc8_up_q8_kernel<TB>` 并在 40 层 Half-0 与 `output_hc` 启用内联 FTZ PTX `block_q8_1` 量化（每验证窗口消除 **41 次** 串行 `native_quantize_q8_1` launch 与显存读写往返，Half-1 FFN 零改动，带 `BASALT_HC8_ATTN_Q8=0/1` 开关与 `hc8_parity --bench` 逐比特/微基准校验） |
 | **`0042`** | `fix(serve): handle tool calls inside thinking blocks, skip Codex additional_tools, and enable candidate_path PDL` | 修复 Qwen4 `<think>` 内嵌 `<tool_call>` 解析与防重复续写（`#1391`）、跳过 `/v1/responses` Codex `additional_tools` 历史项，并为 `DFlash2` `candidate_pairs/walk` 启用 `launch_pdl` |
+| **`0043`** | `fix(qwen4exp): guard sm_90 TMA dispatch in dec_moe_vram and pass explicit stream in hc8_parity` | 实测验证补齐：`dec_moe_vram.cu:31` 补全 `BASALT_CUDA_CC >= 90 &&` 编译条件修复 `sm_89` 主机构建；`hc8_parity.cpp:268` 为 `native_quantize_q8_1` 传入显式非空 `cudaStream_t` |
 
 ## 4. `64K -> 480K` 超长上下文显存预算与交叉点理论模型
 
@@ -111,7 +112,7 @@ WORK_P0="/tmp/basalt-iter11-full-$(date +%Y%m%d-%H%M%S)"
 ./tests/test-iter11.sh \
   --skip-phase0 \
   --workdir "$WORK_P0" \
-  --gguf /mnt/storage/doot/models/qwen4-gsq/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --gguf /mnt/storage/doot/models/ista-lab-qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   --runner agent
 ```
 

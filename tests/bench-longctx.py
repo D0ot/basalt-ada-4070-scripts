@@ -45,8 +45,8 @@ RE_ADAPT_SWAPS = re.compile(
 )
 RE_DRAFT_HEAD = re.compile(r"basalt dflash2: draft head:\s*(.+)")
 
-# Calibrated to Qwen4 BPE tokenizer on mixed C++20 / technical English (~3.45 chars/token).
-CHARS_PER_TOKEN = 3.45
+# Calibrated to Qwen4 BPE tokenizer on this C++/hex/LaTeX technical corpus (~2.984 chars/token measured).
+CHARS_PER_TOKEN = 2.98
 SENTINEL_INTERVAL_TOKENS = 8192
 
 

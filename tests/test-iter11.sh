@@ -25,7 +25,7 @@ PY="$BASALT_DIR/.venv/bin/python"
 IQ4_PACK="${IQ4_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt}"
 GSQ_PACK="${GSQ_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt}"
 Q5_PACK="${Q5_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-Q5_K_XL.basalt}"
-GSQ_GGUF="${GSQ_GGUF:-/mnt/storage/doot/models/qwen4-gsq/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
+GSQ_GGUF="${GSQ_GGUF:-/mnt/storage/doot/models/ista-lab-qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
 
 REPS=2
 SEED=42
@@ -198,14 +198,20 @@ if (work / "parity_results.tsv").exists() and (work / "parity_results.tsv").stat
                 lines.append(f"| `T={t}` | {c_gr} | {w_gr} | {c_sep} vs **{c_fus}** | `{c_d} us` | {w_sep} vs **{w_fus}** | `{w_d} us` |")
             lines.append("")
 
-    gguf_bench_log = next(work.glob("gate_dec_moe_parity__GSQ_GGUF____bench*"), None)
+    gguf_bench_log = next(work.glob("gate_dec_moe_parity__GSQ_GGUF__*bench*"), None)
     if gguf_bench_log and gguf_bench_log.exists():
         gtxt = gguf_bench_log.read_text(encoding="utf-8", errors="replace")
-        m_l1 = re.search(r"layer\s+1\s+IQ1_M\s*/\s*IQ2_XXS.*", gtxt)
-        if m_l1:
-            lines.append("### Commit 3 (`gu2::Fmt2<29>`) `GSQ-RCO` Layer 1 (`IQ1_M / IQ2_XXS`) 实测微基准")
+        m_l1_sec = re.search(r"(layer\s+1:\s+gate/up type 29,.*?)(?=\nlayer\s+2:|\Z)", gtxt, re.S)
+        if m_l1_sec:
+            sec = m_l1_sec.group(1)
+            m_t3 = re.search(r"bench:\s+T=3 route \+ grouped.*", sec)
+            m_t8 = re.search(r"bench:\s+T=8 route \+ grouped.*", sec)
+            lines.append("### Commit 3 (`gu2::Fmt2<29>`) `GSQ-RCO` Layer 1 (`IQ1_M / IQ2_XXS`, `type 29 / 16`) 实测微基准")
             lines.append("")
-            lines.append(f"- **实测输出**：`{m_l1.group(0).strip()}`（对比 `iter/v10-gsq` `dm_glue_gu1_kernel<29>` 基线：`glue = 172.15 us, 157 GB/s`）")
+            if m_t3:
+                lines.append(f"- **T=3 实测**：`{m_t3.group(0).strip()}`")
+            if m_t8:
+                lines.append(f"- **T=8 实测**：`{m_t8.group(0).strip()}`（对比 `iter/v10-gsq` `dm_glue_gu1_kernel<29>` 基线：`route+grouped = 166.48 us, glue = 172.15 us, 157 GB/s`）")
             lines.append("")
 
 if (work / "bench_list.tsv").exists() and (work / "bench_list.tsv").stat().st_size > 0:
@@ -451,7 +457,7 @@ run_longctx_suite() {
     local srv_log="$WORK_DIR/longctx_${phase_tag}_${mode}.log"
     wait_vram_free "$MIN_FREE_MIB" >/dev/null
     echo "[LongCtx][$phase_tag] Starting server: build=$build_ver mode=$mode depths=$depths..."
-    BASALT_MODEL="$pack" "$ROOT/run-qwen4.sh" --build "$build_ver" "$mode" --port "$TEST_PORT" --request-lines --idle-sleep 0 > "$srv_log" 2>&1 &
+    BASALT_MODEL="$pack" "$ROOT/run-qwen4.sh" --build "$build_ver" "$mode" --port "$TEST_PORT" --request-lines --idle-sleep 0 --conversation-cache-disk-mib 0 > "$srv_log" 2>&1 &
     ACTIVE_SRV_PID=$!
     wait_http_ready "$TEST_PORT" "$srv_log"
 
@@ -703,7 +709,7 @@ run_http_mode() {
   [[ -f "$pack" ]] || return 0
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
   echo "[Stage 3] Starting server: build=v11 mode=$mode port=$TEST_PORT..."
-  BASALT_MODEL="$pack" "$ROOT/run-qwen4.sh" --build v11 "$mode" --port "$TEST_PORT" --request-lines --idle-sleep 0 > "$srv_log" 2>&1 &
+  BASALT_MODEL="$pack" "$ROOT/run-qwen4.sh" --build v11 "$mode" --port "$TEST_PORT" --request-lines --idle-sleep 0 --conversation-cache-disk-mib 0 > "$srv_log" 2>&1 &
   ACTIVE_SRV_PID=$!
   wait_http_ready "$TEST_PORT" "$srv_log"
 
@@ -945,7 +951,7 @@ run_dual_mode() {
 
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
   echo "[Stage 3] Starting $mode ($label, parallel=2) concurrency check..."
-  BASALT_MODEL="$pack" "$ROOT/run-qwen4.sh" --build v11 "$mode" --port "$TEST_PORT" --request-lines --idle-sleep 0 > "$srv_log" 2>&1 &
+  BASALT_MODEL="$pack" "$ROOT/run-qwen4.sh" --build v11 "$mode" --port "$TEST_PORT" --request-lines --idle-sleep 0 --conversation-cache-disk-mib 0 > "$srv_log" 2>&1 &
   ACTIVE_SRV_PID=$!
   wait_http_ready "$TEST_PORT" "$srv_log"
 
