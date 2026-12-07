@@ -1,14 +1,16 @@
 # Basalt-Ada Local Workspace (`Qwen4-35B-A3B`)
 
-本目录为本地工作站（**RTX 4070 12 GB + AMD Ryzen 9 9950X + 64 GB DDR5**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（`sm_89` / CUDA 13.2，基于上游 `5d0151a` + 本地 **Iteration 10 全无损补丁栈** `iter/v10`）启动脚本、确定性测试套件与 **6 套正交场景化预设配置**，支持两套本地 `Qwen4-35B-A3B` 单文件 `.basalt` 模型包（均内嵌原生 `Q8_0` MTP 与 5 层 `DFlash2` 块扩散草稿器）：
+本目录为本地工作站（**RTX 4070 12 GB + AMD Ryzen 9 9950X + 64 GB DDR5**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（`sm_89` / CUDA 13.2，基于上游 `5d0151a` + 本地 **Iteration 11 统一无损补丁栈** `iter/v11`）启动脚本、确定性测试套件与 **9 套正交场景化预设配置**，支持三套本地 `Qwen4-35B-A3B` 单文件 `.basalt` 模型包（均内嵌原生 `Q8_0` MTP 与 5 层 `DFlash2` 块扩散草稿器）：
 
 - **`UD-IQ4_XS`**（`31.20 GiB`，API 别名 `qwen4-35b-a3b-ud-iq4_xs`）：高吞吐 Coding Agent 默认主力包，`DFlash2 Listed` 草稿头（`Q6_K` 多行内核）+ **`4,921` 个显存常驻热专家槽**，在 Iteration 10 中 `basalt-bench` 严格无损达 `pp16384 = 5,250 tok/s`、`tg struct = 420.5`（热 `420.8`） / `conv = 215.8`（热 `226.4`） / `prose = 187.9`（热 `188.5`）`tok/s`。
 - **`UD-Q5_K_XL`**（`41.49 GiB`，API 别名 `qwen4-35b-a3b-ud-q5_k_xl`）：高精度技术调研与深度学习包，`DFlash2 Listed` 草稿头（`q80p_mmvq_rows_multi`）+ **`3,456` 个显存常驻热专家槽**，在 Iteration 10 中 `basalt-bench` 严格无损达 `tg struct = 328.6`（热 `329.2`） / `conv = 163.9`（热 `167.6`） / `prose = 145.6`（热 `146.7`）`tok/s`，支持 `256K`、`q5-lowram`（NVMe Direct PLE 省 ~14.3 GiB 内存）、`512K` 与 `parallel=2` 弹性双并发。
+- **`GSQ-RCO-IQ3_XXS + Q8_0 Engram`**（`37.45 GiB`，API 别名 `qwen4-35b-a3b-gsq-rco-iq3_xxs`）：高驻留超长上下文与多并发包，3.25-bpw RCO 异构专家 + INT8 Engram 表 + **`7,333` 个显存常驻热专家槽**（较 `UD-IQ4_XS` 多 `+2,411` 槽 / `+49%`），支持 `gsq`（RAM PLE）、`gsq-lowram`（NVMe Direct PLE 省 ~20.3 GiB 内存）、`gsq-512k` 与 `gsq-dual`。
 
 相关文档索引：
 - 从零读懂 Qwen4-35B-A3B 架构、Basalt-Ada 与 CUDA 补丁栈学习手册：[docs/qwen4_basalt_from_zero_guide.md](./docs/qwen4_basalt_from_zero_guide.md)
 - 开发构建、双仓版本对齐规范与维护红线：[AGENT.md](./AGENT.md)
 - 无根 Podman 容器化开发与推理指南：[container/README.md](./container/README.md)
+- Iteration 11 (`iter/v11`) 架构优化、上游审计与 64K–480K 超长上下文交叉评测计划：[docs/basalt_ada_deployment_plan_iteration11.md](./docs/basalt_ada_deployment_plan_iteration11.md)
 - Iteration 10-GSQ (`GSQ-RCO-IQ3_XXS` + `INT8` Engram) 模型打包审计与试验方案：[docs/basalt_ada_deployment_plan_iteration10_gsq.md](./docs/basalt_ada_deployment_plan_iteration10_gsq.md)
 - Iteration 10 架构演进、原子提交映射与 Agent 实施手册：[docs/basalt_ada_deployment_plan_iteration10.md](./docs/basalt_ada_deployment_plan_iteration10.md)
 - Iteration 9 架构、配置重构与复盘：[docs/basalt_ada_deployment_plan_iteration9.md](./docs/basalt_ada_deployment_plan_iteration9.md)
@@ -77,9 +79,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ## 4. 版本化构建与一键回归测试
 
 ```bash
-# 编译当前 iter/v10 到隔离目录 Basalt-Ada/build-v10/（含 20 个单元测试与 CUDA Parity 目标）
-./build-basalt.sh v10 --testing
+# 编译当前 iter/v11 到隔离目录 Basalt-Ada/build-v11/（含 29 个构建与 CUDA Parity 目标）
+./build-basalt.sh v11 --testing
 
-# 运行确定性回归测试与 v9 vs v10 严格无损 A/B 对标（人工或 Agent 执行结果完全一致）
-./tests/test-iter10.sh
+# 运行 Iteration 11 门禁、消融与 64K-480K 超长上下文交叉评测
+./tests/test-iter11.sh
 ```

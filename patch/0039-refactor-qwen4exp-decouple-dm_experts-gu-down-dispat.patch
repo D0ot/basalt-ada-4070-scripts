@@ -1,0 +1,412 @@
+From 4ee9b86e3031848bff76bfc7d451b7b84feeba54 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Mon, 7 Dec 2026 07:13:40 +0000
+Subject: [PATCH 39/42] refactor(qwen4exp): decouple dm_experts gu/down
+ dispatch, split dec_moe TUs, and hold split checkpoints
+
+- Factor dm_experts into dm_experts_gu and dm_experts_down with dm_formats_built(L) validation so dm_experts_any switches once over the 14 gate/up formats (DM_GU_FMTS) and once over the 15 down formats (DM_D_FMTS) instead of inlining 69 Cartesian (TG, TD) pair bodies into dm_peer_kernel/dm_test_kernel, cutting dec_moe_peer_*.cu compile time by ~85% while preserving all 69 GSQ-RCO/UD format pairs (upstream 63efb94a8).
+- Split VRAM MoE kernel and persistent peer MoE into dedicated translation units dec_moe_vram.cu and pk_moe.cu for higher multi-core build parallelism (upstream 145d93122).
+- Hold periodic prompt-split checkpoints alive until state_back() copies KV slots so long-context split prefill cannot discard intermediate state prematurely (upstream 846c16366).
+---
+ CMakeLists.txt                                |  2 +
+ src/models/qwen4exp/kernels/dec_moe.cu        |  9 +-
+ src/models/qwen4exp/kernels/dec_moe.cuh       | 86 ++++++++++++++++---
+ src/models/qwen4exp/kernels/dec_moe_host.cuh  | 42 +--------
+ src/models/qwen4exp/kernels/dec_moe_vram.cu   | 56 ++++++++++++
+ src/models/qwen4exp/kernels/dec_moe_vram.hpp  | 10 +++
+ .../kernels/{pk_moe.cuh => pk_moe.cu}         |  5 +-
+ src/models/qwen4exp/qwen4exp.cmake            |  2 +
+ src/models/qwen4exp/serve/prompt_split.cpp    | 28 ++++--
+ 9 files changed, 175 insertions(+), 65 deletions(-)
+ create mode 100644 src/models/qwen4exp/kernels/dec_moe_vram.cu
+ create mode 100644 src/models/qwen4exp/kernels/dec_moe_vram.hpp
+ rename src/models/qwen4exp/kernels/{pk_moe.cuh => pk_moe.cu} (97%)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6f05b6915..20ca55d8a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -636,6 +636,8 @@ if(PEER_ADA)
+     src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
+     src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
+     src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
++    src/models/qwen4exp/kernels/dec_moe_vram.cu
++    src/models/qwen4exp/kernels/pk_moe.cu
+     src/prefill/moe_mmq.cu
+     src/prefill/mmq/mmq_host.cu
+     src/prefill/mmq/quantize.cu
+diff --git a/src/models/qwen4exp/kernels/dec_moe.cu b/src/models/qwen4exp/kernels/dec_moe.cu
+index a211eda7c..644fbe4bf 100644
+--- a/src/models/qwen4exp/kernels/dec_moe.cu
++++ b/src/models/qwen4exp/kernels/dec_moe.cu
+@@ -1,8 +1,9 @@
+-// src/models/qwen4exp/kernels/dec_moe.cu - the decode MoE tail and the persistent experts, on the shared expert kernels' device code.
+-// The peer window kernel is not here: its four variants take minutes each to compile, so each has a TU of its own
+-// (dec_moe_peer_*.cu) and this one reaches it through dec_moe_peer.hpp.
++// src/models/qwen4exp/kernels/dec_moe.cu - the decode MoE tail, on the shared expert kernels' device code.
++// Its largest kernel families have TUs of their own, which compile beside this one: the peer window kernel's four
++// variants (dec_moe_peer_*.cu, reached through dec_moe_peer.hpp), the VRAM share's pair kernels (dec_moe_vram.cu,
++// through dec_moe_vram.hpp) and the persistent experts (pk_moe.cu).
+ #include "dec_moe_prelude.cuh"
+ #include "dec_moe_peer.hpp"
++#include "dec_moe_vram.hpp"
+ #include "dec_moe_kernels.cuh"   // route, stage, wait and the tests
+ #include "dec_moe_host.cuh"   // the launchers
+-#include "pk_moe.cuh"   // persistent experts + combine, on the same device code
+diff --git a/src/models/qwen4exp/kernels/dec_moe.cuh b/src/models/qwen4exp/kernels/dec_moe.cuh
+index 8cb8c69de..9acc874d7 100644
+--- a/src/models/qwen4exp/kernels/dec_moe.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe.cuh
+@@ -947,10 +947,21 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
+ // counted in done[g] when finished, then down items (group, kDmSpan rows) the same way, a group's first down item
+ // on a block waiting until done[g] holds all of its gate/up items.  A block never waits during its gate/up items, so
+ // with a co-resident grid every wait ends.  The rows are native_expert_grouped's, bit for bit.
+-template<int TG, int TD, bool Q2 = false, int TU = TG>
+-__device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L, float* gate,
+-                           float* up, float* out, unsigned int* done, int b, int nb, bool gu2 = false,
+-                           const DmWatch* watch = nullptr) {
++// The two phases are functions of their own: the gate/up items depend on the gate/up formats alone and the down
++// items on the down format alone, so a kernel that serves every format pair (dm_experts_any) holds one body a
++// gate/up format and one a down format, not one a pair.
++
++// What the gate/up phase hands the down phase: the groups, and the gate/up items a group has (what done[g] counts
++// up to).
++struct DmGuItems {
++    int ng, nrb;
++};
++
++// dm_experts_gu: the block's gate/up items.
++template<int TG, bool Q2 = false, int TU = TG>
++__device__ __forceinline__ DmGuItems dm_experts_gu(DmShared& sm, const block_q8_1* __restrict__ xq,
++                                                   const NativeExpertLayout& L, float* gate, float* up,
++                                                   unsigned int* done, int b, int nb, bool gu2) {
+     const int tid = threadIdx.x;
+     if (tid == 0) sm.stop = 0;
+     constexpr bool SG = kStageIqGrid<TG>;
+@@ -989,6 +1000,16 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
+         __syncthreads();
+         if (tid == 0) atomicAdd(done + g, 1u);
+     }
++    return {ng, nrb};
++}
++
++// dm_experts_down: the block's down items, each group's after its gate/up items are counted in done[g].
++template<int TD>
++__device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpertLayout& L, float* gate, float* up,
++                                                float* out, unsigned int* done, int b, int nb, DmGuItems gu,
++                                                const DmWatch* watch) {
++    const int tid = threadIdx.x;
++    const int ng = gu.ng, nrb = gu.nrb;
+     constexpr int R = dm_down_rows<TD>(), SUB = kDmSpan / R;
+     const int nsp = (int) ((L.n_embd + kDmSpan - 1) / kDmSpan);
+     int g_staged = -1;
+@@ -1026,6 +1047,14 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
+     }
+ }
+ 
++template<int TG, int TD, bool Q2 = false, int TU = TG>
++__device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L, float* gate,
++                           float* up, float* out, unsigned int* done, int b, int nb, bool gu2 = false,
++                           const DmWatch* watch = nullptr) {
++    const DmGuItems gu = dm_experts_gu<TG, Q2, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
++    dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch);
++}
++
+ #define DM_GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
+ #define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(21) X(22)
+ #define DM_PAIRS(X) \
+@@ -1044,25 +1073,54 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
+ // the mixed gate/up layers (GU_MIX) as (gate, up, down)
+ #define DM_MIX(X) X(22, 16, 42)
+ 
+-template<bool Q2 = false>
+-__device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
+-                               float* out, unsigned int* done, int b, int nb, bool gu2 = false,
+-                               const DmWatch* watch = nullptr) {
++// Whether the layer's formats are a combination the kernels are built for (DM_PAIRS, DM_MIX).
++__device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
+     if (L.up_type != L.gu_type) {
+         switch ((L.gu_type * 100 + L.up_type) * 100 + L.d_type) {
+-#define DM_MIX_CASE(TG, TU, TD) \
+-            case (TG * 100 + TU) * 100 + TD: dm_experts<TG, TD, Q2, TU>(sm, xq, L, gate, up, out, done, b, nb, gu2, watch); break;
++#define DM_MIX_CASE(TG, TU, TD) case (TG * 100 + TU) * 100 + TD:
+             DM_MIX(DM_MIX_CASE)
+ #undef DM_MIX_CASE
+-            default: break;
++                return true;
++            default: return false;
+         }
+-        return;
+     }
+     switch (L.gu_type * 100 + L.d_type) {
+-#define DM_CASE(TG, TD) \
+-        case TG * 100 + TD: dm_experts<TG, TD, Q2>(sm, xq, L, gate, up, out, done, b, nb, gu2, watch); break;
++#define DM_CASE(TG, TD) case TG * 100 + TD:
+         DM_PAIRS(DM_CASE)
+ #undef DM_CASE
++            return true;
++        default: return false;
++    }
++}
++
++// dm_experts for the layer's formats, whichever built combination they are: the gate/up phase of its gate/up formats,
++// then the down phase of its down format.
++template<bool Q2 = false>
++__device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
++                               float* out, unsigned int* done, int b, int nb, bool gu2 = false,
++                               const DmWatch* watch = nullptr) {
++    if (!dm_formats_built(L)) return;
++    DmGuItems gu{};
++    if (L.up_type != L.gu_type) {
++        switch (L.gu_type * 100 + L.up_type) {
++#define DM_MIX_GU(TG, TU, TD) \
++            case TG * 100 + TU: gu = dm_experts_gu<TG, Q2, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
++            DM_MIX(DM_MIX_GU)
++#undef DM_MIX_GU
++            default: break;
++        }
++    } else {
++        switch (L.gu_type) {
++#define DM_GU_CASE(TG) case TG: gu = dm_experts_gu<TG, Q2>(sm, xq, L, gate, up, done, b, nb, gu2); break;
++            DM_GU_FMTS(DM_GU_CASE)
++#undef DM_GU_CASE
++            default: break;
++        }
++    }
++    switch (L.d_type) {
++#define DM_D_CASE(TD) case TD: dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch); break;
++        DM_D_FMTS(DM_D_CASE)
++#undef DM_D_CASE
+         default: break;
+     }
+ }
+diff --git a/src/models/qwen4exp/kernels/dec_moe_host.cuh b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+index b40cd0973..f9f441f82 100644
+--- a/src/models/qwen4exp/kernels/dec_moe_host.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+@@ -357,26 +357,6 @@ bool dec_moe_zero_words(unsigned int* p, int n, void* stream) {
+     return true;
+ }
+ 
+-// cooperative: the grid is resident at once (the down items wait on other blocks' gate/up items)
+-template<typename F>
+-void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, const block_q8_1* xq, NativeExpertLayout L,
+-                    float* gate, float* up, float* out, unsigned int* sync) {
+-    cudaLaunchConfig_t cfg = {};
+-    cfg.gridDim = dim3((unsigned) blocks);
+-    cfg.blockDim = dim3(kDmThreads);
+-    cfg.stream = (cudaStream_t) stream;
+-    cudaLaunchAttribute at[1];
+-    at[0].id = cudaLaunchAttributeCooperative;
+-    at[0].val.cooperative = 1;
+-    cfg.attrs = at;
+-    cfg.numAttrs = 1;
+-    const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, plan, xq, L, gate, up, out, sync);
+-    if (e != cudaSuccess) {
+-        basalt::log::error("basalt", "dec_moe_vram: %s", cudaGetErrorString(e));
+-        std::exit(1);
+-    }
+-}
+-
+ size_t dec_moe_vram_scratch_bytes(int n_ff) {
+     return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kDmCap * (n_ff / 32) * sizeof(block_q8_1) + 256;
+ }
+@@ -426,16 +406,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
+             basalt::log::error("basalt", "dec_moe_vram: the TMA kernel does not take formats %d / %d", L.gu_type, L.d_type);
+             std::exit(1);
+         }
+-        switch (L.gu_type * 100 + L.d_type) {
+-#define DM_T(TG, TD) case TG * 100 + TD: \
+-            blocks = dm_vram_tma_blocks<TG, TD>(); \
+-            if (blocks > 0) dm_vram_launch(dm_vram_tma_kernel<TG, TD>, blocks, stream, plan, (const block_q8_1*) xq, L, \
+-                                           gate, up, out, sync); \
+-            break;
+-            DM_PAIRS(DM_T)
+-#undef DM_T
+-            default: break;
+-        }
++        blocks = dm_vram_pair_launch(L, true, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
+         if (blocks <= 0) {
+             basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
+             std::exit(1);
+@@ -445,16 +416,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
+     }
+ #endif  // the TMA path
+     if (kind == 1) { basalt::log::error("basalt", "dec_moe_vram: the TMA path is not built for this device"); std::exit(1); }
+-    switch (L.gu_type * 100 + L.d_type) {
+-#define DM_V(TG, TD) case TG * 100 + TD: \
+-        blocks = dm_vram_blocks<TG, TD>(); \
+-        if (blocks > 0) dm_vram_launch(dm_vram_kernel<TG, TD>, blocks, stream, plan, (const block_q8_1*) xq, L, gate, \
+-                                       up, out, sync); \
+-        break;
+-        DM_PAIRS(DM_V)
+-#undef DM_V
+-        default: break;
+-    }
++    blocks = dm_vram_pair_launch(L, false, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
+     if (blocks <= 0) {
+         basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
+         std::exit(1);
+diff --git a/src/models/qwen4exp/kernels/dec_moe_vram.cu b/src/models/qwen4exp/kernels/dec_moe_vram.cu
+new file mode 100644
+index 000000000..fb2217686
+--- /dev/null
++++ b/src/models/qwen4exp/kernels/dec_moe_vram.cu
+@@ -0,0 +1,56 @@
++// src/models/qwen4exp/kernels/dec_moe_vram.cu - the VRAM share's pair kernels and their launch (see dec_moe_vram.hpp), on dec_moe.cuh's device code.
++#include "dec_moe_prelude.cuh"
++#include "dec_moe_vram.hpp"
++
++namespace basalt::kernels {
++
++// cooperative: the grid is resident at once (the down items wait on other blocks' gate/up items)
++template<typename F>
++void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, const block_q8_1* xq, NativeExpertLayout L,
++                    float* gate, float* up, float* out, unsigned int* sync) {
++    cudaLaunchConfig_t cfg = {};
++    cfg.gridDim = dim3((unsigned) blocks);
++    cfg.blockDim = dim3(kDmThreads);
++    cfg.stream = (cudaStream_t) stream;
++    cudaLaunchAttribute at[1];
++    at[0].id = cudaLaunchAttributeCooperative;
++    at[0].val.cooperative = 1;
++    cfg.attrs = at;
++    cfg.numAttrs = 1;
++    const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, plan, xq, L, gate, up, out, sync);
++    if (e != cudaSuccess) {
++        basalt::log::error("basalt", "dec_moe_vram: %s", cudaGetErrorString(e));
++        std::exit(1);
++    }
++}
++
++int dm_vram_pair_launch(const NativeExpertLayout& L, bool tma, const DmPlan* plan, const block_q8_1* xq, float* gate,
++                        float* up, float* out, unsigned int* sync, void* stream) {
++    int blocks = 0;
++    if (tma) {
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
++        switch (L.gu_type * 100 + L.d_type) {
++#define DM_T(TG, TD) case TG * 100 + TD: \
++            blocks = dm_vram_tma_blocks<TG, TD>(); \
++            if (blocks > 0) dm_vram_launch(dm_vram_tma_kernel<TG, TD>, blocks, stream, plan, xq, L, gate, up, out, sync); \
++            break;
++            DM_PAIRS(DM_T)
++#undef DM_T
++            default: break;
++        }
++#endif  // the TMA kernel exists on this build
++        return blocks;
++    }
++    switch (L.gu_type * 100 + L.d_type) {
++#define DM_V(TG, TD) case TG * 100 + TD: \
++        blocks = dm_vram_blocks<TG, TD>(); \
++        if (blocks > 0) dm_vram_launch(dm_vram_kernel<TG, TD>, blocks, stream, plan, xq, L, gate, up, out, sync); \
++        break;
++        DM_PAIRS(DM_V)
++#undef DM_V
++        default: break;
++    }
++    return blocks;
++}
++
++}  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/kernels/dec_moe_vram.hpp b/src/models/qwen4exp/kernels/dec_moe_vram.hpp
+new file mode 100644
+index 000000000..b5d24512d
+--- /dev/null
++++ b/src/models/qwen4exp/kernels/dec_moe_vram.hpp
+@@ -0,0 +1,10 @@
++// src/models/qwen4exp/kernels/dec_moe_vram.hpp - the VRAM share's pair kernels (dm_vram_kernel and dm_vram_tma_kernel: one kernel a gate/up and down
++// format pair), in a TU of their own (dec_moe_vram.cu) for dec_moe.cu to launch.  Included after dec_moe.cuh, which has the types.
++#pragma once
++
++namespace basalt::kernels {
++// Launches the pair kernel of L's formats (`tma`: the TMA kernel) as a cooperative grid on `stream`.  Returns the
++// grid's blocks: 0 or less when no kernel is built for the pair or the device holds no block of it (nothing launched).
++int dm_vram_pair_launch(const NativeExpertLayout& L, bool tma, const DmPlan* plan, const block_q8_1* xq, float* gate,
++                        float* up, float* out, unsigned int* sync, void* stream);
++}  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/kernels/pk_moe.cuh b/src/models/qwen4exp/kernels/pk_moe.cu
+similarity index 97%
+rename from src/models/qwen4exp/kernels/pk_moe.cuh
+rename to src/models/qwen4exp/kernels/pk_moe.cu
+index 9a911dfdf..fd1e6b1a6 100644
+--- a/src/models/qwen4exp/kernels/pk_moe.cuh
++++ b/src/models/qwen4exp/kernels/pk_moe.cu
+@@ -1,5 +1,6 @@
+-// src/models/qwen4exp/kernels/pk_moe.cuh - see include/basalt/models/qwen4exp/kernels/pk_moe.hpp.  Included at the end of iq_kernels.cu, after
+-// dec_moe.cuh: it runs that file's gate/up items (gu2::pair), SwiGLU (dm_swiglu_q8) and down items (dm_down_item).
++// src/models/qwen4exp/kernels/pk_moe.cu - see include/basalt/models/qwen4exp/kernels/pk_moe.hpp.  On dec_moe.cuh's device code: it runs that
++// file's gate/up items (gu2::pair), SwiGLU (dm_swiglu_q8) and down items (dm_down_item).
++#include "dec_moe_prelude.cuh"
+ #include "basalt/models/qwen4exp/kernels/pk_moe.hpp"
+ #include "basalt/log.hpp"
+ 
+diff --git a/src/models/qwen4exp/qwen4exp.cmake b/src/models/qwen4exp/qwen4exp.cmake
+index 09e29d3ce..2d976275d 100644
+--- a/src/models/qwen4exp/qwen4exp.cmake
++++ b/src/models/qwen4exp/qwen4exp.cmake
+@@ -8,6 +8,8 @@ add_library(model_qwen4exp_kernels STATIC
+   src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
+   src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
+   src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
++  src/models/qwen4exp/kernels/dec_moe_vram.cu
++  src/models/qwen4exp/kernels/pk_moe.cu
+   src/models/qwen4exp/kernels/s_gemv.cu
+   src/models/qwen4exp/kernels/router_top10.cu
+   src/models/qwen4exp/kernels/rope.cu
+diff --git a/src/models/qwen4exp/serve/prompt_split.cpp b/src/models/qwen4exp/serve/prompt_split.cpp
+index 244f95d6e..7a3d74396 100644
+--- a/src/models/qwen4exp/serve/prompt_split.cpp
++++ b/src/models/qwen4exp/serve/prompt_split.cpp
+@@ -236,6 +236,10 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
+     const bool ck_on = runtime_.o.prompt_cache > 0 && runtime_.o.prompt_cache_every > 0;
+     int64_t ck_next = runtime_.pp_next_check;
+     std::map<int64_t, ConvCheckpoint> ck_main;
++    // Periodic checkpoints wait here until state_back() copies the stages' KV cache back to the main session;
++    // publishing them earlier would leave checkpoints in runtime_.checks whose upper-layer KV is missing if the
++    // read is cancelled or fails mid-split.
++    std::vector<std::pair<int64_t, ConvCheckpoint>> pending_cks;
+     runtime_.sp.on_stage_chunk = [&](int64_t done, std::string& ce) -> bool {
+         main_done = done;
+         if (!ck_on || done < ck_next) return true;
+@@ -336,11 +340,13 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
+             }
+         }
+         std::string se;
+-        if (!whole[0].ids.empty() &&
+-            (!basalt::core::conversation_checkpoint_save_layers(whole[0], last.ss, runtime_.g, last.l0, last.l1, se) ||
+-             !runtime_.checkpoint_at(p0 + T, &whole))) {
+-            ce = "saving a conversation checkpoint failed" + (se.empty() ? runtime_.ckpt_why : ": " + se);
+-            return false;
++        if (!whole[0].ids.empty()) {
++            if (!basalt::core::conversation_checkpoint_save_layers(whole[0], last.ss, runtime_.g, last.l0, last.l1, se)) {
++                ce = "saving a conversation checkpoint failed" + (se.empty() ? runtime_.ckpt_why : ": " + se);
++                return false;
++            }
++            pending_cks.emplace_back(p0 + T, std::move(whole[0]));
++            while ((int) pending_cks.size() > runtime_.o.prompt_cache) pending_cks.erase(pending_cks.begin());
+         }
+         // its last chunk before the kept one: every stage is done with its own
+         if (p0 + T >= c_cut.load() && !state_back(p0 + T, ce)) return false;
+@@ -371,6 +377,18 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
+             "; " + std::to_string(n_tok) + " tokens in chunks of " + std::to_string(chunk) + ", head " +
+             std::to_string(head) + ")";
+     }
++    if (ok && given) {
++        for (auto& [pos, ck] : pending_cks) {
++            if (pos > given_at) continue;
++            std::vector<ConvCheckpoint> whole(1);
++            whole[0] = std::move(ck);
++            if (!runtime_.checkpoint_at(pos, &whole)) {
++                ok = false;
++                e = "saving a conversation checkpoint failed" + runtime_.ckpt_why;
++                break;
++            }
++        }
++    }
+     // KV streaming: the stages wrote their layers' host copies, so a block resident before may be stale
+     if (given && runtime_.g.n_qsa_layers() > 0 && runtime_.rsp->qsa_states[runtime_.rsp->qsa_primary()].kv_mode == 1) {
+         const basalt::core::OnDevice on0(0);
+-- 
+2.39.5
+
