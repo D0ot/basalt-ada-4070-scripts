@@ -5,7 +5,7 @@
 * **原始测试报告与证据目录**：
   * 自动汇总测试报告：`docs/basalt_ada_test_results_iteration11.md`（原始日志 `/tmp/basalt-iter11-full-20261207-155500`）
   * 纯自回归 `T=1` 可控消融原始 JSON：`/tmp/basalt-iter11-full-20261207-155500/ab_t1_q8_{1,0}.json`
-* **双仓版本对齐**：外层脚本仓 `D0ot/basalt-ada-4070-scripts` (`iter/v11`) <-> 内层引擎仓 `D0ot/Basalt-Ada` (`iter/v11` @ `0ec0d28efe1d`，基于 `iter/v10-gsq@83a056cd8998` 新增 6 笔线性语义化原子提交 `patch/0038..0043-*.patch`，全量 `0001..0043` 同步归档至 `iteration11_patches.tgz` 且经 `git am` 0-diff 回放至 `5d0151ade4ef` 验证通过；零 CMake 侵入修改；隔离构建 `Basalt-Ada/build-v11/` 全部 31 个目标，已激活至 `Basalt-Ada/bin/`)
+* **双仓版本对齐**：外层脚本仓 `D0ot/basalt-ada-4070-scripts` (`iter/v11`) <-> 内层引擎仓 `D0ot/Basalt-Ada` (`iter/v11` @ `0ec0d28efe1d`，基于 `iter/v10-gsq@83a056cd8998` 新增 6 笔线性语义化原子提交 `patch/0038..0043-*.patch`，全量 `patch/0001..0043-*.patch` 经 `git am` 0-diff 回放至 `5d0151ade4ef` 验证通过；零 CMake 侵入修改；隔离构建 `Basalt-Ada/build-v11/` 全部 31 个目标，已激活至 `Basalt-Ada/bin/`)
 * **硬件基线**：NVIDIA GeForce RTX 4070 12 GB（`sm_89`, 46 SMs, Driver `620.85.02`, CUDA `13.2.51`, `clocks.max.memory = 11,901 MHz` / `200.00 W`, 基准前空闲显存 `11,922 MiB`）+ AMD Ryzen 9 9950X（16C/32T, AVX-512/AVX-VNNI）+ 64 GB DDR5-6000 + ZRAM（`16 GiB zstd`）+ Samsung 990 Pro NVMe SSD（`Linux 7.3.7-arch1-1`, `ulimit -l = 8192`）
 * **无损标准**：全程 **100% 严格无损**（`relaxed-drafting = 0.0`，`basalt-bench -o json` 校验 `lossy = []`，固定随机种子 `seed = 42`，触发主体 `agent`）
 
@@ -40,7 +40,7 @@
 
 ## 2. `Basalt-Ada` 语义化提交与补丁归档清单（`0038..0043`）
 
-基线：`iter/v10-gsq` (`83a056cd8998`，已含 `0001..0037`)；以下 6 笔提交归档于 `patch/0038..0043-*.patch` 并全量打包至 `iteration11_patches.tgz`（43 份补丁在临时克隆中基于 `5d0151ade4ef` 执行 `git am` 回放，与 `iter/v11@0ec0d28efe1d` **0 diff**）：
+基线：`iter/v10-gsq` (`83a056cd8998`，已含 `0001..0037`)；以下 6 笔提交归档于 `patch/0038..0043-*.patch`（全量 43 份补丁在临时克隆中基于 `5d0151ade4ef` 执行 `git am` 回放，与 `iter/v11@0ec0d28efe1d` **0 diff**）：
 
 | 补丁序号 | Commit SHA | Commit 标题（Conventional Commits） | 验证摘要 |
 | :---: | :---: | :--- | :--- |

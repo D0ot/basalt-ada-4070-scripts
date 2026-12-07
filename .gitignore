@@ -13,3 +13,5 @@ Basalt-Ada/
 docs/basalt_ada_test_results_*.md
 __pycache__/
 *.pyc
+*_patches.tgz
+*_patches.tar.gz

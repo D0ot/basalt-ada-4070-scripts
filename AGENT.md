@@ -41,7 +41,7 @@
 | **CPU / RAM** | AMD Ryzen 9 9950X（16C/32T，`avx512f/bw/vl/dq/vnni/vbmi/bf16 + bmi2`，RAM 读速 `76.6 GB/s`）/ 64 GB DDR5-6000 + 16 GiB ZRAM |
 | **CUDA / 编译器** | CUDA Toolkit `13.2.51`（`/opt/cuda/bin/nvcc`）+ `gcc-15` / `g++-15`（`15.3.0`）+ `cmake 4.5.1` + `ninja 1.13.2` |
 | **Python 环境** | `uv 0.13.10` + 独立虚拟环境 `Basalt-Ada/.venv`（`CPython 3.12.12`） |
-| **引擎基线** | 上游 `5d0151ade4ef` + 本地 `sm_89` 严格无损补丁栈 `patch/0001..0043-*.patch`（`iteration11_patches.tgz`，`relaxed-drafting = 0.0`） |
+| **引擎基线** | 上游 `5d0151ade4ef` + 本地 `sm_89` 严格无损补丁栈 `patch/0001..0043-*.patch`（`relaxed-drafting = 0.0`） |
 
 ## 3. 目录与 9 套正交配置矩阵索引
 
@@ -51,7 +51,7 @@
 | `run-qwen4.sh` | **统一服务启动脚本**（面向 3 大日常场景路由 6 套正交 v2 JSON 配置与零文件 CLI 诊断覆盖） |
 | `configs/qwen4-{iq4,q5}-{256k,512k,dual}.json` | **6 套精简正交 v2 生产配置**（区分量化 `alias`：`qwen4-35b-a3b-ud-iq4_xs` 与 `qwen4-35b-a3b-ud-q5_k_xl`，全程 `rd=0.0` 严格无损，内置 `temp=0.6, top-p=0.95, top-k=20, kv-pool=true, answer-room=auto, conversation-cache-eviction=value`） |
 | `tests/test-iter8.sh`、`tests/test-iter9.sh`、`tests/test-iter10.sh` | 各轮确定性一键回归与 A/B 实测脚本（`seed=42`） |
-| `patch/0001..0043-*.patch` | 当前 `iter/v11` 相对上游 `5d0151ade4ef` 的 43 份可重放 `git format-patch` 序列（打包备份于 `iteration11_patches.tgz`） |
+| `patch/0001..0043-*.patch` | 当前 `iter/v11` 相对上游 `5d0151ade4ef` 的 43 份可重放 `git format-patch` 序列（纯文本直接归档，不再额外保留 `.tgz` 压缩包） |
 | `docs/basalt_ada_deployment_plan_iteration10.md` | **Iteration 10 架构演进、17 笔原子提交 bisect 映射表与本地 Agent 标准实施手册** |
 | `docs/basalt_ada_implementation_report_iteration10.md` | **Iteration 10 实测验证与实施总结报告**（全 22 项门禁 + `v9` vs `v10` 严格无损 A/B 对标） |
 | `scripts/pack-gsq-rco.sh` | **GSQ-RCO + INT8 (`Q8_0`) Engram 五阶段可审计打包与 `--verify` 回读脚本**（自动产出 `docs/basalt_ada_gsq_model_prep_{manifest.json,report.md}`） |
