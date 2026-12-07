@@ -1,0 +1,273 @@
+{
+  "timestamp": "2026-12-08T02:12:56+0800",
+  "mode": "gsq",
+  "build": "v12",
+  "temperature": 0.6,
+  "seeds": [
+    42,
+    43,
+    44,
+    45,
+    46
+  ],
+  "compiler": "/usr/bin/g++-15",
+  "max_tokens": 6144,
+  "ledger_tokens": 32768,
+  "problem_ids": [
+    "cpp01_constexpr_crc32",
+    "cpp02_move_ring_queue",
+    "cpp03_interval_set",
+    "cpp04_lru_ttl_cache",
+    "cpp05_lex_topo_sort",
+    "cpp06_strict_utf8",
+    "cpp07_dijkstra_path",
+    "cpp08_arith_parser"
+  ],
+  "thresholds": [
+    {
+      "rd": 0.0,
+      "cpp_compile_rate": 0.625,
+      "cpp_pass_at_1": 0.5,
+      "cpp_pass_at_k": 1.0,
+      "cpp_truncated": 0,
+      "cpp_total": 40,
+      "ledger_em": 1.0,
+      "tool_valid_rate": 1.0,
+      "mean_tps": 345.0402408534255,
+      "mean_dl": 4.154115205798082,
+      "relaxed_kept": 0,
+      "relaxed_accepted": 112124,
+      "relaxed_kept_pct": 0.0,
+      "per_cpp": {
+        "cpp01_constexpr_crc32": {
+          "passed": 1,
+          "total": 5
+        },
+        "cpp02_move_ring_queue": {
+          "passed": 1,
+          "total": 5
+        },
+        "cpp03_interval_set": {
+          "passed": 2,
+          "total": 5
+        },
+        "cpp04_lru_ttl_cache": {
+          "passed": 2,
+          "total": 5
+        },
+        "cpp05_lex_topo_sort": {
+          "passed": 5,
+          "total": 5
+        },
+        "cpp06_strict_utf8": {
+          "passed": 3,
+          "total": 5
+        },
+        "cpp07_dijkstra_path": {
+          "passed": 4,
+          "total": 5
+        },
+        "cpp08_arith_parser": {
+          "passed": 2,
+          "total": 5
+        }
+      }
+    },
+    {
+      "rd": 0.4,
+      "cpp_compile_rate": 0.625,
+      "cpp_pass_at_1": 0.45,
+      "cpp_pass_at_k": 0.875,
+      "cpp_truncated": 0,
+      "cpp_total": 40,
+      "ledger_em": 1.0,
+      "tool_valid_rate": 1.0,
+      "mean_tps": 356.6204561607174,
+      "mean_dl": 4.367390899456449,
+      "relaxed_kept": 3697,
+      "relaxed_accepted": 115777,
+      "relaxed_kept_pct": 0.03193207631913074,
+      "per_cpp": {
+        "cpp01_constexpr_crc32": {
+          "passed": 1,
+          "total": 5
+        },
+        "cpp02_move_ring_queue": {
+          "passed": 2,
+          "total": 5
+        },
+        "cpp03_interval_set": {
+          "passed": 0,
+          "total": 5
+        },
+        "cpp04_lru_ttl_cache": {
+          "passed": 2,
+          "total": 5
+        },
+        "cpp05_lex_topo_sort": {
+          "passed": 5,
+          "total": 5
+        },
+        "cpp06_strict_utf8": {
+          "passed": 2,
+          "total": 5
+        },
+        "cpp07_dijkstra_path": {
+          "passed": 2,
+          "total": 5
+        },
+        "cpp08_arith_parser": {
+          "passed": 4,
+          "total": 5
+        }
+      }
+    },
+    {
+      "rd": 0.35,
+      "cpp_compile_rate": 0.625,
+      "cpp_pass_at_1": 0.425,
+      "cpp_pass_at_k": 0.75,
+      "cpp_truncated": 0,
+      "cpp_total": 40,
+      "ledger_em": 1.0,
+      "tool_valid_rate": 1.0,
+      "mean_tps": 367.50913865975497,
+      "mean_dl": 4.5553111238478055,
+      "relaxed_kept": 3874,
+      "relaxed_accepted": 113161,
+      "relaxed_kept_pct": 0.03423440938132395,
+      "per_cpp": {
+        "cpp01_constexpr_crc32": {
+          "passed": 0,
+          "total": 5
+        },
+        "cpp02_move_ring_queue": {
+          "passed": 1,
+          "total": 5
+        },
+        "cpp03_interval_set": {
+          "passed": 0,
+          "total": 5
+        },
+        "cpp04_lru_ttl_cache": {
+          "passed": 2,
+          "total": 5
+        },
+        "cpp05_lex_topo_sort": {
+          "passed": 4,
+          "total": 5
+        },
+        "cpp06_strict_utf8": {
+          "passed": 5,
+          "total": 5
+        },
+        "cpp07_dijkstra_path": {
+          "passed": 4,
+          "total": 5
+        },
+        "cpp08_arith_parser": {
+          "passed": 1,
+          "total": 5
+        }
+      }
+    },
+    {
+      "rd": 0.3,
+      "cpp_compile_rate": 0.75,
+      "cpp_pass_at_1": 0.55,
+      "cpp_pass_at_k": 1.0,
+      "cpp_truncated": 1,
+      "cpp_total": 40,
+      "ledger_em": 1.0,
+      "tool_valid_rate": 1.0,
+      "mean_tps": 370.2338100546989,
+      "mean_dl": 4.591282934280509,
+      "relaxed_kept": 4489,
+      "relaxed_accepted": 115923,
+      "relaxed_kept_pct": 0.0387239805733116,
+      "per_cpp": {
+        "cpp01_constexpr_crc32": {
+          "passed": 3,
+          "total": 5
+        },
+        "cpp02_move_ring_queue": {
+          "passed": 2,
+          "total": 5
+        },
+        "cpp03_interval_set": {
+          "passed": 1,
+          "total": 5
+        },
+        "cpp04_lru_ttl_cache": {
+          "passed": 3,
+          "total": 5
+        },
+        "cpp05_lex_topo_sort": {
+          "passed": 4,
+          "total": 5
+        },
+        "cpp06_strict_utf8": {
+          "passed": 3,
+          "total": 5
+        },
+        "cpp07_dijkstra_path": {
+          "passed": 5,
+          "total": 5
+        },
+        "cpp08_arith_parser": {
+          "passed": 1,
+          "total": 5
+        }
+      }
+    },
+    {
+      "rd": 0.2,
+      "cpp_compile_rate": 0.675,
+      "cpp_pass_at_1": 0.525,
+      "cpp_pass_at_k": 0.875,
+      "cpp_truncated": 0,
+      "cpp_total": 40,
+      "ledger_em": 1.0,
+      "tool_valid_rate": 1.0,
+      "mean_tps": 372.4191238477242,
+      "mean_dl": 4.664419226002449,
+      "relaxed_kept": 5867,
+      "relaxed_accepted": 116302,
+      "relaxed_kept_pct": 0.050446251999105775,
+      "per_cpp": {
+        "cpp01_constexpr_crc32": {
+          "passed": 0,
+          "total": 5
+        },
+        "cpp02_move_ring_queue": {
+          "passed": 2,
+          "total": 5
+        },
+        "cpp03_interval_set": {
+          "passed": 2,
+          "total": 5
+        },
+        "cpp04_lru_ttl_cache": {
+          "passed": 1,
+          "total": 5
+        },
+        "cpp05_lex_topo_sort": {
+          "passed": 5,
+          "total": 5
+        },
+        "cpp06_strict_utf8": {
+          "passed": 4,
+          "total": 5
+        },
+        "cpp07_dijkstra_path": {
+          "passed": 5,
+          "total": 5
+        },
+        "cpp08_arith_parser": {
+          "passed": 2,
+          "total": 5
+        }
+      }
+    }
+  ]
+}
