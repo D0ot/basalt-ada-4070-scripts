@@ -1,0 +1,366 @@
+From 2ea196f4559feda03551ebd6819a1dc749c9e2a3 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Mon, 7 Dec 2026 12:05:34 +0000
+Subject: [PATCH 10/10] perf(qwen4exp): fuse Half-1 FFN inline IEEE q8_1
+ quantization and unlock 40-layer dec_moe_glue on NE=256
+
+- Add IEEE-754 block_q8_1 inline quantization mode (FusedGrArgs::xq_ieee / hc8_up_q8_kernel<TB, true>) matching quantize_q8_1_rows and dm_route_kernel bit-for-bit, with bitwise parity tests in hc8_parity.
+- Fuse Half-1 (hc_ffn_*) activation quantization directly into hc8_up_q8_kernel writing v_.nat_xq_ (BASALT_HC8_FFN_Q8, default 1) while preserving disjoint v_.sh_xq_ scratch for concurrent shared_expert_multi on sh_stream.
+- Unlock 40-layer dec_moe_glue on NE=256 (Qwen4-35B-A3B sm_89) with uncounted dm_glue_ring execution inside dm_glue_gu_kernel / dm_glue_gu1_kernel, eliminating 80 dm_route_kernel launches + 80 inter-stream event record/wait pairs per verify window and unlocking per-layer landed_ok() adaptive expert streaming.
+---
+ .../models/qwen4exp/kernels/fused_gr.hpp      |  3 +-
+ src/models/qwen4exp/decode/verify/common.hpp  | 11 +++++
+ .../qwen4exp/decode/verify/record_layer.cpp   | 29 ++++++-----
+ src/models/qwen4exp/kernels/fused_gr.cu       | 16 +++++--
+ src/models/qwen4exp/kernels/hc8_gr.cu         | 36 +++++++++++---
+ tests/models/qwen4exp/kernels/hc8_parity.cpp  | 48 +++++++++++--------
+ 6 files changed, 102 insertions(+), 41 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/fused_gr.hpp b/include/basalt/models/qwen4exp/kernels/fused_gr.hpp
+index 2c6973cd6..094fa3f4a 100644
+--- a/include/basalt/models/qwen4exp/kernels/fused_gr.hpp
++++ b/include/basalt/models/qwen4exp/kernels/fused_gr.hpp
+@@ -36,7 +36,8 @@ struct FusedGrArgs {
+     float* rs = nullptr;               ///< workspace, hc floats
+     float* inject_out = nullptr;       ///< hc floats (when w_inject)
+     float* mixed = nullptr;            ///< n_embd
+-    void* xq = nullptr;                ///< optional q8_1 row (36-byte blocks, n_embd / 32), bitwise native_quantize_q8_1(mixed)
++    void* xq = nullptr;                ///< optional q8_1 row (36-byte blocks, n_embd / 32)
++    bool xq_ieee = false;              ///< when xq != nullptr: true = bitwise quantize_q8_1_rows (MoE), false = native_quantize_q8_1
+ };
+ 
+ bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
+diff --git a/src/models/qwen4exp/decode/verify/common.hpp b/src/models/qwen4exp/decode/verify/common.hpp
+index 422fe6cc4..8e6e6fc84 100644
+--- a/src/models/qwen4exp/decode/verify/common.hpp
++++ b/src/models/qwen4exp/decode/verify/common.hpp
+@@ -82,4 +82,15 @@ inline bool hc8_inline_q8_enabled() {
+     return on;
+ }
+ 
++// BASALT_HC8_FFN_Q8 (default 1): fuse inline IEEE block_q8_1 quantization into hc8_up on Half-1 (MoE FFN, writing
++// v_.nat_xq_) and unlock 40-layer dec_moe_glue on NE=256 (eliminating 2 dm_route_kernel launches + 2 inter-stream
++// event waits per layer); set BASALT_HC8_FFN_Q8=0 for zero-rebuild A/B ablation against the v11 route+grouped path.
++inline bool hc8_ffn_q8_enabled() {
++    static const bool on = [] {
++        const char* e = std::getenv("BASALT_HC8_FFN_Q8");
++        return e == nullptr || std::atoi(e) != 0;
++    }();
++    return on;
++}
++
+ }  // namespace basalt::core::verify_detail
+diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
+index 0b4d9f8be..59af64834 100644
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -99,7 +99,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+         pending = false;
+     }
+     const size_t xq_row_bytes = (size_t) (N / 32) * 36;
+-    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, void* xq_out = nullptr) {
++    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, void* xq_out = nullptr, bool xq_ieee = false) {
+         FusedGrArgs fa[kFusedGrMaxT];
+         for (int t = 0; t < T; ++t) {
+             FusedGrArgs& a = fa[t];
+@@ -110,6 +110,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
+             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
+             a.xq = xq_out != nullptr ? static_cast<uint8_t*>(xq_out) + (size_t) t * xq_row_bytes : nullptr;
++            a.xq_ieee = xq_out != nullptr && xq_ieee;
+         }
+         fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
+                             (int) (step * kProfPer + (half == 0 ? 27 : 30)));
+@@ -242,17 +243,21 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+     // the ring on its own stream, forked after the router, joined where the side branch is
+     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
+     ring_fork = pk_ring;
++    const bool can_gr1_q8 = !dec_hc_ffn && (N % 32 == 0) && v_.nat_xq_ != nullptr && hc8_ffn_q8_enabled();
+     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
+     glue_on = false;
+-    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc_ffn && router_multi && NE == 512 && hc_fused_q8_rows_ok()) {
++    if (pk_ring && v_.dm_->ptab0 != nullptr && router_multi &&
++        ((dec_hc_ffn && NE == 512 && hc_fused_q8_rows_ok()) || (can_gr1_q8 && NE == 256))) {
+         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
+         if (!glue_on) note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
+     }
+-    // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
+-    // its three projections (gate and up side by side), and post's combine applies the gate
++    const bool gr1_q8 = can_gr1_q8 && (glue_on || (!dm && basalt::kernels::cpu::expert_layout().native));
++    // the read's router items also dot the shared expert's gate input and write its q8_1 rows (hc_fused_read only):
++    // on !dec_hc_ffn, shared_expert_multi runs concurrently on sh_stream using its own disjoint v_.sh_xq_ scratch.
+     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
+-    sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
++    sh_read = glue_on && dec_hc_ffn && NE == 512 && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
++              ((uintptr_t) w_gi->data & 15u) == 0;
+     {
+         PdlScope ps(pdl);   // after the out projection's kernel
+         if (dec_hc_ffn) {
+@@ -279,7 +284,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+             if (next_norm != nullptr) { h.pf[0] = next_norm->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float); }
+             hc_fused_read(h, cs);
+         } else {
+-            gr_read_group(1, true, v_.inj_, v_.inj2_);
++            gr_read_group(1, true, v_.inj_, v_.inj2_, gr1_q8 ? v_.nat_xq_ : nullptr, gr1_q8);
+         }
+     }
+     if (sh_fork) {
+@@ -346,10 +351,11 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+         ra.peer_cap = 0;
+         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
+         PdlScope pr(false);   // after the router's kernel: a plain launch
+-        if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
++        if (glue_on) {   // the ring's work inside post's gate/up launch (counted on hc_fused, direct dm_glue_ring on hc8)
+             glue_ring = ra;
+             glue_ring.mode = 2; glue_ring.kinds = true;
+-            glue_ring.pub_ctr = v_.dm_->pub + 4 * r; glue_ring.pub_target = hc_fused_pub_arrivals();
++            glue_ring.pub_ctr = dec_hc_ffn ? (v_.dm_->pub + 4 * r) : nullptr;
++            glue_ring.pub_target = dec_hc_ffn ? hc_fused_pub_arrivals() : 0;
+             ring_fork = false;
+         } else if (pk_ring) {   // the ring beside, CUDA0's plan and rows here
+             cudaEventRecord(v_.ev_ring_, cs);
+@@ -408,9 +414,10 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+         if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
+         }
+     }
+-    if (dm) {}   // the route kernel wrote nat_xq_
+-    else if (basalt::kernels::cpu::expert_layout().native)
+-        quantize_q8_1_rows(xm, n, N, v_.nat_xq_, cs);
++    if (dm) {}   // the route kernel (or gr1_q8 inline hc8_up_q8) wrote nat_xq_
++    else if (basalt::kernels::cpu::expert_layout().native) {
++        if (!gr1_q8) quantize_q8_1_rows(xm, n, N, v_.nat_xq_, cs);
++    }
+     else
+         quantize_q8_0_scaled(xm, v_.hit_xq_, v_.hit_xs_, (int64_t) n * N, cs);
+     stamp(step, 18);
+diff --git a/src/models/qwen4exp/kernels/fused_gr.cu b/src/models/qwen4exp/kernels/fused_gr.cu
+index ccfdd28d4..9928c3c4e 100644
+--- a/src/models/qwen4exp/kernels/fused_gr.cu
++++ b/src/models/qwen4exp/kernels/fused_gr.cu
+@@ -1,5 +1,6 @@
+ // src/models/qwen4exp/kernels/fused_gr.cu - see include/basalt/models/qwen4exp/kernels/fused_gr.hpp.
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
++#include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/kernels/bf16_bits.hpp"
+@@ -836,11 +837,15 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
+             contig = (a[t].mixed == a[0].mixed + (size_t) t * cur_n) &&
+                      (reinterpret_cast<const uint8_t*>(a[t].xq) == reinterpret_cast<const uint8_t*>(a[0].xq) + (size_t) t * xq_row);
+         }
+-        if (contig) {
+-            native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, stream);
++        if (contig && a[0].xq_ieee == a[n_tok - 1].xq_ieee) {
++            if (a[0].xq_ieee) quantize_q8_1_rows(a[0].mixed, n_tok, cur_n, a[0].xq, stream);
++            else native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, stream);
+         } else {
+             for (int t = 0; t < n_tok; ++t) {
+-                if (a[t].xq != nullptr) native_quantize_q8_1(a[t].mixed, a[t].xq, cur_n, 1, stream);
++                if (a[t].xq != nullptr) {
++                    if (a[t].xq_ieee) quantize_q8_1_rows(a[t].mixed, 1, cur_n, a[t].xq, stream);
++                    else native_quantize_q8_1(a[t].mixed, a[t].xq, cur_n, 1, stream);
++                }
+             }
+         }
+     }
+@@ -877,7 +882,10 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
+         basalt::log::error("basalt", "fused_gr_read: unsupported geometry (n_embd %d, hc_lr %d)", cur_n, cur_lr);
+         std::exit(1);
+     }
+-    if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, cur_n, 1, stream);
++    if (a.xq != nullptr) {
++        if (a.xq_ieee) quantize_q8_1_rows(a.mixed, 1, cur_n, a.xq, stream);
++        else native_quantize_q8_1(a.mixed, a.xq, cur_n, 1, stream);
++    }
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) {
+         basalt::log::error("basalt", "fused_gr_read: %s", cudaGetErrorString(e));
+diff --git a/src/models/qwen4exp/kernels/hc8_gr.cu b/src/models/qwen4exp/kernels/hc8_gr.cu
+index 74504a088..12f3a4150 100644
+--- a/src/models/qwen4exp/kernels/hc8_gr.cu
++++ b/src/models/qwen4exp/kernels/hc8_gr.cu
+@@ -12,6 +12,7 @@
+ // Every token's values come from the same operations in the same order whatever the token count, column, or xn_scratch.
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+ #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
++#include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/kernels/q8_1_finite.hpp"
+ 
+@@ -67,6 +68,7 @@ struct Hc8Gr {
+     int T, n, hc, lr, ninj;
+     bool apply;
+     bool write_q8;
++    bool write_q8_ieee;
+     float eps;
+ };
+ 
+@@ -115,6 +117,21 @@ __device__ __forceinline__ void hc8_q8_1_store_native(float xi, Hc8Q81Block* dst
+     blk->qs[lane] = q;
+     if (lane == 0) blk->ds = make_half2(__float2half(q8_1_finite_ftz(d)), __float2half(q8_1_finite_ftz(sum)));
+ }
++// Exact IEEE-754 PTX/intrinsics matching quantize_q8_1_rows / dm_route_kernel (iq_kernels.cu, built without --use_fast_math)
++// bit for bit on Half-1 MoE FFN activations (v_.nat_xq_).
++__device__ __forceinline__ void hc8_q8_1_store_ieee(float xi, Hc8Q81Block* dst_row, int blk_idx, int lane) {
++    float amax = fabsf(xi), sum = xi;
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
++        sum += __shfl_xor_sync(0xffffffffu, sum, o, 32);
++    }
++    const float d = q8_1_finite(amax / 127.0f);
++    const int8_t q = q8_1_quant(xi, d, amax);
++    Hc8Q81Block* blk = dst_row + blk_idx;
++    blk->qs[lane] = q;
++    if (lane == 0) blk->ds = q8_1_ds(d, sum);
++}
+ 
+ // one CTA per (stream, token), vectorized float4 with register residency up to n <= 4096
+ __device__ void hc8_norm(const Hc8Gr& p, int c, int t) {
+@@ -431,7 +448,7 @@ __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) {
+ // block_q8_1: preserves the exact 8-lane sub-warp dot accumulation (bitwise identical mixed), stages the 32 columns per
+ // token in conflict-free padded smix[TB][33], writes coalesced 32-lane mixed rows, and quantizes 1 block_q8_1 per token
+ // inline without a separate native_quantize_q8_1 launch or global-memory round-trip.
+-template <int TB>
++template <int TB, bool IEEE_Q8 = false>
+ __global__ void __launch_bounds__(UP_Q8_THREADS) hc8_up_q8_kernel(Hc8Gr p) {
+     extern __shared__ __align__(16) float4 slo4[];   // [TB][ng * 9]
+     __shared__ float smix[TB][33];
+@@ -523,7 +540,8 @@ __global__ void __launch_bounds__(UP_Q8_THREADS) hc8_up_q8_kernel(Hc8Gr p) {
+     if (warp < TB) {
+         const float xi = smix[warp][lane];
+         p.mixed[warp][d0 + lane] = xi;
+-        hc8_q8_1_store_native(xi, p.xq[warp], (int) blockIdx.x, lane);
++        if constexpr (IEEE_Q8) hc8_q8_1_store_ieee(xi, p.xq[warp], (int) blockIdx.x, lane);
++        else hc8_q8_1_store_native(xi, p.xq[warp], (int) blockIdx.x, lane);
+     }
+ }
+ 
+@@ -589,14 +607,19 @@ void launch_hc8_down_up(const Hc8Gr& p, cudaStream_t st) {
+     if (p.lr % G8 == 0) {
+         const size_t up_smem = (size_t) TB * (size_t) (p.lr / G8) * 9 * sizeof(float4);
+         if (p.write_q8) {
+-            hc8_up_q8_kernel<TB><<<(unsigned) (p.n / (UP_Q8_WARPS * 4)), UP_Q8_THREADS, up_smem, st>>>(p);
++            const unsigned grid = (unsigned) (p.n / (UP_Q8_WARPS * 4));
++            if (p.write_q8_ieee) hc8_up_q8_kernel<TB, true><<<grid, UP_Q8_THREADS, up_smem, st>>>(p);
++            else hc8_up_q8_kernel<TB, false><<<grid, UP_Q8_THREADS, up_smem, st>>>(p);
+         } else {
+             hc8_up_kernel<TB><<<(unsigned) ((p.n + UP_WARPS * 4 - 1) / (UP_WARPS * 4)), UP_THREADS, up_smem, st>>>(p);
+         }
+     } else {
+         hc8_up_generic_kernel<<<(unsigned) ((p.n + 7) / 8), 256, 0, st>>>(p);
+         if (p.write_q8) {
+-            for (int t = 0; t < TB; ++t) native_quantize_q8_1(p.mixed[t], p.xq[t], p.n, 1, st);
++            for (int t = 0; t < TB; ++t) {
++                if (p.write_q8_ieee) quantize_q8_1_rows(p.mixed[t], 1, p.n, p.xq[t], st);
++                else native_quantize_q8_1(p.mixed[t], p.xq[t], p.n, 1, st);
++            }
+         }
+     }
+ }
+@@ -628,7 +651,8 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t
+         const FusedGrArgs& x = a[t];
+         if (!x.R || !x.w_norm || !x.lo || !x.rs || !x.mixed || (inj && !x.inject_out) || x.apply != a[0].apply ||
+             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+-            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || ((x.xq != nullptr) != (a[0].xq != nullptr))) {
++            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || ((x.xq != nullptr) != (a[0].xq != nullptr)) ||
++            (x.xq != nullptr && x.xq_ieee != a[0].xq_ieee)) {
+             basalt::log::error("basalt", "hc8_gr_read: invalid arguments for token %d", t);
+             std::exit(1);
+         }
+@@ -642,7 +666,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t
+     p.qu = vu.q; p.su = vu.s; p.su_row = vu.srow;
+     if (inj) { p.qi = vi.q; p.si = vi.s; p.si_row = vi.srow; }
+     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
+-    p.apply = a[0].apply; p.write_q8 = (a[0].xq != nullptr); p.eps = a[0].eps;
++    p.apply = a[0].apply; p.write_q8 = (a[0].xq != nullptr); p.write_q8_ieee = (a[0].xq != nullptr && a[0].xq_ieee); p.eps = a[0].eps;
+     cudaStream_t st = (cudaStream_t) stream;
+     hc8_norm_kernel<<<dim3((unsigned) hc, (unsigned) n_tok), NORM_THREADS, 0, st>>>(p);
+     switch (n_tok) {
+diff --git a/tests/models/qwen4exp/kernels/hc8_parity.cpp b/tests/models/qwen4exp/kernels/hc8_parity.cpp
+index 56c1bb51b..545dcf041 100644
+--- a/tests/models/qwen4exp/kernels/hc8_parity.cpp
++++ b/tests/models/qwen4exp/kernels/hc8_parity.cpp
+@@ -15,6 +15,7 @@
+ #include "basalt/models/qwen4exp/kernels/gr.hpp"
+ #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+ #include "basalt/models/qwen4exp/prefill/gemm.hpp"
++#include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -243,7 +244,8 @@ int main(int argc, char** argv) {
+         uint8_t *dxq_fused = nullptr, *dxq_ref = nullptr;
+         cudaMalloc((void**) &dxq_fused, (size_t) TM * xq_row);
+         cudaMalloc((void**) &dxq_ref, (size_t) TM * xq_row);
+-        auto run2048_q8 = [&](Out& out, uint8_t* xq_buf, const std::vector<int>& tok, bool apply, float* xn_buf, bool inject) {
++        auto run2048_q8 = [&](Out& out, uint8_t* xq_buf, const std::vector<int>& tok, bool apply, float* xn_buf,
++                              bool inject, bool ieee = false) {
+             cudaMemcpy(out.R, R.data(), (size_t) TM * D2 * 4, cudaMemcpyHostToDevice);
+             cudaMemset(xq_buf, 0xa5, (size_t) TM * xq_row);
+             K::FusedGrArgs a[K::kFusedGrMaxT];
+@@ -258,34 +260,42 @@ int main(int argc, char** argv) {
+                 x.eps = EPS; x.lo = out.lo + (size_t) t * LR2; x.rs = out.rs + (size_t) t * HC;
+                 x.inject_out = out.io + (size_t) t * HC; x.mixed = out.mix + (size_t) t * N2;
+                 x.xq = xq_buf + (size_t) t * xq_row;
++                x.xq_ieee = ieee;
+             }
+             expect(K::hc8_gr_read_multi(a, (int) tok.size(), N2, HC, st_q8, xn_buf), "hc8_gr_read_multi 2048 q8");
+             cudaStreamSynchronize(st_q8);
+         };
+-        bool ok_q8 = true;
+-        for (int inject : {1, 0}) {
+-            run2048_q8(o[2], dxq_fused, all, true, o[2].xn, inject != 0);
+-            const std::vector<float> q8_mix = get(o[2].mix, (size_t) TM * N2);
+-            ok_q8 = ok_q8 && std::memcmp(q8_mix.data(), ref_mix.data(), (size_t) TM * N2 * 4) == 0;
+-            K::native_quantize_q8_1(o[2].mix, dxq_ref, N2, TM, st_q8);
+-            cudaStreamSynchronize(st_q8);
+-            std::vector<uint8_t> hq_f((size_t) TM * xq_row), hq_r((size_t) TM * xq_row);
+-            cudaMemcpy(hq_f.data(), dxq_fused, hq_f.size(), cudaMemcpyDeviceToHost);
+-            cudaMemcpy(hq_r.data(), dxq_ref, hq_r.size(), cudaMemcpyDeviceToHost);
+-            ok_q8 = ok_q8 && std::memcmp(hq_f.data(), hq_r.data(), hq_f.size()) == 0;
++        bool ok_q8 = true, ok_q8_ieee = true;
++        for (int ieee_mode : {0, 1}) {
++            const bool ieee = (ieee_mode != 0);
++            bool& flag = ieee ? ok_q8_ieee : ok_q8;
++            for (int inject : {1, 0}) {
++                run2048_q8(o[2], dxq_fused, all, true, o[2].xn, inject != 0, ieee);
++                const std::vector<float> q8_mix = get(o[2].mix, (size_t) TM * N2);
++                flag = flag && std::memcmp(q8_mix.data(), ref_mix.data(), (size_t) TM * N2 * 4) == 0;
++                if (ieee) K::quantize_q8_1_rows(o[2].mix, TM, N2, dxq_ref, st_q8);
++                else K::native_quantize_q8_1(o[2].mix, dxq_ref, N2, TM, st_q8);
++                cudaStreamSynchronize(st_q8);
++                std::vector<uint8_t> hq_f((size_t) TM * xq_row), hq_r((size_t) TM * xq_row);
++                cudaMemcpy(hq_f.data(), dxq_fused, hq_f.size(), cudaMemcpyDeviceToHost);
++                cudaMemcpy(hq_r.data(), dxq_ref, hq_r.size(), cudaMemcpyDeviceToHost);
++                flag = flag && std::memcmp(hq_f.data(), hq_r.data(), hq_f.size()) == 0;
+ 
+-            for (const auto& sub : std::vector<std::vector<int>>{{0}, {6, 2}, {5, 1, 7, 0}}) {
+-                run2048_q8(o[2], dxq_fused, sub, true, (sub.size() == 1 ? nullptr : o[2].xn), inject != 0);
+-                std::vector<uint8_t> hq_sub((size_t) TM * xq_row);
+-                cudaMemcpy(hq_sub.data(), dxq_fused, hq_sub.size(), cudaMemcpyDeviceToHost);
+-                for (int t : sub) {
+-                    ok_q8 = ok_q8 && std::memcmp(hq_sub.data() + (size_t) t * xq_row,
+-                                                 hq_r.data() + (size_t) t * xq_row, xq_row) == 0;
++                for (const auto& sub : std::vector<std::vector<int>>{{0}, {6, 2}, {5, 1, 7, 0}}) {
++                    run2048_q8(o[2], dxq_fused, sub, true, (sub.size() == 1 ? nullptr : o[2].xn), inject != 0, ieee);
++                    std::vector<uint8_t> hq_sub((size_t) TM * xq_row);
++                    cudaMemcpy(hq_sub.data(), dxq_fused, hq_sub.size(), cudaMemcpyDeviceToHost);
++                    for (int t : sub) {
++                        flag = flag && std::memcmp(hq_sub.data() + (size_t) t * xq_row,
++                                                   hq_r.data() + (size_t) t * xq_row, xq_row) == 0;
++                    }
+                 }
+             }
+         }
+         std::printf("read 2048x256 inline q8_1 vs native_quantize_q8_1: %s\n", ok_q8 ? "bitwise" : "DIFFERS");
++        std::printf("read 2048x256 inline q8_1 (IEEE) vs quantize_q8_1_rows: %s\n", ok_q8_ieee ? "bitwise" : "DIFFERS");
+         expect(ok_q8, "2048x256 inline q8_1 bitwise parity");
++        expect(ok_q8_ieee, "2048x256 inline q8_1 IEEE bitwise parity");
+         cudaStreamDestroy(st_q8);
+         cudaFree(dxq_fused); cudaFree(dxq_ref);
+         cudaFree(dwd2); cudaFree(dwu2); cudaFree(dwi2);
+-- 
+2.39.5
+

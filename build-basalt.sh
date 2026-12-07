@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASALT_DIR="$ROOT/Basalt-Ada"
 BIN_DIR="$BASALT_DIR/bin"
+DEFAULT_BUILD_DIR="Basalt-Ada/build-v12"
 SHIPPED_EXES=(basalt basalt-bench basalt-probe basalt-vision)
 
 usage() {
@@ -107,7 +108,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --use)
       ACTION="use"
-      VER="$(normalize_ver "${2:?--use requires a version like v9 or v10}")"
+      VER="$(normalize_ver "${2:?--use requires a version like v11 or v12}")"
       shift 2
       ;;
     --snapshot-bin)
@@ -217,7 +218,7 @@ if [[ -z "$VER" ]]; then
   if [[ -n "$ENGINE_VER" ]]; then
     VER="$ENGINE_VER"
   else
-    echo "ERROR: Basalt-Ada is on '$ENGINE_BR' (not iter/v<N>); pass explicit version (e.g. ./build-basalt.sh v11)" >&2
+    echo "ERROR: Basalt-Ada is on '$ENGINE_BR' (not iter/v<N>); pass explicit version (e.g. ./build-basalt.sh v12)" >&2
     exit 2
   fi
 fi

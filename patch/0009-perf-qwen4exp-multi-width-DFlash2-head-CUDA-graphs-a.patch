@@ -1,0 +1,177 @@
+From 859cd52238de965360731746c630af9a7cffe8c2 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Mon, 7 Dec 2026 12:03:21 +0000
+Subject: [PATCH 09/10] perf(qwen4exp): multi-width DFlash2 head CUDA graphs
+ and adaptive 4/7-column Listed head gating
+
+- Expand QfnDflash2::draft_graphs_ to cache per-width head CUDA graphs across 1 <= n_draft <= block_size - 1 with per-width 1-pass ungraphed initialization via head_warm_mask_ (preventing illegal occupancy/attribute calls inside stream capture).
+- Add lossless adaptive 4/7-column Listed draft-head gating (BASALT_DF2_DYN_HEAD, default 1) in QfnRequest: switches n_draft from 7 to 4 in low-acceptance thinking regimes (full_ema < 0.15, T <= 3, a <= 1, low 3rd-draft confidence), cutting Listed LM head GEMV, row_logprobs, and selector work by ~43% while preserving immediate 7-draft recovery when confidence rises.
+---
+ .../basalt/models/qwen4exp/decode/dflash2.hpp |  3 +-
+ src/models/qwen4exp/decode/dflash2.cpp        | 19 ++++++++---
+ src/models/qwen4exp/serve/qfn_decode.cpp      | 34 ++++++++++++++++---
+ src/models/qwen4exp/serve/qfn_request.hpp     |  1 +
+ 4 files changed, 47 insertions(+), 10 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/decode/dflash2.hpp b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+index af40b89e4..a6ba54dd0 100644
+--- a/include/basalt/models/qwen4exp/decode/dflash2.hpp
++++ b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+@@ -202,10 +202,11 @@ private:
+     int64_t commit_pos0_ = 0;
+     int commit_next_l_ = 0;
+ 
+-    // Per-layer CUDA graphs for DFlash2 draft (#1488).
++    // Per-layer + multi-width head CUDA graphs for DFlash2 draft (#1488).
+     std::vector<cudaGraphExec_t> draft_graphs_;
+     bool graphs_on_ = true;
+     int64_t draft_rounds_ = 0;
++    uint32_t head_warm_mask_ = 0;
+ 
+     // Unified resident pinned host I/O slices for both commit_kv_from_acc and async draft_launch/draft_wait.
+     void* host_io_ = nullptr;
+diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
+index f4b987c67..d4fbef780 100644
+--- a/src/models/qwen4exp/decode/dflash2.cpp
++++ b/src/models/qwen4exp/decode/dflash2.cpp
+@@ -79,6 +79,7 @@ void QfnDflash2::release() {
+     draft_graphs_.clear();
+     graphs_on_ = true;
+     draft_rounds_ = 0;
++    head_warm_mask_ = 0;
+     commit_pending_ = false;
+     commit_n_ = 0;
+     commit_pos0_ = 0;
+@@ -1101,8 +1102,14 @@ void QfnDflash2::draft_part(int k, const NativeEmbed* emb, int n_draft, cudaStre
+ }
+ 
+ void QfnDflash2::run_draft_part(int k, const NativeEmbed* emb, int n_draft, cudaStream_t stream, bool& head_ok) {
+-    if (graphs_on_ && n_draft == block_size_ - 1 && draft_graphs_.size() == (size_t) n_layers_ + 1) {
+-        cudaGraphExec_t& g = draft_graphs_[(size_t) k];
++    const int D1 = block_size_ - 1;
++    const bool is_head = (k == n_layers_);
++    const uint32_t wbit = (is_head && n_draft >= 1 && n_draft <= 31) ? (1u << n_draft) : 0u;
++    const bool width_ok = is_head ? (n_draft >= 1 && n_draft <= D1 && (head_warm_mask_ & wbit) != 0u)
++                                  : (n_draft == D1);
++    if (graphs_on_ && D1 > 0 && width_ok && draft_graphs_.size() == (size_t) (n_layers_ + D1)) {
++        const size_t slot = is_head ? (size_t) (n_layers_ + n_draft - 1) : (size_t) k;
++        cudaGraphExec_t& g = draft_graphs_[slot];
+         if (!g) {
+             cudaGraph_t graph = nullptr;
+             bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
+@@ -1125,6 +1132,7 @@ void QfnDflash2::run_draft_part(int k, const NativeEmbed* emb, int n_draft, cuda
+         graphs_on_ = false;
+     }
+     draft_part(k, emb, n_draft, stream, head_ok);
++    if (is_head && head_ok && wbit != 0u) head_warm_mask_ |= wbit;
+ }
+ 
+ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaStream_t stream, std::string& err,
+@@ -1165,9 +1173,10 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
+     }
+ 
+     const int n_draft = std::min(D1, max_drafts);
+-    // Run full-width round 0 ungraphed so every kernel initializes once before CUDA graph capture (#1488).
+-    if (draft_graphs_.empty() && draft_rounds_ > 0) draft_graphs_.assign((size_t) n_layers_ + 1, nullptr);
+-    if (n_draft == D1) ++draft_rounds_;
++    // Run round 0 ungraphed (plus 1 ungraphed head pass per distinct n_draft via head_warm_mask_) so every kernel
++    // initializes once before CUDA graph capture (#1488).
++    if (draft_graphs_.empty() && draft_rounds_ > 0 && D1 > 0) draft_graphs_.assign((size_t) (n_layers_ + D1), nullptr);
++    if (n_draft > 0) ++draft_rounds_;
+ 
+     bool head_ok = true;
+     for (int l = 0; l < n_layers_; ++l) {
+diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
+index e11e0e175..9a5b1a65d 100644
+--- a/src/models/qwen4exp/serve/qfn_decode.cpp
++++ b/src/models/qwen4exp/serve/qfn_decode.cpp
+@@ -19,6 +19,16 @@ FILE* tk_log_file() {
+         ? std::fopen((basalt::core::diagnostics().draft_log + ".tk").c_str(), "a") : nullptr;
+     return f;
+ }
++// BASALT_DF2_DYN_HEAD (default 1): adaptively score 4 vs 7 Listed draft-head columns in low-acceptance thinking
++// regimes (full_ema < 0.15, T <= 3, a <= 1, and low 3rd-draft confidence), keeping 100% lossless target verification;
++// set BASALT_DF2_DYN_HEAD=0 to force full 7-column head scoring on every round for A/B ablation.
++bool df2_dyn_head_enabled() {
++    static const bool on = [] {
++        const char* e = std::getenv("BASALT_DF2_DYN_HEAD");
++        return e == nullptr || std::atoi(e) != 0;
++    }();
++    return on;
++}
+ }  // namespace
+ 
+ QfnRequest::DecSnap QfnRequest::dec_snap() {
+@@ -78,6 +88,7 @@ void QfnRequest::decode_state_begin() {
+     if (runtime_.pipe_on) runtime_.mtp.set_max_drafts((pair_req ? basalt::core::kMtpChainMax : runtime_.S_mtp) - 1);
+     pair_runs = 0;
+     pair_holds = 0;
++    df_drafts_avail_ = runtime_.dflash2_on ? std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts()) : 0;
+ }
+ 
+ void QfnRequest::decode_stats_begin() {
+@@ -118,7 +129,8 @@ inline int QfnRequest::draft_window() {
+     int T = 1;
+         if (held.on) T = held.T;
+         else if (runtime_.dflash2_on) {
+-            const int n_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
++            const int max_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
++            const int n_dr = df_drafts_avail_ > 0 ? std::min(max_dr, df_drafts_avail_) : max_dr;
+             T = n_dr > 0 ? std::clamp(runtime_.policy->window(dprob.data(), n_dr), 1, 1 + n_dr) : 1;
+         } else
+         while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
+@@ -130,7 +142,8 @@ inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+             const int k = runtime_.sfx->propose(runtime_.S - 1, sbuf.data());
+             sfx_match = runtime_.sfx->last_match();
+             if (runtime_.dflash2_on) {
+-                const int n_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
++                const int max_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
++                const int n_df = df_drafts_avail_ > 0 ? std::min(max_df, df_drafts_avail_) : max_df;
+                 const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && dprob[0] < 0.85f;
+                 if (k > 0 && (sbuf[0] == drafts[0] || allow_override)) {
+                     const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose_window(dprob.data(), n_df, k, sfx_match);
+@@ -484,14 +497,27 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx,
+             const bool committed = df_early_ ? true
+                 : runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err);
+             df_early_ = false;
++            const int max_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
++            int n_req = max_df;
++            if (df2_dyn_head_enabled() && max_df >= 7 && windows > 1 && e0 == 0 && !from_sfx &&
++                full_ema < 0.15 && T <= 3 && a <= 1 && (wprob_n < 3 || dprob_prev_[2] < 0.35f)) {
++                n_req = 4;
++            }
+             drafted = committed &&
+-                      runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, runtime_.S_mtp - 1,
++                      runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, n_req,
+                                                     runtime_.main_stream, runtime_.err,
+                                                     0.0f, req_sp.seed);
+             after_launch();
+             if (drafted) {
+-                drafted = runtime_.dflash2.draft_wait(runtime_.S_mtp - 1, drafts.data(), dprob.data(),
++                drafted = runtime_.dflash2.draft_wait(n_req, drafts.data(), dprob.data(),
+                                                       runtime_.main_stream, runtime_.err);
++                if (drafted) {
++                    df_drafts_avail_ = n_req;
++                    for (int i = n_req; i < max_df; ++i) {
++                        drafts[(size_t) i] = 0;
++                        dprob[(size_t) i] = 0.0f;
++                    }
++                }
+             }
+             if (!drafted) {
+                 std::printf("ERR %s\n", runtime_.err.c_str());
+diff --git a/src/models/qwen4exp/serve/qfn_request.hpp b/src/models/qwen4exp/serve/qfn_request.hpp
+index deda9bd21..39a194523 100644
+--- a/src/models/qwen4exp/serve/qfn_request.hpp
++++ b/src/models/qwen4exp/serve/qfn_request.hpp
+@@ -147,6 +147,7 @@ private:
+     bool df_early_{};
+     std::string df_early_err_{};
+     int last_keep_{1};
++    int df_drafts_avail_{};
+     using PfPart = QfnRuntime::PfPart;
+     basalt::core::SessionState* rview{};
+     int64_t kv_need{};
+-- 
+2.39.5
+

@@ -1,0 +1,867 @@
+From 93dd04ab66a962509617f005a17ab33e6791a937 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Mon, 7 Dec 2026 11:45:52 +0000
+Subject: [PATCH 06/10] feat(serve): value-based conversation eviction, split
+ checkpoint hold, and thinking tool-call guard
+
+- Evict parked conversations and idle slot parks by saved-prefill value rather than age, and retain prefix-sharing checkpoints.
+- Hold periodic prompt_split checkpoints through final chunk completion for long-context crash resilience.
+- Parse line-leading <tool_call> blocks emitted inside unclosed <think> segments and skip replayed Codex additional_tools items.
+---
+ include/basalt/core/conversation_cache.hpp |  94 +++++++++---
+ include/basalt/program/options.hpp         |   5 +
+ serve/api/responses.py                     |   5 +-
+ serve/frontend.py                          |  63 +++++++--
+ serve/tests/test_call_in_thinking.py       | 157 +++++++++++++++++++++
+ serve/tests/test_responses.py              |   9 ++
+ src/models/qwen4exp/serve/prompt_split.cpp |  28 +++-
+ src/program/cli/arguments.cpp              |   6 +
+ src/program/cli/help.cpp                   |   3 +
+ src/program/serve/request.hpp              |   1 +
+ src/program/serve/request_restore.cpp      |  26 +++-
+ src/program/serve/session_engine.cpp       |   5 +-
+ tests/core/conversation_cache_test.cpp     | 126 +++++++++++++++++
+ 13 files changed, 491 insertions(+), 37 deletions(-)
+ create mode 100644 serve/tests/test_call_in_thinking.py
+
+diff --git a/include/basalt/core/conversation_cache.hpp b/include/basalt/core/conversation_cache.hpp
+index 6a5703210..613698614 100644
+--- a/include/basalt/core/conversation_cache.hpp
++++ b/include/basalt/core/conversation_cache.hpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -27,6 +28,11 @@ struct HostPin {
+     void (*unpin)(void* p);
+ };
+ 
++/// Monotonic nanoseconds for the value policy's idle-time weight (SavedConversation's parked_at / last_hit).
++inline uint64_t conversation_monotonic_ns() {
++    return (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
++}
++
+ /// Byte storage for a checkpoint's running state.  Large blocks go back to a small shared pool instead of the OS and
+ /// are handed out again without being zeroed: a fresh block of this size costs more in page faults and zero-fill
+ /// than the device copy into it, and a checkpoint is saved on the request path.  A server reserves the blocks its
+@@ -341,6 +347,9 @@ struct SavedConversation {
+     bool cvec = true;
+     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): outside the byte budget
+     bool from_slot = false;
++    // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
++    // monotonic nanoseconds it parked and was last taken (0: never stamped)
++    uint64_t hits = 0, parked_at = 0, last_hit = 0;
+     // with a layer split, the later stages' own images, one per stage, in stage order
+     std::vector<SavedConversation> stage_images;
+ 
+@@ -394,7 +403,8 @@ public:
+         bool live = false;
+     };
+ 
+-    ConversationCache(size_t budget, size_t slots) : budget_(budget), slots_(slots) {}
++    ConversationCache(size_t budget, size_t slots, bool value_eviction = false)
++        : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
+     bool enabled() const { return budget_ != 0 && slots_ != 0; }
+     size_t bytes() const { return bytes_ + reuse_.bytes(); }
+     size_t size() const { return entries_.size(); }
+@@ -402,6 +412,13 @@ public:
+     size_t slot_size() const { return slot_count_; }
+     size_t slot_bytes() const { return slot_bytes_; }
+     size_t evictions() const { return evictions_; }
++    /// the entry at `index` was just taken for a request: it paid for its RAM, so the value policy weighs its
++    /// reuse. Out-of-range indices are ignored.
++    void note_hit(size_t index) {
++        if (index >= entries_.size()) return;
++        entries_[index].hits += 1;
++        entries_[index].last_hit = conversation_monotonic_ns();
++    }
+ 
+     // Retain only the restored K/V buffers, not duplicate running checkpoints.
+     // This optimization never evicts a parked conversation to make itself fit.
+@@ -453,6 +470,17 @@ public:
+         return best;
+     }
+ 
++    /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
++    /// conversation's start (a system prompt) and leaves it before its last turn boundary, so it is another
++    /// conversation by the rule drop_superseded keeps one by.  A request copies that checkpoint out and the entry
++    /// stays parked; a match through the deepest checkpoint, or the live tokens, is the conversation itself.
++    bool shares_start_only(const Match& m) const {
++        if (m.tokens <= 0 || m.live || m.index >= entries_.size()) return false;
++        for (const auto& c : entries_[m.index].checkpoints)
++            if ((int64_t) c.ids.size() > m.tokens) return true;
++        return false;
++    }
++
+     SavedConversation take(size_t index) {
+         SavedConversation out = std::move(entries_.at(index));
+         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
+@@ -471,13 +499,22 @@ public:
+         return true;
+     }
+ 
+-    /// An idle batch slot's conversation, out of VRAM: kept whatever the byte budget (the caller has admitted its
+-    /// RAM), at most `keep` of them; the longest parked leaves first (to the tier below when spilling).
++    /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots regardless of the byte budget (the caller
++    /// has admitted its RAM), and when the cache is enabled (`conversation-cache-mib > 0`) up to `max(keep, slots_)`
++    /// distinct conversations within `budget_` so serial multi-session workflows keep waiting conversations parked.
+     void put_slot(SavedConversation&& image, size_t keep) {
+         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+-        while (slot_count_ > 0 && slot_count_ >= keep && evict_oldest(true)) {}
+-        image.from_slot = true;
++        const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
+         const size_t n = image.bytes();
++        while (slot_count_ > 0 &&
++               (slot_count_ >= limit || (enabled() && slot_count_ >= keep && slot_bytes_ + n > budget_)) &&
++               evict_oldest(true)) {}
++        if (limit == 0) {
++            if (spill_) spilled_.push_back(std::move(image));
++            return;
++        }
++        image.from_slot = true;
++        image.parked_at = image.last_hit = conversation_monotonic_ns();
+         entries_.push_back(std::move(image));
+         bytes_ += n;
+         slot_bytes_ += n;
+@@ -544,6 +581,7 @@ public:
+         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+         if (!make_room(n, held)) return false;
+         image.from_slot = false;
++        image.parked_at = image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
+         entries_.push_back(std::move(image));
+         bytes_ += n;
+         return true;
+@@ -557,22 +595,46 @@ private:
+         bytes_ -= n;
+         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
+     }
+-    // the oldest entry of one kind (an idle slot's or a budgeted one) leaves; false when there is none
++    // the entry that leaves first: under Lru the oldest of one kind (an idle slot's or a budgeted one); under the
++    // value policy the lowest score instead -- expected prefill tokens saved per MiB of RAM kept, (1 + hits) over
++    // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
++    // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
++    // that kind.
+     bool evict_oldest(bool from_slot) {
+-        for (size_t i = 0; i < entries_.size(); ++i) {
+-            if (entries_[i].from_slot != from_slot) continue;
+-            SavedConversation gone = std::move(entries_[i]);
+-            entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+-            forget(gone);
+-            if (spill_) spilled_.push_back(std::move(gone));
+-            ++evictions_;
+-            return true;
++        size_t pick = entries_.size();
++        double best = 0;
++        if (value_eviction_) {
++            for (size_t i = 0; i < entries_.size(); ++i) {
++                if (entries_[i].from_slot != from_slot) continue;
++                const double score = eviction_score(entries_[i]);
++                if (pick == entries_.size() || score < best) { pick = i; best = score; }
++            }
++        } else {
++            for (size_t i = 0; i < entries_.size(); ++i) {
++                if (entries_[i].from_slot != from_slot) continue;
++                pick = i;
++                break;
++            }
+         }
+-        return false;
++        if (pick == entries_.size()) return false;
++        SavedConversation gone = std::move(entries_[pick]);
++        entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
++        forget(gone);
++        if (spill_) spilled_.push_back(std::move(gone));
++        ++evictions_;
++        return true;
++    }
++    /// the value policy's eviction score: expected prefill tokens saved per MiB of RAM kept, damped by idle time
++    static double eviction_score(const SavedConversation& e) {
++        const double hours = (double) (conversation_monotonic_ns() - e.last_hit) / 3600e9;
++        const double weight = (double) (1 + e.hits) / (1.0 + hours);
++        const double mib = (double) e.bytes() / (1024.0 * 1024.0);
++        return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
+     }
+     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
+     size_t slot_bytes_ = 0, slot_count_ = 0;
+-    std::deque<SavedConversation> entries_; // least recently active first
++    bool value_eviction_ = false;
++    std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
+     bool spill_ = false;
+     std::vector<SavedConversation> spilled_;
+     ConversationKvReuse reuse_;
+diff --git a/include/basalt/program/options.hpp b/include/basalt/program/options.hpp
+index 5de64a189..329953a2e 100644
+--- a/include/basalt/program/options.hpp
++++ b/include/basalt/program/options.hpp
+@@ -151,6 +151,11 @@ struct CommonOptions {
+     /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
+     std::string conversation_cache_dir;
+     int64_t conversation_cache_disk_mib = 0;   ///< byte budget of the disk tier, least recently used first; above 0 turns it on
++    /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
++    /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
++    /// often it was reused and how long it has sat idle since)
++    enum class ConversationEviction { Lru, Value };
++    ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
+     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
+     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
+     int64_t prompt_cache_root = 2048;
+diff --git a/serve/api/responses.py b/serve/api/responses.py
+index 7f26fa301..da2d81905 100644
+--- a/serve/api/responses.py
++++ b/serve/api/responses.py
+@@ -4,7 +4,8 @@ A request becomes the chat path's template messages and tools; Service.run's eve
+ typed SSE events.
+   * Stateless: the client resends the whole conversation in `input` (`store: false`).
+   * Leading `instructions`/`developer` messages merge into one system message so the cache prefix is stable.
+-  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped.
++  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped; `additional_tools` items,
++    the tool declarations Codex replays from a session's history, are skipped.
+   * Thinking returns as `reasoning_text` (no summaries) and, on request, as an opaque `encrypted_content` (base64,
+     not encrypted); either form sent back is restored into the prompt.
+   * Event order: response.created, response.in_progress, output_item.added, deltas, done events,
+@@ -230,6 +231,8 @@ def input_messages(req: dict) -> list[dict]:
+         elif kind == "item_reference":
+             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
+                                  "themselves", param, "unsupported_parameter")
++        elif kind == "additional_tools":
++            continue                                # replayed tool declarations; the request's tools are the live set
+         else:
+             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
+                                  "unsupported_parameter")
+diff --git a/serve/frontend.py b/serve/frontend.py
+index d1e6c3291..0dfab1d10 100644
+--- a/serve/frontend.py
++++ b/serve/frontend.py
+@@ -1312,6 +1312,7 @@ class OutputParser(CodeTracker):
+         self.state = "reasoning" if thinking else "content"
+         self.buf = ""
+         self.lead = False
++        self.think_open = False      # a call ended the thinking before its `</think>`: text up to that tag is still thinking
+         self.rtail = ""              # the last reasoning characters sent (the mention check's context)
+         self.schemas = {t.get("name"): t for t in tools or []}
+         # stream_tools: also report a call while it is written ("tool_start", "tool_args" pieces) before "tool_call"
+@@ -1319,6 +1320,11 @@ class OutputParser(CodeTracker):
+         self._reset_track()          # code fence, current line, backtick runs and indented-block state
+         self._reset_scan()
+ 
++    # A call written inside the thinking ends it (Qwen's own parsers take one). Text the model goes on to write before
++    # its `</think>` is still its thinking, and that tag is not the answer's; the reply is past the thinking all the same
++    # (the state is "content"), so a turn that ends on its call is not closed and written again.
++    call_in_reasoning = True
++
+     _call_parts: list[str] | None = None
+     _call_has_end: bool = False
+     _call_tail: str = ""
+@@ -1455,8 +1461,11 @@ class OutputParser(CodeTracker):
+         return out
+ 
+     def _reasoning(self, text: str) -> Event:
+-        """A reasoning event for text going out; remembers its last characters for the mention check."""
++        """A reasoning event for text going out; remembers its last characters for the mention check, and tracks its
++        fences and inline spans: the thinking's own code decides whether a call opener in it is a quotation."""
+         self.rtail = (self.rtail + text)[-THINK_QUOTE_WINDOW:] if text else self.rtail
++        if text:
++            self._track(text)
+         return Event("reasoning", text)
+ 
+     def _quoted_think_end(self, i: int) -> bool | None:
+@@ -1487,6 +1496,13 @@ class OutputParser(CodeTracker):
+     def _hold(self, text: str, tags: tuple[str, ...]) -> int:
+         return hold_back(text, tags)
+ 
++    def _open_call(self, i: int) -> None:
++        """Enter the call whose opening tag is at self.buf[i]."""
++        self.buf = self.buf[i + len(CALL_START):]
++        self.state = "call"
++        self._call_has_end = CALL_END in self._buf
++        self._call_tail = self._buf[-(len(CALL_END) - 1):]
++
+     def feed(self, delta: str, *, final: bool = False) -> list[Event]:
+         if self.state == "call":
+             if delta:
+@@ -1514,10 +1530,35 @@ class OutputParser(CodeTracker):
+             self._buf += delta
+         out: list[Event] = []
+         while True:
+-            if self.state == "reasoning":
++            if self.state == "reasoning" or (self.state == "content" and self.think_open):
++                if self.lead:                                   # newlines after the call
++                    stripped = self.buf.lstrip("\n")
++                    if not stripped:
++                        self.buf = ""
++                        return out
++                    self.buf, self.lead = stripped, False
+                 i = self.buf.find(THINK_END)
++                c = self.buf.find(CALL_START) if self.call_in_reasoning else -1
++                if 0 <= c and (i < 0 or c < i):
++                    snap = self._snap()
++                    self._track(self.buf[:c])
++                    opens = not self._in_code() and not self.line.strip()
++                    self._restore(snap)
++                    rest = self.buf[c + len(CALL_START):].lstrip() if opens else ""
++                    if opens and len(rest) < len(FUNC_START) and FUNC_START.startswith(rest):
++                        return out                  # the name has not arrived: hold until it does
++                    if not (opens and rest.startswith(FUNC_START)):
++                        out.append(self._reasoning(self.buf[:c + len(CALL_START)]))
++                        self.buf = self.buf[c + len(CALL_START):]
++                        continue
++                    if c:
++                        out.append(self._reasoning(self.buf[:c]))
++                    self.state, self.lead, self.think_open = "content", False, True
++                    self._reset_track()
++                    self._open_call(c)
++                    continue
+                 if i < 0:
+-                    keep = self._hold(self.buf, (THINK_END,))
++                    keep = self._hold(self.buf, (THINK_END, CALL_START) if self.call_in_reasoning else (THINK_END,))
+                     if len(self.buf) > keep:
+                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
+                         self.buf = self.buf[len(self.buf) - keep:]
+@@ -1535,7 +1576,7 @@ class OutputParser(CodeTracker):
+                 if i:
+                     out.append(self._reasoning(self.buf[:i]))
+                 self.buf = self.buf[i + len(THINK_END):]
+-                self.state, self.lead = "content", True
++                self.state, self.lead, self.think_open = "content", True, False
+                 self._reset_track()                               # the answer's own text starts here
+             elif self.state == "content":
+                 if self.lead:                                   # newlines after </think> or a call
+@@ -1565,10 +1606,7 @@ class OutputParser(CodeTracker):
+                     continue
+                 if i and self.buf[:i].strip():
+                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+-                self.buf = self.buf[i + len(CALL_START):]
+-                self.state = "call"
+-                self._call_has_end = CALL_END in self._buf
+-                self._call_tail = self._buf[-(len(CALL_END) - 1):]
++                self._open_call(i)
+             else:
+                 i = call_end(self.buf, final=final) if self._call_has_end else -1
+                 if self.stream_tools:
+@@ -1588,7 +1626,7 @@ class OutputParser(CodeTracker):
+                 try:
+                     call = parse_tool_call(body, self.schemas.get(name))
+                 except ValueError:
+-                    out.append(Event("content", CALL_START + body + CALL_END))
++                    out.append(Event("reasoning" if self.think_open else "content", CALL_START + body + CALL_END))
+                     self._reset_scan()
+                     self.state, self.lead = "content", True
+                     continue
+@@ -1613,10 +1651,11 @@ class OutputParser(CodeTracker):
+             self.buf = ""
+             self._reset_scan()
+             return out
+-        if self.state == "reasoning" and self.buf == THINK_END:     # the output ends on a held tag: the thinking's end
+-            self.buf, self.state = "", "content"
++        thinks = self.state == "reasoning" or (self.state == "content" and self.think_open)
++        if thinks and self.buf == THINK_END:     # the output ends on a held tag: the thinking's end
++            self.buf, self.state, self.think_open = "", "content", False
+         if self.buf:
+-            kind = {"reasoning": "reasoning", "content": "content"}.get(self.state, "content")
++            kind = "reasoning" if thinks else "content"
+             text = self.buf if self.state != "call" else CALL_START + self.buf
+             out.append(Event(kind, text))
+             self.buf = ""
+diff --git a/serve/tests/test_call_in_thinking.py b/serve/tests/test_call_in_thinking.py
+new file mode 100644
+index 000000000..173dfcbd4
+--- /dev/null
++++ b/serve/tests/test_call_in_thinking.py
+@@ -0,0 +1,157 @@
++"""A `<tool_call>` the model writes inside its thinking is a call.
++
++The turn's format puts the calls at the end of the turn and a thinking model may write one before closing it. The
++call ends the thinking, so the reply needs no second pass to close it (a pass that injects `</think>` and lets the
++model write the call again: the agent then saw the call as thinking text and made the call twice).
++"""
++from __future__ import annotations
++
++import threading
++import unittest
++from pathlib import Path
++
++from serve.engine.mock import MockEngine
++from serve.frontend import CALL_END, CALL_START, ChatTemplate, OutputParser
++from serve.service import Service
++from serve.util.text import ByteTokenizer
++
++ROOT = Path(__file__).resolve().parents[2]
++TOOLS = [{"name": "bash", "parameters": {"properties": {"command": {"type": "string"}}}}]
++CALL = f"{CALL_START}\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n{CALL_END}"
++WIDTHS = (1, 2, 3, 7, 100_000)
++
++
++def parse(text, width, stream_tools=True):
++    p = OutputParser(thinking=True, tools=TOOLS, stream_tools=stream_tools)
++    evs = []
++    for i in range(0, len(text), width):
++        evs += p.feed(text[i:i + width])
++    return p, evs + p.finish()
++
++
++def joined(evs, kind):
++    return "".join(e.text or "" for e in evs if e.kind == kind)
++
++
++def calls(evs):
++    return [e.call for e in evs if e.kind == "tool_call"]
++
++
++class CallInsideTheThinking(unittest.TestCase):
++    def test_the_call_is_a_call_and_ends_the_thinking(self):
++        text = "let me look\n" + CALL
++        for stream_tools in (False, True):
++            for width in WIDTHS:
++                with self.subTest(stream_tools=stream_tools, width=width):
++                    p, evs = parse(text, width, stream_tools)
++                    self.assertEqual(joined(evs, "reasoning"), "let me look\n")
++                    self.assertEqual(joined(evs, "content"), "")
++                    self.assertEqual([c.name for c in calls(evs)], ["bash"])
++                    self.assertEqual(calls(evs)[0].arguments, {"command": "ls -la"})
++                    self.assertEqual(p.state, "content")
++
++    def test_the_thinking_after_the_call_is_thinking(self):
++        # the model goes on thinking after its call: up to its </think> that is reasoning, and the tag is not the answer's
++        text = "plan\n" + CALL + "\nmore\n</think>\n\nanswer"
++        for stream_tools in (False, True):
++            for width in WIDTHS:
++                with self.subTest(stream_tools=stream_tools, width=width):
++                    _, evs = parse(text, width, stream_tools)
++                    self.assertEqual(joined(evs, "reasoning"), "plan\nmore\n")
++                    self.assertEqual(joined(evs, "content"), "answer")
++                    self.assertEqual([c.name for c in calls(evs)], ["bash"])
++
++    def test_two_calls_written_inside_the_thinking(self):
++        text = "plan\n" + CALL + "\n" + CALL
++        for width in WIDTHS:
++            with self.subTest(width=width):
++                _, evs = parse(text, width)
++                self.assertEqual([c.arguments["command"] for c in calls(evs)], ["ls -la", "ls -la"])
++                self.assertEqual(joined(evs, "reasoning"), "plan\n")
++
++    def test_a_quoted_call_in_a_fence_stays_thinking(self):
++        text = ("the format is:\n\n```\n" + CALL + "\n```\n\nthat is how I call it\n</think>\n\n" + CALL)
++        for width in WIDTHS:
++            with self.subTest(width=width):
++                _, evs = parse(text, width)
++                self.assertEqual([c.name for c in calls(evs)], ["bash"])     # only the real one
++                self.assertIn(CALL_START, joined(evs, "reasoning"))
++                self.assertEqual(joined(evs, "reasoning"), text[:text.index("</think>")])
++
++    def test_a_quoted_call_in_an_inline_span_stays_thinking(self):
++        text = "a call starts with `<tool_call>` and a name\n</think>\n\nanswer"
++        for width in WIDTHS:
++            with self.subTest(width=width):
++                _, evs = parse(text, width)
++                self.assertEqual(calls(evs), [])
++                self.assertEqual(joined(evs, "reasoning"), "a call starts with `<tool_call>` and a name\n")
++
++    def test_an_opener_split_across_tokens_is_not_thinking_text(self):
++        p, evs = parse("plan\n<tool_cl", 1)
++        self.assertEqual(joined(evs, "reasoning"), "plan\n<tool_cl")       # unfinished: the text it is
++        self.assertEqual(calls(evs), [])
++
++    def test_a_call_after_the_thinking_is_unchanged(self):
++        text = "plan\n</think>\n\n" + CALL
++        for width in WIDTHS:
++            with self.subTest(width=width):
++                _, evs = parse(text, width)
++                self.assertEqual(joined(evs, "reasoning"), "plan\n")
++                self.assertEqual([c.name for c in calls(evs)], ["bash"])
++
++    def test_a_mid_line_mention_stays_thinking(self):
++        # the shape a run against a code-reading task produces: the thinking writes about the tag, mid-sentence
++        thought = ("the template reads a `<tool_call>` before its own `</think>`; a call in the middle of"
++                   " a sentence is the text it writes about")
++        for width in WIDTHS:
++            with self.subTest(width=width):
++                _, evs = parse(thought + "\n</think>\n\nanswer", width)
++                self.assertEqual(calls(evs), [])
++                self.assertEqual(joined(evs, "reasoning"), thought + "\n")
++                self.assertEqual(joined(evs, "content"), "answer")
++
++    def test_a_line_start_mention_without_a_name_stays_thinking(self):
++        # a line of its own, but no `\n<function=` behind it: still what the thinking writes about
++        text = "plan\n<tool_call> is how the turn ends\n</think>\n\nanswer"
++        for width in WIDTHS:
++            with self.subTest(width=width):
++                _, evs = parse(text, width)
++                self.assertEqual(calls(evs), [])
++                self.assertEqual(joined(evs, "reasoning"), "plan\n<tool_call> is how the turn ends\n")
++                self.assertEqual(joined(evs, "content"), "answer")
++
++    def test_a_mention_then_the_real_call_at_a_line_start(self):
++        text = "I will use <tool_call> here\n" + CALL
++        for width in WIDTHS:
++            with self.subTest(width=width):
++                _, evs = parse(text, width)
++                self.assertEqual([c.name for c in calls(evs)], ["bash"])
++                self.assertEqual(joined(evs, "reasoning"), "I will use <tool_call> here\n")
++
++
++class ReplyThatEndsInItsCall(unittest.TestCase):
++    """The reply the log captured: thinking, its call, the turn's end. One pass, one call, no second generation."""
++
++    def run_reply(self, script):
++        tok = ByteTokenizer()
++        engine = MockEngine(tok, script, max_context=4096)
++        svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
++        svc.answer_room = 0                            # no thinking budget: its wrap is a pass of its own
++        evs = [x for kind, x in svc.run(tok.encode("hi"), True, TOOLS, 400, {}, threading.Event()) if kind == "event"]
++        return engine, evs
++
++    def test_the_call_does_not_come_back_as_a_second_call(self):
++        engine, evs = self.run_reply("let me look\n" + CALL)
++        self.assertEqual([c.name for c in calls(evs)], ["bash"])
++        self.assertEqual(joined(evs, "reasoning"), "let me look\n")
++        self.assertNotIn(CALL_START, joined(evs, "reasoning"))
++        self.assertEqual(len(engine.requests), 1)      # the turn ended in the call: no pass closed the thinking
++
++    def test_a_thinking_only_turn_is_still_closed_by_the_server(self):
++        engine, evs = self.run_reply("let me think about it\n")
++        self.assertEqual(len(engine.requests), 2)      # ended while thinking: the server closes it and goes on
++        self.assertEqual(calls(evs), [])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/serve/tests/test_responses.py b/serve/tests/test_responses.py
+index bd44e7e0a..caf3348f6 100644
+--- a/serve/tests/test_responses.py
++++ b/serve/tests/test_responses.py
+@@ -100,6 +100,15 @@ class Parsing(unittest.TestCase):
+         with self.assertRaises(ResponsesError):
+             input_messages({})
+ 
++    def test_replayed_additional_tools_items_are_skipped(self):
++        msgs = input_messages({"input": [
++            {"type": "message", "role": "user", "content": "q"},
++            {"type": "additional_tools", "id": "at_1", "role": "developer",
++             "tools": [{"type": "namespace", "name": "functions", "description": "",
++                        "tools": [{"type": "custom", "name": "exec", "description": "Run JavaScript."}]}]},
++            {"type": "message", "role": "assistant", "content": "a"}]})
++        self.assertEqual(msgs, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])
++
+     def test_tools_namespaces_custom_and_hosted(self):
+         tools, names, skipped = request_tools({"tools": [
+             *TOOLS, {"type": "namespace", "name": "mcp_fs", "description": "Files.",
+diff --git a/src/models/qwen4exp/serve/prompt_split.cpp b/src/models/qwen4exp/serve/prompt_split.cpp
+index 244f95d6e..7a3d74396 100644
+--- a/src/models/qwen4exp/serve/prompt_split.cpp
++++ b/src/models/qwen4exp/serve/prompt_split.cpp
+@@ -236,6 +236,10 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
+     const bool ck_on = runtime_.o.prompt_cache > 0 && runtime_.o.prompt_cache_every > 0;
+     int64_t ck_next = runtime_.pp_next_check;
+     std::map<int64_t, ConvCheckpoint> ck_main;
++    // Periodic checkpoints wait here until state_back() copies the stages' KV cache back to the main session;
++    // publishing them earlier would leave checkpoints in runtime_.checks whose upper-layer KV is missing if the
++    // read is cancelled or fails mid-split.
++    std::vector<std::pair<int64_t, ConvCheckpoint>> pending_cks;
+     runtime_.sp.on_stage_chunk = [&](int64_t done, std::string& ce) -> bool {
+         main_done = done;
+         if (!ck_on || done < ck_next) return true;
+@@ -336,11 +340,13 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
+             }
+         }
+         std::string se;
+-        if (!whole[0].ids.empty() &&
+-            (!basalt::core::conversation_checkpoint_save_layers(whole[0], last.ss, runtime_.g, last.l0, last.l1, se) ||
+-             !runtime_.checkpoint_at(p0 + T, &whole))) {
+-            ce = "saving a conversation checkpoint failed" + (se.empty() ? runtime_.ckpt_why : ": " + se);
+-            return false;
++        if (!whole[0].ids.empty()) {
++            if (!basalt::core::conversation_checkpoint_save_layers(whole[0], last.ss, runtime_.g, last.l0, last.l1, se)) {
++                ce = "saving a conversation checkpoint failed" + (se.empty() ? runtime_.ckpt_why : ": " + se);
++                return false;
++            }
++            pending_cks.emplace_back(p0 + T, std::move(whole[0]));
++            while ((int) pending_cks.size() > runtime_.o.prompt_cache) pending_cks.erase(pending_cks.begin());
+         }
+         // its last chunk before the kept one: every stage is done with its own
+         if (p0 + T >= c_cut.load() && !state_back(p0 + T, ce)) return false;
+@@ -371,6 +377,18 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
+             "; " + std::to_string(n_tok) + " tokens in chunks of " + std::to_string(chunk) + ", head " +
+             std::to_string(head) + ")";
+     }
++    if (ok && given) {
++        for (auto& [pos, ck] : pending_cks) {
++            if (pos > given_at) continue;
++            std::vector<ConvCheckpoint> whole(1);
++            whole[0] = std::move(ck);
++            if (!runtime_.checkpoint_at(pos, &whole)) {
++                ok = false;
++                e = "saving a conversation checkpoint failed" + runtime_.ckpt_why;
++                break;
++            }
++        }
++    }
+     // KV streaming: the stages wrote their layers' host copies, so a block resident before may be stale
+     if (given && runtime_.g.n_qsa_layers() > 0 && runtime_.rsp->qsa_states[runtime_.rsp->qsa_primary()].kv_mode == 1) {
+         const basalt::core::OnDevice on0(0);
+diff --git a/src/program/cli/arguments.cpp b/src/program/cli/arguments.cpp
+index 58d6d22e7..9f2f29f11 100644
+--- a/src/program/cli/arguments.cpp
++++ b/src/program/cli/arguments.cpp
+@@ -121,6 +121,12 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const
+             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
+             else o.conversation_cache_slots = (int) number;
+         }
++        else if (a == "--conversation-cache-eviction") {
++            const std::string v = next("--conversation-cache-eviction");
++            if (v != "lru" && v != "value") { basalt::log::error("basalt", "--conversation-cache-eviction: lru or value"); return 2; }
++            o.conversation_cache_eviction = v == "lru" ? CommonOptions::ConversationEviction::Lru
++                                                       : CommonOptions::ConversationEviction::Value;
++        }
+         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
+         else if (a == "--turn-token") { o.turn_token = std::atoll(next("--turn-token")); o.turn_token_given = true; }
+         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
+diff --git a/src/program/cli/help.cpp b/src/program/cli/help.cpp
+index bcc804c84..e780927ee 100644
+--- a/src/program/cli/help.cpp
++++ b/src/program/cli/help.cpp
+@@ -99,6 +99,9 @@ void usage() {
+                  "  --conversation-cache-min-tokens N  --serve: park only conversations of at least N tokens (default 0 = park every one)\n"
+                  "  --conversation-cache-disk-mib N  --serve: park conversations on disk, at most N MiB, and read them back\n"
+                  "                       when a prompt starts with one, also after a restart (default 0 = off)\n"
++                 "  --conversation-cache-eviction NAME  --serve: which parked conversation leaves the RAM cache first when\n"
++                 "                       it is under pressure: lru (default, the oldest) or value (the least expected\n"
++                 "                       prefill saved per MiB of RAM kept)\n"
+                  "  --conversation-cache-dir DIR  --serve: the disk tier's folder (required with a budget unless the\n"
+                  "                       server starts the engine, which uses the model cache folder)\n"
+                  "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"
+diff --git a/src/program/serve/request.hpp b/src/program/serve/request.hpp
+index f554ae974..aad6baf46 100644
+--- a/src/program/serve/request.hpp
++++ b/src/program/serve/request.hpp
+@@ -78,6 +78,7 @@ protected:
+     int own_slot{};
+     basalt::core::ConversationCache::Match parked{};
+     std::optional<basalt::core::SavedConversation> incoming{};
++    bool incoming_lent{};   ///< `incoming` is another conversation that shares this prompt's start: it goes back to the cache
+     int64_t in_tokens{};
+     bool in_live{};
+     basalt::core::ConversationStore::Match on_disk{};
+diff --git a/src/program/serve/request_restore.cpp b/src/program/serve/request_restore.cpp
+index e9425d2d0..b9cc455a1 100644
+--- a/src/program/serve/request_restore.cpp
++++ b/src/program/serve/request_restore.cpp
+@@ -214,7 +214,12 @@ Flow Request::restore() {
+     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
+                        : basalt::core::ConversationStore::Match{};
+     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
++    incoming_lent = false;
++    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
++        incoming_lent = runtime_.conversations->shares_start_only(parked);
++        runtime_.conversations->note_hit(parked.index);
++        incoming.emplace(runtime_.conversations->take(parked.index));
++    }
+     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
+     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
+     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
+@@ -301,6 +306,8 @@ Flow Request::restore() {
+         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
+             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+             if (again.tokens > std::max(resume, slot_tokens)) {
++                incoming_lent = runtime_.conversations->shares_start_only(again);
++                runtime_.conversations->note_hit(again.index);
+                 incoming.emplace(runtime_.conversations->take(again.index));
+                 in_tokens = again.tokens;
+                 in_live = again.live;
+@@ -369,7 +376,20 @@ Flow Request::restore() {
+     if (incoming) {
+         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
+     }
+-    if (incoming) {
++    if (incoming && incoming_lent) {
++        // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
++        // where it leaves, and the conversation goes back to the cache as it was, for its own next turn
++        runtime_.live = incoming->live.ids;
++        runtime_.live_imgs = incoming->live.imgs;
++        runtime_.checks.clear();
++        for (const ConvCheckpoint& c : incoming->checkpoints)
++            if ((int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
++        runtime_.cvec_cached = incoming->cvec;
++        resume = in_tokens;
++        from_live = in_live;
++        if (incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
++        else (void) runtime_.conversations->put(std::move(*incoming));
++    } else if (incoming) {
+         runtime_.live = std::move(incoming->live.ids);
+         runtime_.live_imgs = std::move(incoming->live.imgs);
+         adopt_checkpoints();
+@@ -377,6 +397,8 @@ Flow Request::restore() {
+         resume = in_tokens;
+         from_live = in_live;
+         retain_image();
++    }
++    if (incoming) {
+         incoming.reset();   // its running state and checkpoints are in the session now
+         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
+         basalt::log::info("basalt serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",
+diff --git a/src/program/serve/session_engine.cpp b/src/program/serve/session_engine.cpp
+index 8c89c7027..38b83d091 100644
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -56,7 +56,10 @@ public:
+             bs.resize((size_t) o.batch);
+             slot_sampling.resize((size_t) o.batch);
+         }
+-        conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots);
++        conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
++                              o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
++        if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
++            basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");
+         if (o.conversation_cache_disk_mib > 0) {
+             const auto t0 = Clock::now();
+             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
+diff --git a/tests/core/conversation_cache_test.cpp b/tests/core/conversation_cache_test.cpp
+index 6b63392b3..0238ef342 100644
+--- a/tests/core/conversation_cache_test.cpp
++++ b/tests/core/conversation_cache_test.cpp
+@@ -244,6 +244,36 @@ int main() {
+         check(!cache.put(std::move(huge)) && cache.size() == 5 && cache.superseded() == 1,
+               "an oversized put drops nothing");
+     }
++    {
++        // two conversations that share a system prompt and then differ: a request of one reaches the other's parked
++        // image only through the root checkpoint, and that image stays parked for its own next turn
++        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
++        const std::vector<int32_t> root = {1, 2, 3, 4};
++        ConversationCache cache(1 << 20, 4);
++        SavedConversation a = image({1, 2, 3, 4, 10, 11, 12, 13});
++        a.checkpoints = {cp(root), cp({1, 2, 3, 4, 10, 11})};       // the root, then A's last turn boundary
++        cache.put_slot(std::move(a), 4);
++        const std::vector<int32_t> b_prompt = {1, 2, 3, 4, 20, 21, 22};
++        const std::vector<int32_t> a_next = {1, 2, 3, 4, 10, 11, 30, 31};
++        const auto mb = cache.best(b_prompt, {}, true);
++        check(mb.tokens == 4 && !mb.live && cache.shares_start_only(mb), "B shares only A's system prompt");
++        const auto ma = cache.best(a_next, {}, true);
++        check(ma.tokens == 6 && !cache.shares_start_only(ma), "A's next turn continues A from its last turn boundary");
++        const auto ml = cache.best(std::vector<int32_t>{1, 2, 3, 4, 10, 11, 12, 13, 14}, {}, true);
++        check(ml.live && !cache.shares_start_only(ml), "a prompt past A's live tokens continues A");
++        check(!cache.shares_start_only({}) && !cache.shares_start_only({9, 4, false}), "no match shares nothing");
++        // B's request borrows the image for the root's state and gives it back: A restores as before
++        SavedConversation lent = cache.take(mb.index);
++        cache.put_slot(std::move(lent), 4);
++        check(cache.size() == 1 && cache.slot_size() == 1 && cache.best(a_next, {}, true).tokens == 6,
++              "A is still parked after B's request and resumes from its turn boundary");
++        // an image with the root alone has nothing deeper to keep it for
++        ConversationCache lone(1 << 20, 4);
++        SavedConversation r = image({1, 2, 3, 4, 40});
++        r.checkpoints = {cp(root)};
++        lone.put_slot(std::move(r), 4);
++        check(!lone.shares_start_only(lone.best(b_prompt, {}, true)), "a root-only image is taken as before");
++    }
+     {
+         ConversationCache disabled(0,4), no_slots(1024,0);
+         check(!disabled.enabled() && !no_slots.enabled(), "both disable switches");
+@@ -485,5 +515,101 @@ int main() {
+             check(conversation_prefix(c, exact, {}) == 0, "a prompt as long as the key cannot consume its last token");
+         }
+     }
++    {
++        // put_slot with keep == 0 must not insert into entries_ (evicts existing slots; spills incoming if spilling).
++        ConversationCache cache(1 << 20, 4);
++        cache.put_slot(image({1, 2, 3}), 2);
++        cache.put_slot(image({4, 5, 6}), 2);
++        check(cache.size() == 2 && cache.bytes() > 0, "put_slot(keep=2) stores two slot entries");
++        cache.put_slot(image({7, 8, 9}), 0);
++        check(cache.size() == 0 && cache.bytes() == 0 && cache.take_spilled().empty(),
++              "put_slot(keep=0) without spill drops existing slots and does not retain incoming");
++
++        cache.set_spill(true);
++        cache.put_slot(image({10, 11, 12}), 2);
++        check(cache.size() == 1, "put_slot(keep=2) stores one slot entry with spill enabled");
++        cache.put_slot(image({13, 14, 15}), 0);
++        auto spilled = cache.take_spilled();
++        check(cache.size() == 0 && cache.bytes() == 0 && spilled.size() == 2 &&
++              spilled[0].live.ids == std::vector<int32_t>{10, 11, 12} &&
++              spilled[1].live.ids == std::vector<int32_t>{13, 14, 15},
++              "put_slot(keep=0) with spill evicts existing slots and spills incoming image");
++    }
++    {
++        // Value eviction: among the budgeted parks the one expected to save the least prefill per MiB of RAM kept
++        // leaves first. The dense one (13 tokens in ~1 MiB) stays, the sparse one (3 tokens in ~30 MiB) leaves.
++        const size_t one = 1u << 20;
++        ConversationCache cache(40 * one, 8, true);
++        auto made = [](std::initializer_list<int32_t> ids, size_t state_bytes) {
++            SavedConversation s;
++            s.live.ids = ids;
++            s.live.state_a.resize(state_bytes, 7);
++            s.cvec = true;
++            return s;
++        };
++        check(cache.put(made({1, 2, 3}, 30 * one)), "value: park the sparse one");
++        check(cache.put(made({4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, one)), "value: park the dense one");
++        check(cache.make_room(15 * one), "value: room made");
++        check(cache.evictions() == 1 && cache.size() == 1, "value: exactly one park left");
++        check(cache.best(std::vector<int32_t>{4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99}, {}, true).tokens == 13,
++              "value: the dense park survived");
++        check(cache.best(std::vector<int32_t>{1, 2, 3}, {}, true).tokens == 0, "value: the sparse park left");
++    }
++    {
++        // Two parks of equal density: the score tie keeps the deque's front, so the older one leaves.
++        const size_t one = 1u << 20;
++        ConversationCache cache(40 * one, 8, true);
++        auto made = [](std::initializer_list<int32_t> ids, size_t state_bytes) {
++            SavedConversation s;
++            s.live.ids = ids;
++            s.live.state_a.resize(state_bytes, 7);
++            s.cvec = true;
++            return s;
++        };
++        check(cache.put(made({1, 2, 3}, 10 * one)), "tie: park the older");
++        check(cache.put(made({4, 5, 6}, 10 * one)), "tie: park the newer");
++        check(cache.make_room(29 * one), "tie: room made");   // one park's worth of room: only the tie-break evicts
++        check(cache.size() == 1 && cache.best(std::vector<int32_t>{4, 5, 6, 7}, {}, true).tokens == 3,
++              "tie: the older one left");
++    }
++    {
++        // Hits lift an entry above a denser but never-reused one: 100 tokens in ~20 MiB taken twice outweighs
++        // 3 tokens in ~5 MiB never taken. An out-of-range note_hit is ignored.
++        const size_t one = 1u << 20;
++        ConversationCache cache(60 * one, 8, true);
++        SavedConversation a; a.live.ids.assign(100, 1); a.live.state_a.resize(20 * one, 7); a.cvec = true;
++        SavedConversation b; b.live.ids = std::vector<int32_t>{4, 5, 6}; b.live.state_a.resize(5 * one, 7); b.cvec = true;
++        check(cache.put(std::move(a)), "hits: park the repeated one");
++        check(cache.put(std::move(b)), "hits: park the dense one");
++        cache.note_hit(0);
++        cache.note_hit(0);
++        cache.note_hit(99);
++        check(cache.make_room(38 * one), "hits: room made");
++        check(cache.evictions() == 1 && cache.size() == 1, "hits: exactly one park left");
++        std::vector<int32_t> repeated(101, 1); repeated[100] = 2;
++        check(cache.best(repeated, {}, true).tokens == 100, "hits: the repeated park survived");
++        check(cache.best(std::vector<int32_t>{4, 5, 6, 7}, {}, true).tokens == 0, "hits: the dense one left");
++    }
++    {
++        // Slot parks are evicted by the same value score under the value policy: the dense old slot park stays
++        // and the sparse one leaves when put_slot exceeds its limit.
++        const size_t one = 1u << 20;
++        ConversationCache cache(40 * one, 2, true);
++        auto made = [](std::initializer_list<int32_t> ids, size_t state_bytes) {
++            SavedConversation s;
++            s.live.ids = ids;
++            s.live.state_a.resize(state_bytes, 7);
++            s.cvec = true;
++            return s;
++        };
++        cache.put_slot(made({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, one), 1);
++        cache.put_slot(made({17, 18, 19}, 10 * one), 1);
++        check(cache.size() == 2, "slot value: both parked");
++        cache.put_slot(made({20, 21}, one), 1);
++        check(cache.evictions() == 1, "slot value: exactly one shed");
++        check(cache.best(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99}, {}, true).tokens == 16,
++              "slot value: the dense old slot survived");
++        check(cache.best(std::vector<int32_t>{17, 18, 19, 20}, {}, true).tokens == 0, "slot value: the sparse slot left");
++    }
+     std::printf("conversation_cache_test: %d checks passed\n", checks);
+ }
+-- 
+2.39.5
+
