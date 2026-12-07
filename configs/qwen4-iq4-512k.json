@@ -9,8 +9,6 @@
       "kv-pool": true,
       "max-context": 524288,
       "kv": "k8v4",
-      "rope-scaling": "yarn",
-      "rope-scale": 2,
       "vision": "off",
       "drafter": "auto",
       "spec": 8,

@@ -15,13 +15,13 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs):
 
   1. Coding Agent (UD-IQ4_XS · alias: qwen4-35b-a3b-ud-iq4_xs):
      iq4 | code               [DEFAULT] 256K int8 KV + DFlash2 Listed + spec=8 + 4,941 VRAM slots (qwen4-iq4-256k.json)
-     iq4-512k | 512k          512K k8v4 KV + YaRN 2x + DFlash2 Listed + spec=8 for full-repo audits (qwen4-iq4-512k.json)
+     iq4-512k | 512k          512K k8v4 KV (native 1M RoPE) + DFlash2 Listed + spec=8 for full-repo audits (qwen4-iq4-512k.json)
 
   2. Technical Research & Deep Learning (UD-Q5_K_XL · alias: qwen4-35b-a3b-ud-q5_k_xl):
      q5 | research            256K int8 KV + DFlash2 Listed + spec=8 + RAM PLE (qwen4-q5-256k.json)
      q5-lowram | q5-direct    Same as q5 + `--ple-io direct` (saves ~14.3 GiB RAM alongside IDE/containers)
      q5-auto                  Same as q5 + `--ple-io auto` (locks PLE in RAM only if room stays above reserve)
-     q5-512k                  512K k8v4 KV + YaRN 2x + DFlash2 Listed + NVMe Direct PLE (qwen4-q5-512k.json)
+     q5-512k                  512K k8v4 KV (native 1M RoPE) + DFlash2 Listed + NVMe Direct PLE (qwen4-q5-512k.json)
 
   3. Daily Multi-Task Agent / Hermes Agent (parallel=2 · kv-pool=true):
      iq4-dual | hermes | dual 2 concurrent slots up to 256K int8 KV + lossless MTP spec=8 (qwen4-iq4-dual.json)
@@ -31,7 +31,7 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs):
      gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + spec=8 + RAM Q8_0 PLE (7,333 VRAM slots, qwen4-gsq-256k.json)
      gsq-lowram | gsq-direct  Same as gsq + `--ple-io direct` (saves ~20.3 GiB RAM via NVMe Direct PLE)
      gsq-auto                 Same as gsq + `--ple-io auto` (locks Q8_0 PLE in RAM only if room stays above reserve)
-     gsq-512k                 512K k8v4 KV + YaRN 2x + DFlash2 Listed + Direct Q8_0 PLE (qwen4-gsq-512k.json)
+     gsq-512k                 512K k8v4 KV (native 1M RoPE) + DFlash2 Listed + Direct Q8_0 PLE (qwen4-gsq-512k.json)
      gsq-dual | gsq-hermes    2 concurrent slots up to 256K int8 KV + Direct Q8_0 PLE (qwen4-gsq-dual.json)
 
   5. Zero-file CLI diagnostic overlays:

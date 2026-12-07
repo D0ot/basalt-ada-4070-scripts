@@ -507,7 +507,7 @@ stop_active_server() {
 # ------------------------------------------------------------------------------
 # Stage 0: Offline Config, 10-Patch Hygiene, Python Unit Tests & Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0), 10-patch archive, and offline self-tests..."
+echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, no-YaRN<=512K), 11-patch archive, and offline self-tests..."
 
 run_gate "9-config serve.config + vision=off + rd=0.0 audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, pathlib, sys
@@ -525,13 +525,14 @@ for p in cfgs:
     check_engine_flags(file_eng, known, p)
     assert getattr(a, "vision", None) == "off", f"{p}: vision must be off, got {getattr(a, 'vision', None)!r}"
     assert "--relaxed-drafting" not in file_eng and "--relaxed-drafting" not in extra, f"{p}: relaxed-drafting must remain unset/0.0"
+    assert "--rope-scaling" not in file_eng and "--rope-scale" not in file_eng, f"{p}: Qwen4-35B-A3B is native 1M; configs <=512K must not enable YaRN/rope-scaling"
     print("OK:", pathlib.Path(p).name, "alias=", a.alias, "vision=off")
 
 patches = sorted(glob.glob(str(root / "patch" / "*.patch")))
 tgzs = glob.glob(str(root / "patch" / "*.tgz"))
-assert len(patches) == 10, f"Expected 10 orthogonal topic patches in patch/, found {len(patches)}"
+assert len(patches) == 11, f"Expected 11 orthogonal topic patches in patch/, found {len(patches)}"
 assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 10 orthogonal topic patches verified, 0 .tgz tarballs.")
+print("OK: 11 orthogonal topic patches verified, 0 .tgz tarballs.")
 PYEOF
 
 run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end

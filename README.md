@@ -1,6 +1,6 @@
 # Basalt-Ada Local Workspace (`Qwen4-35B-A3B`)
 
-本目录为本地工作站（**RTX 4070 12 GB + AMD Ryzen 9 9950X + 64 GB DDR5**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（`sm_89` / CUDA 13.2，基于 `KurrynDev13/Basalt-Ada` `620095845` + **Iteration 12 精简 10 主题无损补丁栈** `iter/v12`）启动脚本、确定性测试套件与 **9 套正交场景化预设配置**（默认保持 `"vision": "off"` 与 `relaxed-drafting = 0.0` 100% 严格无损），支持三套本地 `Qwen4-35B-A3B` 单文件 `.basalt` 模型包（均内嵌原生 `Q8_0` MTP 与 5 层 `DFlash2` 块扩散草稿器）：
+本目录为本地工作站（**RTX 4070 12 GB + AMD Ryzen 9 9950X + 64 GB DDR5**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（`sm_89` / CUDA 13.2，基于 `KurrynDev13/Basalt-Ada` `620095845` + **Iteration 12 精简 11 主题无损补丁栈** `iter/v12`）启动脚本、确定性测试套件与 **9 套正交场景化预设配置**（默认保持 `"vision": "off"` 与 `relaxed-drafting = 0.0` 100% 严格无损），支持三套本地 `Qwen4-35B-A3B` 单文件 `.basalt` 模型包（均内嵌原生 `Q8_0` MTP 与 5 层 `DFlash2` 块扩散草稿器）：
 
 - **`UD-IQ4_XS`**（`31.20 GiB`，API 别名 `qwen4-35b-a3b-ud-iq4_xs`）：高吞吐 Coding Agent 默认主力包，`DFlash2 Listed` 草稿头（`Q6_K` 多行内核）+ **`4,921` 个显存常驻热专家槽**，在 `iter/v11` 无损实测达 `tg struct = 419.8` / `conv = 208.5` / `prose = 189.3 tok/s`，`iter/v12` 进一步解锁 40 层 `dec_moe_glue` + 32 行 `sub8` Down + 自适应 `4/7` 列草稿头。
 - **`UD-Q5_K_XL`**（`41.49 GiB`，API 别名 `qwen4-35b-a3b-ud-q5_k_xl`）：高精度技术调研与深度学习包，`DFlash2 Listed` 草稿头（`q80p_mmvq_rows_multi`）+ **`3,456` 个显存常驻热专家槽**，支持 `256K`、`q5-lowram`（NVMe Direct PLE 省 ~14.3 GiB 内存）、`512K` 与 `parallel=2` 弹性双并发。
@@ -15,7 +15,7 @@
 - Iteration 11 (`iter/v11`) 架构优化、上游审计与 64K–480K 超长上下文交叉评测计划：[docs/basalt_ada_deployment_plan_iteration11.md](./docs/basalt_ada_deployment_plan_iteration11.md)
 - Iteration 10-GSQ (`GSQ-RCO-IQ3_XXS` + `INT8` Engram) 模型打包审计与试验方案：[docs/basalt_ada_deployment_plan_iteration10_gsq.md](./docs/basalt_ada_deployment_plan_iteration10_gsq.md)
 - Iteration 10 架构演进、原子提交映射与 Agent 实施手册：[docs/basalt_ada_deployment_plan_iteration10.md](./docs/basalt_ada_deployment_plan_iteration10.md)
-- 历轮实测报告归档：[Iter 11](./docs/basalt_ada_implementation_report_iteration11.md) · [Iter 10-GSQ](./docs/basalt_ada_implementation_report_iteration10_gsq.md) · [Iter 10](./docs/basalt_ada_implementation_report_iteration10.md) · [Iter 9](./docs/basalt_ada_implementation_report_iteration9.md) · [Iter 8](./docs/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/basalt_ada_implementation_report_iteration7.md)
+- 历轮实测报告归档：[Iter 12](./docs/basalt_ada_implementation_report_iteration12.md) · [Iter 11](./docs/basalt_ada_implementation_report_iteration11.md) · [Iter 10-GSQ](./docs/basalt_ada_implementation_report_iteration10_gsq.md) · [Iter 10](./docs/basalt_ada_implementation_report_iteration10.md) · [Iter 9](./docs/basalt_ada_implementation_report_iteration9.md) · [Iter 8](./docs/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/basalt_ada_implementation_report_iteration7.md)
 
 ## 1. 快速开始
 
@@ -28,13 +28,13 @@ cd /home/doot/repo/basalt-ada
 # 2. 高驻留超长上下文 / 高吞吐主力（GSQ-RCO-IQ3_XXS + Q8_0 Engram · 7,360 显存热槽）
 ./run-qwen4.sh gsq              # 256K int8 + RAM Q8_0 PLE（独占推理与长上下文最快）
 ./run-qwen4.sh gsq-lowram       # 256K int8 + NVMe Direct PLE（省 ~20.3 GiB RAM，零解码退化）
-./run-qwen4.sh gsq-512k         # 512K k8v4 + YaRN 2x（480K 深度仍保持 ~218+ tok/s）
+./run-qwen4.sh gsq-512k         # 512K k8v4（原生 1M RoPE，无需 YaRN；480K 深度仍保持高吞吐）
 ./run-qwen4.sh gsq-dual         # parallel=2 双并发（聚合 ~104+ tok/s）
 
 # 3. 技术调研与深度学习（UD-Q5_K_XL · 5-bit 高精无损）
 ./run-qwen4.sh q5               # 256K int8 + RAM PLE
 ./run-qwen4.sh q5-lowram        # 256K int8 + NVMe Direct PLE（省 ~14.3 GiB RAM）
-./run-qwen4.sh q5-512k          # 512K k8v4 + YaRN 2x
+./run-qwen4.sh q5-512k          # 512K k8v4（原生 1M RoPE，无需 YaRN）
 
 # 4. 日常多任务并发 Agent / Hermes Agent（parallel=2 · kv-pool 弹性共享 256K 池）
 ./run-qwen4.sh hermes           # UD-IQ4_XS 双并发（等价于 iq4-dual）
@@ -55,13 +55,13 @@ curl -s http://127.0.0.1:8080/v1/models
 | 日常核心场景 | 启动命令（`./run-qwen4.sh ...`） | 配置文件（`configs/`） | API 模型别名 (`alias`) | 关键规格 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Coding Agent 默认主力** | *(无参默认)* / `iq4` / `code` | `qwen4-iq4-256k.json` | `qwen4-35b-a3b-ud-iq4_xs` | `parallel=1` · 256K `int8` · `DFlash2 Listed` · `ple-io=ram` |
-| **超长仓库 Coding (IQ4)** | `iq4-512k` / `512k` | `qwen4-iq4-512k.json` | `qwen4-35b-a3b-ud-iq4_xs` | `parallel=1` · 512K `k8v4` + `YaRN 2x` · `DFlash2 Listed` · `ple-io=ram` |
+| **超长仓库 Coding (IQ4)** | `iq4-512k` / `512k` | `qwen4-iq4-512k.json` | `qwen4-35b-a3b-ud-iq4_xs` | `parallel=1` · 512K `k8v4`（原生 1M RoPE）· `DFlash2 Listed` · `ple-io=ram` |
 | **双并发 Agent (IQ4)** | `iq4-dual` / `hermes` / `dual` | `qwen4-iq4-dual.json` | `qwen4-35b-a3b-ud-iq4_xs` | `parallel=2` · 共享 256K `int8` KV 池 · 无损 `MTP spec=8` |
 | **高驻留高吞吐主力 (GSQ)** | `gsq` / `iq3`（或 `gsq-lowram`） | `qwen4-gsq-256k.json` | `qwen4-35b-a3b-gsq-rco-iq3_xxs` | `parallel=1` · 256K `int8` · `DFlash2 Listed` · 7,360 槽 |
-| **480K 超长上下文主力 (GSQ)** | `gsq-512k` | `qwen4-gsq-512k.json` | `qwen4-35b-a3b-gsq-rco-iq3_xxs` | `parallel=1` · 512K `k8v4` + `YaRN 2x` · `ple-io=direct` |
+| **480K 超长上下文主力 (GSQ)** | `gsq-512k` | `qwen4-gsq-512k.json` | `qwen4-35b-a3b-gsq-rco-iq3_xxs` | `parallel=1` · 512K `k8v4`（原生 1M RoPE）· `ple-io=direct` |
 | **高吞吐双并发 Agent (GSQ)** | `gsq-dual` / `gsq-hermes` | `qwen4-gsq-dual.json` | `qwen4-35b-a3b-gsq-rco-iq3_xxs` | `parallel=2` · 共享 256K `int8` KV 池 · `ple-io=direct` |
 | **技术调研 / 深度学习 (Q5)** | `q5` / `research`（或 `q5-lowram`） | `qwen4-q5-256k.json` | `qwen4-35b-a3b-ud-q5_k_xl` | `parallel=1` · 256K `int8` · `DFlash2 Listed` · `ple-io=ram` |
-| **超长文献精读 (Q5)** | `q5-512k` | `qwen4-q5-512k.json` | `qwen4-35b-a3b-ud-q5_k_xl` | `parallel=1` · 512K `k8v4` + `YaRN 2x` · `ple-io=direct` |
+| **超长文献精读 (Q5)** | `q5-512k` | `qwen4-q5-512k.json` | `qwen4-35b-a3b-ud-q5_k_xl` | `parallel=1` · 512K `k8v4`（原生 1M RoPE）· `ple-io=direct` |
 | **高精双并发 Agent (Q5)** | `q5-dual` / `q5-hermes` | `qwen4-q5-dual.json` | `qwen4-35b-a3b-ud-q5_k_xl` | `parallel=2` · 共享 256K `int8` KV 池 · `ple-io=direct` |
 
 ## 3. 版本化构建、ABBA 消融与 `relaxed-drafting` 精度评测

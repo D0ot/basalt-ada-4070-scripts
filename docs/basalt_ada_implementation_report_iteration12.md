@@ -45,6 +45,7 @@
 | **`0008`** | `5ddf5a54b` | 解锁 `n_ff=512` 32 行 `sub8` Down 核 + `hb=16` 共享 `s_hq` + `IQ3_S` (`TY=21`) 共享内存 LUT | 40 层真权重 `all bitwise equal`，真权重 MoE 单层提速 `-38%~-43.5%` |
 | **`0009`** | `859cd5223` | 多宽度 `DFlash2` Head CUDA Graph（`head_warm_mask_`）+ 自适应 `4/7` 列 Listed 草稿头门控（`BASALT_DF2_DYN_HEAD=1/0`） | Stage 2 `GSQ` 三项全线缩短 `ms/win`（`-0.14 ~ -0.54 ms`），Stage 3 `T=1.0` 压穿 `10.00 ms` |
 | **`0010`** | `2ea196f45` | Half-1 FFN 内联精确 **IEEE `q8_1`** 量化（`hc8_up_q8_kernel<TB, true>`）+ 解锁 40 层 `NE=256` `dec_moe_glue`（`BASALT_HC8_FFN_Q8=1/0`） | `hc8_parity` IEEE `q8_1` 逐位等价，纯 `T=1` 独享 `+5.14%`、`tg struct` 独享 `+8.6%`（`-1.24 ms/win`） |
+| **`0011`** | `8bec11f02` | **后续 RoPE 审计修复（详见第 8 节）**：传递原生 1M `orig_ctx` + `build_rope_table` 外提 `std::pow`/`ramp` + 移除 `QsaState` 未读取的 `128 MiB` `cos_tab`/`sin_tab` 死表 | `rope_parity` 0/2048 位级一致，`prompt_split_state_test` 7 模式全通；512K 省 `128 MiB` VRAM+RAM，480K 多保 `+110~113` 热槽 / `-7.9% ms/w` |
 
 ---
 
@@ -180,3 +181,49 @@
 2. **`tests/eval-relaxed-drafting.py`**：
    * 同步读取 `[server] engine log:` 精确捕获 `server_decode_tps`、`server_dl` 及引擎输出的 `relaxed drafting P: X of the Y accepted drafts were kept by it` 真实替换比例；
    * **消除 `max_tokens = 2048` 截断偏差**：首轮运行中发现默认 `max_tokens = 2048` 配合 `answer-room = auto` 会将 `1,536` tokens 分配给 `<think>`、仅留 `512` tokens 给 C++20 代码正文，导致 80% 样本（含 `rd = 0.00` 无损基线）在闭合围栏前触发 `end=length` 截断；调整默认为 `--max-tokens 6144 --reasoning-budget 3072`、加固 3–4 反引号围栏提取并新增每档阈值增量落盘后，重跑全部 260 次请求，截断率由 `~80%` 降至 **`0.5%`（1/200）**，还原了真实无偏的 C++20 `Pass@1 / Pass@5` 帕累托曲线。
+
+---
+
+## 8. 512K 配置去 YaRN 与 `qwen4exp` RoPE 源码审计修复实测（`Basalt-Ada@8bec11f02581` · `patch/0011`）
+
+### 8.1 问题根因（配置与源码四项审计结论）
+
+检查全部 3 个本地 `.basalt` 模型包的 GGUF 元数据（`UD-IQ4_XS` / `GSQ-RCO-IQ3_XXS` / `UD-Q5_K_XL`）确认：`qwen4exp.context_length = 1,048,576`（**原生 1M 上下文**），`qwen4exp.rope.freq_base = 1e7`，且无任何 `rope.scaling.*` 键。原三套 `512k` 配置沿袭了早期原生 256K `qwen35` 预设的习惯而错误写入了 `"rope-scaling": "yarn", "rope-scale": 2`。对 `Basalt-Ada` 源码全链路审计确认：
+
+1. **配置误启用 YaRN 2x（外层配置 + 文档）**：在原生 1M 模型上于 512K 开启 YaRN 2x 会把低频角压缩为 `0.5x` 并对所有位置（含位置 `0`）乘以 `mscale = 1.069315`（`Q·K` 点积放大 `+14.3%`），同时使目标 QSA 分布偏离未缩放的 `DFlash2` 草稿器（`RopeSpec{rot=128, theta=1e7}`），并触发每个 RoPE 核内的 `rope_yarn_ramp() + logf(1/freq_scale)` 分支；**未触发**任何快路径回退（`qsa_dec_fused` / `k8v4` / `dec_moe_glue` / CUDA Graph 均保持开启）。已从 `configs/qwen4-{gsq,iq4,q5}-512k.json`、`run-qwen4.sh`、`README.md` 全部移除，并在 `tests/test-iter12.sh` Stage 0 新增反回归断言。
+2. **缺失 `orig_ctx` 传递（`Basalt-Ada/src/models/qwen4exp/load/model.cpp`）**：`qwen4exp` 未像 `qwen35/adapter.cpp:177` 一样将 `qwen4exp.context_length`（`1,048,576`）写入 `rope_cfg.orig_ctx`，导致停留在默认值 `262,144`——既抑制了 `resolve_rope_scaling()` 在 `max_context <= orig_ctx` 时的内置误用告警，也会在真正超 1M 扩窗时算错 `corr_dims`（`[9,20]` 误代 `[11,22]`）。已修复并实测强传 `--rope-scaling yarn --rope-scale 2 --max-context 524288` 时正确输出 `against a trained context of 1048576` 与 `note: the context is within the trained 1048576`。
+3. **`build_rope_table()` 内层重复 `std::pow`（`Basalt-Ada/src/models/qwen4exp/kernels/rope.cu`）**：原实现在 `p = 0..max_pos-1` 内层循环调用 `std::pow` 与 `rope_yarn_ramp`（512K 达 `16,777,216` 次重复 `std::pow`）。已将 `inv[i]` 与 `ramp[i]` 外提至 `p` 循环外（仅 32 次 `std::pow`，float64 IEEE-754 位级等价，`rope_parity --selftest` 校验 `0/2048` 误差）。
+4. **`QsaState` 冗余分配/映射未读取的 `cos_tab`/`sin_tab`（`Basalt-Ada/src/models/qwen4exp/decode/layer.cpp` & `session.cpp`）**：`native_rope.cu:98` 的 `rope_table_for()` 恒返回 `{}`，引擎全部运行期 RoPE（`native_rope_apply`、`qsa_dec_fused`、`native_qsa_indexer`、`prefill::rope`）均走解析计算路径，零核读取 `st.cos_tab`/`st.sin_tab`；但 `QsaState` 仍在启动时计算并永久常驻 **`128.00 MiB` 主机 RAM + 至多 `128.00 MiB` 显存**（512K；256K 为 `64 MiB`，双并发 `parallel=2` 为 `128 MiB`），在 480K–512K 极限深度下额外挤出约 **110+ 个热 MoE 专家槽**。已移除该死表分配，并通过全部 6 项 Parity 测试（`rope_parity --selftest`、`qsa_parity --selftest`、`qsa_dec_fused_parity`、`kv_hybrid_parity`、`prompt_split_state_test`、`conversation_validation_test` 972/972）。
+
+### 8.2 三臂对照实测（`GSQ-RCO-IQ3_XXS`, `512K k8v4`, `--seed 42`, `build-v12`）
+
+- **Arm 1（修复前二进制 + 旧 YaRN 2x）** vs **Arm 2（修复前二进制 + 去 YaRN 原生 1M）**：隔离纯 YaRN 2x 的开销；
+- **Arm 2** vs **Arm 3（修复后引擎 + 原生 1M）**：隔离引擎移除 `128 MiB` 死表与 `orig_ctx` 修复的收益。
+
+#### (a) 短上下文 `basalt-bench`（`r=2`, `pp16K/64K` + `DFlash2 spec=8` + `Pure-AR spec=0`）
+
+| 指标（`512K k8v4`） | Arm 1（修复前 + YaRN 2x） | Arm 2（修复前 + 原生 1M） | Arm 3（修复后 + 原生 1M） | 变化说明 |
+| :--- | :---: | :---: | :---: | :--- |
+| **`tg struct`（`T=0` 确定性, 7,230 tok）** | `465.3 tok/s` · `acc 93.33%` · `dl 7.43` | **`470.2 tok/s`** · `acc 93.81%` · `dl 7.43` | **`467.2 tok/s`** · **`acc 93.89%`** · **`dl 7.47`** | 去 YaRN 后 `DFlash2` 确定性接受率 **`+0.48~+0.56 pp`**，吞吐 `+0.4%~+1.0%` |
+| **`tg conv`（`T=0.6`）** | `246.9 tok/s` · `acc 57.35%` · `dl 2.81` | `251.1 tok/s` · `acc 57.38%` · `dl 2.88` | `229.3 tok/s` · `acc 52.63%` · `dl 2.58` | `T=0.6` 采样轨迹差异导致 `dl` 波动，`ms/w` 由 `11.36` 降至 **`11.18 ms`** |
+| **`tg prose`（`T=0.6`）** | `203.3 tok/s` · `acc 47.25%` · `dl 2.12` | `200.1 tok/s` · `acc 46.69%` · `dl 2.04` | `202.3 tok/s` · `acc 46.43%` · `dl 2.09` | `hit_pct` `98.66% -> 98.68%`，基本持平 |
+| **Pure-AR `T=1`（`spec=0`）** | `146.4 tok/s` (`6.803 ms/w`) | `146.1 tok/s` (`6.794 ms/w`) | `146.2 tok/s` (`6.795 ms/w`) | RTX 4070 严格受显存带宽瓶颈约束，RoPE `logf` 分支开销 `< 0.15%` |
+| **`pp16384` / `pp65536` Prefill** | `4,274.7` / `4,231.1 tok/s` | `4,276.8` / `4,232.8 tok/s` | **`4,281.1`** / **`4,233.2 tok/s`** | Prefill 算子内 `logf` 隐藏于带宽之后（`< 0.15%`） |
+| **512K 弹性 KV 总显存 / 初始 32K 底层** | `5,180,122,624 B` / `440,559,104 B` | `5,180,122,624 B` / `440,559,104 B` | **`5,045,904,896 B`** / **`432,170,496 B`** | 精准节省 **`128.00 MiB` VRAM + `128.00 MiB` RAM**（初始底层省 `8.00 MiB`） |
+| **启动初始热槽 / 512K 满载驱逐槽** | `7,428` 槽 / 驱逐 `3,983` 槽 (`ready 6s`) | `7,428` 槽 / 驱逐 `3,983` 槽 (`ready 5s`) | **`7,434` 槽** / 驱逐 **`3,876` 槽** (`ready 5s`) | 满载净多保留 **`+113` 个热专家槽**（`+6` 初始 + `107` 少驱逐） |
+
+#### (b) `gsq-512k` 真实超长上下文实测（`128K -> 256K -> 480K`, `max_tokens=512`, 3-Needle）
+
+| 深度 | 试验臂 | 弹性扩容 (`+MiB / ms`) | `live_slots` | 热命中率 (`hit%`) | Prefill (`tok/s`) | Decode (`tok/s` · `dl`) | 估算 `ms/window` | 3-Needle |
+| :---: | :--- | :---: | :---: | :---: | ---: | :---: | :---: | :---: |
+| **`128K`** | Arm 1（YaRN 2x） | `+1,048 MiB / 36.2 ms` | `6,456` | `94.7%` | `4,119.2` | `219.6` (`3.57`) | `16.25 ms` | *(`3/3` @512)* |
+| **`128K`** | Arm 2（原生 1M） | `+1,048 MiB / 36.1 ms` | `6,431` | `96.2%` | `4,118.6` | `277.8` (`4.01`) | `14.43 ms` | **`3/3`** |
+| **`128K`** | **Arm 3（修复后）** | **`+1,020 MiB / 33.6 ms`** | **`6,480` (`+49`)** | **`97.1%`** | **`4,120.5`** | `274.5` (`3.95`) | **`14.37 ms`** | **`3/3`** |
+| **`256K`** | Arm 1（YaRN 2x） | `+1,212 MiB / 39.6 ms` | `5,356` | `94.4%` | `3,636.9` | `213.0` (`3.14`) | `14.74 ms` | *(`3/3` @512)* |
+| **`256K`** | Arm 2（原生 1M） | `+1,212 MiB / 39.9 ms` | `5,343` | `94.9%` | `3,644.6` | `217.1` (`3.05`) | `14.04 ms` | **`3/3`** |
+| **`256K`** | **Arm 3（修复后）** | **`+1,180 MiB / 36.5 ms`** | **`5,417` (`+74`)** | `94.3%` | `3,644.0` | **`278.3` (`4.28`)** | `15.37 ms` | **`3/3`** |
+| **`480K`** | Arm 1（YaRN 2x） | `+2,096 MiB / 67.2 ms` | `3,480` | `81.8%` | `3,141.5` | `209.6` (`3.89`) | `18.53 ms` | **`3/3`** |
+| **`480K`** | Arm 2（原生 1M） | `+2,096 MiB / 67.3 ms` | `3,483` | `85.8%` | `3,138.5` | `180.7` (`3.18`) | `17.61 ms` | **`3/3`** |
+| **`480K`** | **Arm 3（修复后）** | **`+2,040 MiB / 62.1 ms`** | **`3,593` (`+110`)** | **`87.7%` (`+1.9pp`)** | **`3,143.6`** | `169.7` (`2.75`) | **`16.22 ms` (`-7.9%`)** | **`3/3`** |
+
+> **小结**：意外启用 YaRN 2x 在 RTX 4070 上**并未造成灾难性的算子性能断崖**（因为没有退回慢路径，且 GPU 受 DRAM 带宽主导，RoPE 内额外 `logf` 开销 `< 0.15%`），但确实引入了不必要的低频相位压缩与 `+14.3%` `Q·K` 温度偏移，使确定性 `DFlash2` 接受率小幅下滑约 `-0.5 pp`（`-1%` 吞吐）且冷启动多耗 ~1 秒 CPU 建表时间。本次源码审计顺带挖出的**最大可观性能收益**来自移除解析路径下已废弃但仍分配的 `128 MiB` `cos_tab`/`sin_tab` 死表：不仅节省 `128 MiB` 显存与 `128 MiB` 内存、加速服务冷启动（`3.87~4.07s -> 3.67s`）与弹性 KV 扩容（`-7.7%` 耗时），更在 480K 极限深度下多保留 **`+110~113` 个热 MoE 专家槽**，将热命中率抬升至 **`87.7%`**、单窗口验证耗时由 `17.61 ms` 降至 **`16.22 ms`（`-7.9%`）**。
