@@ -217,7 +217,7 @@ if [[ -z "$VER" ]]; then
   if [[ -n "$ENGINE_VER" ]]; then
     VER="$ENGINE_VER"
   else
-    echo "ERROR: Basalt-Ada is on '$ENGINE_BR' (not iter/v<N>); pass explicit version (e.g. ./build-basalt.sh v10)" >&2
+    echo "ERROR: Basalt-Ada is on '$ENGINE_BR' (not iter/v<N>); pass explicit version (e.g. ./build-basalt.sh v11)" >&2
     exit 2
   fi
 fi
@@ -293,6 +293,7 @@ if [[ "$TESTING_FLAG" == "ON" ]]; then
     grammar_guard_test iq1_avx2_test iq_avx512_test
     draft_policy_test platform_system_test tokenizer_test
     prefill_mmq_kq_test prefill_mmq_iq1s_test
+    qsa_parity qsa_scores_parity kv_q8_parity kv_hybrid_parity
     gdn_seg_split_parity dense_ops_parity
     route_window_parity dec_gdn_parity hc8_parity q6k_head_parity q80_vhead_parity
     native_grouped_parity qsa_dec_attn_parity ple_q5_1_parity dec_moe_parity

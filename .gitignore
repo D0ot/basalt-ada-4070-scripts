@@ -11,3 +11,5 @@ Basalt-Ada/
 *.swp
 .DS_Store
 docs/basalt_ada_test_results_*.md
+__pycache__/
+*.pyc

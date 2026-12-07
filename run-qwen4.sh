@@ -9,7 +9,7 @@ PY="$BASALT_DIR/.venv/bin/python"
 
 usage() {
   cat <<'EOF'
-Usage: ./run-qwen4.sh [--build <v10|v9|build-v10|bin>] [MODE] [extra basalt serve args...]
+Usage: ./run-qwen4.sh [--build <v11|v10-gsq|v10|bin>] [MODE] [extra basalt serve args...]
 
 Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs):
 
@@ -28,7 +28,7 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs):
      q5-dual | q5-hermes      2 concurrent slots up to 256K int8 KV + lossless MTP + Direct PLE (qwen4-q5-dual.json)
 
   4. High-Residency 3.25-bpw RCO + INT8 Engram (GSQ-RCO-IQ3_XXS · alias: qwen4-35b-a3b-gsq-rco-iq3_xxs):
-     gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + spec=8 + RAM Q8_0 PLE (~6.2K VRAM slots, qwen4-gsq-256k.json)
+     gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + spec=8 + RAM Q8_0 PLE (7,333 VRAM slots, qwen4-gsq-256k.json)
      gsq-lowram | gsq-direct  Same as gsq + `--ple-io direct` (saves ~20.3 GiB RAM via NVMe Direct PLE)
      gsq-auto                 Same as gsq + `--ple-io auto` (locks Q8_0 PLE in RAM only if room stays above reserve)
      gsq-512k                 512K k8v4 KV + YaRN 2x + DFlash2 Listed + Direct Q8_0 PLE (qwen4-gsq-512k.json)
@@ -40,7 +40,7 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs):
      iq4-nomtp | gsq-nomtp    256K + `--spec 0 --suffix-draft 0` (pure AR baseline)
 
 Wrapper flags:
-  --build <v10|v9|build-v10|bin>  Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
+  --build <v11|v10-gsq|v10|bin>   Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
 
 Common CLI override flags (passed directly to `basalt serve`, overriding JSON values):
   --port 8081                   Bind alternate port
@@ -54,7 +54,7 @@ Common CLI override flags (passed directly to `basalt serve`, overriding JSON va
   --debug                       Verbose request and raw output logging
 
 Environment variables:
-  BASALT_BUILD=v10              Same as --build v10
+  BASALT_BUILD=v11              Same as --build v11
   PORT=8081                     Shortcut for --port 8081
   HOST=127.0.0.1                Shortcut for --host 127.0.0.1
   BASALT_MODEL=/path/to.basalt  Run the chosen preset with a different .basalt model file
@@ -113,7 +113,7 @@ BIN_DIR="$(resolve_bin_dir "$BUILD_SEL")"
 BIN="$BIN_DIR/basalt"
 if [[ ! -x "$BIN" ]]; then
   echo "ERROR: Engine binary not found or not executable: $BIN" >&2
-  echo "       Run './build-basalt.sh ${BUILD_SEL:-v10}' first or check './build-basalt.sh --list'." >&2
+  echo "       Run './build-basalt.sh ${BUILD_SEL:-v11}' first or check './build-basalt.sh --list'." >&2
   exit 1
 fi
 
