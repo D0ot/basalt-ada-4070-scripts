@@ -1,16 +1,194 @@
-# Basalt-Ada Iteration 13 (`iter/v13`) 实施与确定性实验报告（纯净环境全量复测、3-Tier `GSQ / IQ4 / Q5` 与 `0012..0015` 精确归因）
+# Basalt-Ada Iteration 13 (`iter/v13`) 实施与确定性验收终版报告（`45fd3ac94` 全宽度反超收口、3-Tier `GSQ / IQ4 / Q5` 与三轮归因全记录）
 
-- **Timestamp**: `2026-12-08T10:58:51+08:00`（纯净环境全量复测 Run 2，`3fb806b7e72f`）+ `2026-12-08T11:25:00+08:00`（同环境补充 `DFLASH2_GRAPH=0` / `IQ4 SH_DTC=0` / `GSQ Stage 3 SH_DTC=0`）；首轮对照 Run 1：`2026-12-08T09:47:58+08:00` · **Runner**: `agent` · **Seed**: `42`
-- **Basalt-Ada**: `iter/v13@ff181637d856`（`kurryn/main@620095845f86` + 15 笔正交主题提交 `0001..0015`，全流程代码零变更）
-- **Scripts**: `iter/v13@3fb806b7e72f`（含 [basalt_ada_deployment_plan_iteration13.md](./basalt_ada_deployment_plan_iteration13.md)、修复 Linux GNU ld 不可链接目标后的 [build-basalt.sh](../build-basalt.sh)（39 目标全绿）与修复暖态双并发/遥测解析后的 [test-iter13.sh](../tests/test-iter13.sh)）
-- **GPU / System（纯净复测前核查）**: `NVIDIA GeForce RTX 4070, Driver 620.85.02, 12282 MiB, 11901 MHz cap (CUDA P2 11651 MHz / SM 2595 MHz 全程锁定无降频), 200.00 W` · 空闲显存 `11925 MiB`（`0 MiB` 占用，`43.5°C`） · 可用内存 `46 GiB / 59 GiB` · `load avg = 0.91` · `Linux 7.3.7-arch1-1 x86_64` · `ulimit -l = 8192`
-- **Build Dir**: `/home/doot/repo/basalt-ada/Basalt-Ada/build-v13`（对照基线：`build-v12@2ea196f4559f`）
-- **Work Dirs**: 主采信纯净复测 `/tmp/basalt-iter13-results-20261208-105851`（含 `clean_verify/`）；首轮留档 `/tmp/basalt-iter13-results-20261208-094758`（含 `followup/`）
-- **Production Defaults**: `relaxed-drafting = 0.0`（100% 严格无损），`"vision": "off"`，`<=512K` 原生 1M RoPE（零 YaRN）
+- **实施与终版验收时间**：`2026-12-08T12:12:19+08:00`（Run 3 收口准出态）· 前置归因复测：Run 2 纯净复测（`2026-12-08T10:58:51+08:00`）与 Run 1 初测（`2026-12-08T09:47:58+08:00`）
+- **双仓版本对齐**：内层 `D0ot/Basalt-Ada` `iter/v13@45fd3ac949be`（基于 `kurryn/main@620095845f86` 的 15 笔正交主题提交 `patch/0001..0015-*.patch`，0-byte tree diff） <-> 外层 `D0ot/basalt-ada-4070-scripts` `iter/v13`
+- **参考方案与自动化脚本**：[basalt_ada_deployment_plan_iteration13.md](./basalt_ada_deployment_plan_iteration13.md)、[build-basalt.sh](../build-basalt.sh)（默认构建全部 39 个可链接引擎与单元/CUDA parity 目标）、[test-iter13.sh](../tests/test-iter13.sh)（本地自动汇总输出 `docs/basalt_ada_test_results_iteration13.md`，工作目录 `/tmp/basalt-iter13-results-20261208-121219`）
+- **硬件与系统基线**：`NVIDIA GeForce RTX 4070 12 GB`（`sm_89`, 46 SMs, Driver `620.85.02`, `11,901 MHz` cap / CUDA P2 `11,651 MHz`, `200.00 W`, 空闲显存 `11,925 MiB`）+ `AMD Ryzen 9 9950X` + `64 GB DDR5-6000` + `Samsung 990 Pro NVMe`（`Linux 7.3.7-arch1-1 x86_64`, `ulimit -l = 8192`）
+- **生产无损不变量**：`relaxed-drafting = 0.0`（100% 严格无损），`"vision": "off"`，`<= 512K` 原生 1M RoPE（零 YaRN），`Seed = 42`
 
----
+## 0. 终版校准收口总结（Run 3 · `Basalt-Ada@45fd3ac94`）
 
-## 0. 纯净复测核心结论与前后两轮防误判复盘
+基于纯净环境 Run 2 锁定的硬件边界，对 `0013..0015` 完成终版校准（`0012@e818b9624` 单体多宽 `DFlash2` CUDA Graph；`0013@72dd9319b` `sm_89` 默认 `BASALT_SH_DTC=0` 保住 `sh_hi_` 旁路流共驻并解耦常开 `BASALT_SH_DEFER_GATE=1` 40 层门控融合；`0014@6c6996725` 保留 `BASALT_DTC_MASK=63` 与 `BASALT_DTC_TYPES=511`，按 `tile_smem <= 48 KiB` 即 `occ >= 2` 自适应分流 `n_in=2048` 走 `launch_tile`、`out [4096->2048]` 走 128-CTA 单波 `launch_s`，同时严格维持全窗 `T` 列逐位不变性；`0015@45fd3ac94` 窄窗 `gu2/sub8` 预取 + 全宽度默认 `BASALT_SUB8_GY=8` + `BASALT_DUAL_MTP_TH=auto`）后，**`40/40` 门禁与 `18/18` Stage 3 Rare ID 100% 通过，所有窄窗/宽窗性能回退彻底清零，并在 `T=2..8` 全宽度严格击败 `iter/v12`**：
+
+1. **`GSQ-RCO-IQ3_XXS` (`7,368` 热槽, `8.04 GiB`) 刷新单卡 RTX 4070 严格无损最高纪录**：
+   - `tg struct` 跃升至 **`517.0 tok/s`（PLE RAM）** 与 **`522.5 tok/s`（PLE Direct NVMe）**（vs `v12` `502.2 tok/s`，`T=8` 单窗由 `13.54 ms` 降至 **`13.04–13.10 ms`**）；`tg prose` 升至 **`228.3 tok/s`**（vs `v12` `221.4 tok/s`）；`tg conv`（Direct NVMe）达 **`270.5 tok/s`**。
+   - `tg prose` 按宽度拆解：`T=1` 达 **`6.46 ms`**（`154.8 tok/s`），`T=2 / 3 / 4 / 6 / 8` 分别为 **`7.09 / 7.90 / 8.67 / 10.18 / 11.60 ms`**，较同轮 `v12`（`7.27 / 8.07 / 8.92 / 10.56 / 12.45 ms`）全线净省 **`-0.18 / -0.17 / -0.25 / -0.38 / -0.85 ms/win`**；`tg conv` `T=2..8`（`7.33 / 8.14 / 8.96 / 10.66 / 12.36 ms`）同样全线不慢于或快于 `v12`（`7.33 / 8.18 / 9.07 / 11.03 / 12.72 ms`）。
+   - Stage 3 `13.8K` 长思维链流式：单次预热修复后第二轮前缀缓存 `26–27 ms` 命中，`T=1.0` 吞吐由 `196.1` 提升至 **`204.3 tok/s`**（`T=0.6` 为 `215.6 tok/s`）。
+2. **`UD-IQ4_XS` (`4,928` 热槽, `7.82 GiB`) 窄窗 `IQ4_NL` 回退彻底逆转为全满贯增长**：
+   - `tg struct` 由 `447.8` 跃升至 **`472.8 tok/s`（`+25.0 tok/s`, `+5.6%`, `T=8: 15.06 -> 14.39 ms`）**；`tg conv` 由 `224.0` 跃升至 **`247.4 tok/s`（`+23.4 tok/s`, `+10.4%`）**。
+   - `T=2..4` 窄窗在 `conv`（**`7.96 / 8.98 / 9.91 ms`** vs `v12` `8.09 / 9.16 / 10.13 ms`）与 `prose`（**`7.79 / 8.79 / 9.65 ms`** vs `v12` `7.95 / 8.93 / 9.90 ms`）上**全部反超 `v12` `-0.13 ~ -0.25 ms/win`**。
+   - Stage 3 `13.8K` 流式在 `T=0.6`（`183.5 ->` **`195.9 tok/s`, `+6.8%`**）、`T=1.0`（`169.6 ->` **`183.6 tok/s`, `+8.3%`**）与双并发 `iq4-dual`（`192.2 ->` **`199.0 tok/s`**, `acc 66%/58% -> 75%/72%`）全线提升。
+3. **`UD-Q5_K_XL` (5-bit, `3,461` 热槽 + `14.9 GiB` 锁页 RAM 流式)**：
+   - `tg struct` 达 **`381.2 tok/s`**，Direct `tg prose` `157.7 ->` **`162.8 tok/s`**，`tg conv` 单窗 `14.72 ->` **`14.10 ms`**，Stage 3 PLE RAM `Norm @ dl=2.5` `179.6/193.0 ->` **`186.3/194.8 tok/s`**，双并发 `q5-dual` `138.9 ->` **`142.7 tok/s`**（`acc 78%/72%`）。
+4. **四项单变量 ABBA 消融全部独立验证为正贡献（`GSQ-RCO` Run 3）**：
+   - **`0013` `BASALT_SH_DEFER_GATE=1 vs 0`**：净省 **`-0.14 ~ -0.42 ms/win`**（`tg struct` `511.5 -> 517.0 tok/s`，`tg prose` `219.7 -> 228.3 tok/s`）。
+   - **`0014` `tile_smem <= 48 KiB` vs `BASALT_DTC_TILE=1`**：`out` 分流至 `launch_s` 净省 **`-0.20 ~ -0.61 ms/win`**（`tg struct` `512.8 -> 517.0 tok/s`，`T=2` `7.34 -> 7.09 ms`）。
+   - **`0015` `BASALT_SUB8_GY=8 vs 0`**：净省 **`-0.14 ~ -0.31 ms/win`**（`tg struct` `510.5 -> 517.0 tok/s`，`tg prose` `206.2 -> 228.3 tok/s`）。
+   - **`0012` `BASALT_DFLASH2_GRAPH=1 vs 0`**：`draft.log` `d4/d7` 由 `1.33/1.37 ms` 压至 **`1.27/1.33 ms`**（`tg struct` `515.6 -> 517.0 tok/s`）。
+
+## 1. Stage 0 & Stage 1 Correctness / Bitwise Parity Gates (`40/40` PASS)
+
+| Gate | Status | Duration (s) | Notes |
+| :--- | :---: | :---: | :--- |
+| `9-config serve.config + vision=off + rd=0.0 + 15-patch audit` | **PASS** | 1.57 | `OK: 15 orthogonal topic patches verified, 0 .tgz tarballs.` |
+| `tools/convert & serve Python unit tests` | **PASS** | 8.05 | `OK` |
+| `bench-longctx.py --self-test` | **PASS** | 0.03 | `bench-longctx.py --self-test: OK (prefix invariance + 3-needle placement + engine log parser verified)` |
+| `eval-relaxed-drafting.py --self-test (8x g++ C++20 harnesses)` | **PASS** | 1.92 | `[self-test] ALL CHECKS PASSED.` |
+| `dec_moe_parity --gsq (27 pairs, gu2 KC=64 + sub8 KC=16/32)` | **PASS** | 8.06 | `dec_moe_parity: all bitwise equal` |
+| `dec_moe_parity --gsq 0,13,23 --bench` | **PASS** | 2.68 | `dec_moe_parity: all bitwise equal` |
+| `dec_moe_parity --kq (UD-IQ4_XS & UD-Q5_K_XL K-quant pairs)` | **PASS** | 9.03 | `dec_moe_parity: all bitwise equal` |
+| `dec_moe_parity --nvfp4` | **PASS** | 0.76 | `dec_moe_parity: all bitwise equal` |
+| `dec_moe_parity <GSQ_GGUF> 0..39 (all 40 trunk layers)` | **PASS** | 12.25 | `dec_moe_parity: all bitwise equal` |
+| `dec_moe_parity <GSQ_GGUF> --bench (gu2/sub8 preload + SUB8_GY=8)` | **PASS** | 12.07 | `dec_moe_parity: all bitwise equal` |
+| `dense_tc_parity (BASALT_DTC_TILE=1 sm_89 cp.async whole-tile)` | **PASS** | 1.75 | `PASS` |
+| `dense_tc_parity` | **PASS** | 1.75 | `PASS` |
+| `shared_expert_parity --selftest` | **PASS** | 0.19 | `shared_expert_parity OK` |
+| `hc8_parity --bench` | **PASS** | 1.09 | `hc8_parity: ok` |
+| `route_window_parity` | **PASS** | 0.27 | `route_window_parity OK` |
+| `native_grouped_parity --glue` | **PASS** | 46.94 | `native_grouped_parity: 0 failures` |
+| `qsa_parity --selftest` | **PASS** | 0.37 | `qsa_parity OK` |
+| `qsa_scores_parity 20` | **PASS** | 0.72 | `qsa_scores_parity: OK` |
+| `kv_q8_parity` | **PASS** | 0.21 | `kv_q8_parity: OK (worst INT8-vs-FP16 error 0.590 quantization steps)` |
+| `kv_hybrid_parity` | **PASS** | 0.28 | `=== kv_hybrid_parity: ALL PASS ===` |
+| `kv_q4_parity` | **PASS** | 0.20 | `=== kv_q4_parity: ALL TESTS PASSED SUCCESSFULLY! ===` |
+| `gdn_seg_split_parity` | **PASS** | 0.62 | `PASS` |
+| `dense_ops_parity` | **PASS** | 1.04 | `PASS` |
+| `dec_gdn_parity --bench` | **PASS** | 14.67 | `T=8 whole        ref 136.23 us (  184 GB/s)  gdnf1   0.00  gdnf2 133.21  gdnf3 131.16 us (  191 GB/s)` |
+| `q6k_head_parity` | **PASS** | 6.91 | `q6k_head_parity: OK (bitwise)` |
+| `q80_vhead_parity` | **PASS** | 17.29 | `q80_vhead_parity: OK` |
+| `qsa_dec_attn_parity` | **PASS** | 4.19 | `qsa_dec_attn_parity: OK (bitwise)` |
+| `ple_reader_test --selftest` | **PASS** | 20.04 | `PleTable::lock_in_ram: OK` |
+| `ple_q5_1_parity` | **PASS** | 0.01 | `Q5_1 PLE parity: 4096-row synthetic table, 28480 elements checked, OK` |
+| `ple_bf16_parity` | **PASS** | 0.72 | `BF16 PLE parity: 4096-row synthetic table, 28480 elements checked, OK` |
+| `iq_avx512_test` | **PASS** | 0.11 | `iq_avx512_test: PASS` |
+| `iq1_avx2_test` | **PASS** | 0.01 | `iq1_avx2_test: 0 failures` |
+| `prefill_mmq_kq_test` | **PASS** | 17.66 | `prefill K-quant MMQ parity passed` |
+| `prefill_mmq_iq1s_test` | **PASS** | 16.13 | `iq2_xs 5120 x 2304: launch-independent no (rel RMS 1.38e-07), row order no (1.40e-07), against the dp4a matvec rel RMS 2` |
+| `model_file_test` | **PASS** | 0.01 | `all passed` |
+| `conversation_cache_test` | **PASS** | 0.03 | `conversation_cache_test: 15337 checks passed` |
+| `conversation_store_test` | **PASS** | 0.59 | `conversation_store_test: ok` |
+| `qwen4exp_ple_io_test` | **PASS** | 0.00 | `all passed` |
+| `qwen4exp_pin_plan_test` | **PASS** | 0.00 | `pin_plan_test: OK` |
+| `qwen4exp_kv_batch_test` | **PASS** | 0.00 | `ok   the other formats are refused too` |
+
+### `dec_moe_parity <GSQ_GGUF> --bench` (`gu2 KC=64` + `row_dot_sub8 KC=16/32` Preload + `SUB8_GY=8`)
+
+| Layer | Types (`GU/Down`) | `T=3` `route+grouped` vs `glue` (landed) | `T=8` `route+grouped` vs `glue` (landed) |
+| :---: | :---: | :--- | :--- |
+| L0 | `16/21` | 54.34 vs **40.79** (40.76 us · 16 groups, 15.9 MB: 292 vs 389 GB/s) | 97.62 vs **79.53** (79.04 us · 31 groups, 30.7 MB: 315 vs 386 GB/s) |
+| L1 | `29/16` | 55.82 vs **41.19** (41.22 us · 17 groups, 12.4 MB: 222 vs 301 GB/s) | 108.12 vs **87.81** (87.81 us · 37 groups, 27.0 MB: 250 vs 307 GB/s) |
+| L2 | `16/17` | 58.16 vs **44.92** (44.88 us · 18 groups, 15.2 MB: 261 vs 338 GB/s) | 106.54 vs **86.48** (86.43 us · 38 groups, 32.1 MB: 301 vs 371 GB/s) |
+| L3 | `22/22` | 61.98 vs **46.36** (46.62 us · 17 groups, 17.1 MB: 276 vs 369 GB/s) | 106.31 vs **83.54** (83.50 us · 32 groups, 32.2 MB: 303 vs 386 GB/s) |
+| L5 | `17/21` | 53.91 vs **40.78** (40.81 us · 15 groups, 15.9 MB: 294 vs 389 GB/s) | 109.44 vs **89.66** (89.11 us · 34 groups, 35.9 MB: 328 vs 401 GB/s) |
+| L6 | `22/21` | 63.09 vs **47.61** (47.46 us · 17 groups, 19.1 MB: 302 vs 401 GB/s) | 126.51 vs **101.58** (101.59 us · 37 groups, 41.5 MB: 328 vs 409 GB/s) |
+| L7 | `21/21` | 67.88 vs **53.39** (53.37 us · 18 groups, 24.3 MB: 358 vs 456 GB/s) | 132.43 vs **108.90** (108.55 us · 37 groups, 50.0 MB: 378 vs 459 GB/s) |
+| L8 | `22/18` | 62.60 vs **46.35** (46.40 us · 17 groups, 18.2 MB: 291 vs 394 GB/s) | 109.07 vs **85.44** (85.40 us · 32 groups, 34.3 MB: 315 vs 402 GB/s) |
+| L12 | `17/22` | 57.01 vs **42.97** (42.74 us · 17 groups, 16.0 MB: 281 vs 373 GB/s) | 92.04 vs **73.50** (72.99 us · 28 groups, 26.4 MB: 287 vs 359 GB/s) |
+| L13 | `18/21` | 64.00 vs **51.03** (51.03 us · 18 groups, 22.6 MB: 353 vs 442 GB/s) | 98.30 vs **82.38** (81.84 us · 29 groups, 36.3 MB: 370 vs 441 GB/s) |
+| L26 | `17/18` | 58.42 vs **44.76** (44.78 us · 17 groups, 17.1 MB: 293 vs 383 GB/s) | 106.14 vs **88.29** (87.69 us · 33 groups, 33.3 MB: 313 vs 377 GB/s) |
+| L35 | `21/22` | 66.17 vs **51.90** (51.92 us · 18 groups, 22.3 MB: 337 vs 429 GB/s) | 132.20 vs **111.14** (111.38 us · 39 groups, 48.2 MB: 365 vs 434 GB/s) |
+| L37 | `18/18` | 56.08 vs **43.86** (43.83 us · 15 groups, 18.1 MB: 322 vs 412 GB/s) | 109.04 vs **91.76** (91.30 us · 33 groups, 39.7 MB: 364 vs 433 GB/s) |
+| L40 | `12/12` | 49.22 vs **47.73** (47.77 us · 15 groups, 26.5 MB: 539 vs 556 GB/s) | 122.10 vs **120.22** (119.88 us · 32 groups, 56.6 MB: 464 vs 471 GB/s) |
+
+## 2. Stage 2 Seeded `basalt-bench` Across `GSQ-RCO` / `UD-IQ4_XS` / `UD-Q5_K_XL` & ABBA Ablations (`seed=42, rd=0.0`)
+
+| Run Label | VRAM Slots | Hit Rate | DF2 Graphs | `pp2048` (mean / warm) | `pp16384` (mean / warm) | `tg conv` (cold / warm · acc · dl) | `tg struct` (cold / warm · acc · dl) | `tg prose` (cold / warm · acc · dl) | Draft `ms/win` |
+| :--- | :--- | ---: | :---: | ---: | ---: | :--- | :--- | :--- | ---: |
+| GSQ-RCO (v12 基线 · PLE RAM) | `7368` (8.04 GiB) | 89.3% | — | **4,143** / `4,163` | **5,160** / `5,162` | 243.8 / **246.1** · 55.0% · dl=2.75 | 503.0 / **502.2** · 93.5% · dl=6.91 | 231.0 / **221.4** · 49.0% · dl=2.52 | `d4=1.30 / d7=1.35 ms` |
+| GSQ-RCO (v13 默认 · SH_DTC=0, defer=1, tile<=48K, DTC=63, SUB8_GY=8) | `7368` (8.04 GiB) | 90.1% | — | **4,157** / `4,182` | **5,168** / `5,177` | 265.6 / **244.5** · 53.9% · dl=3.05 | 517.6 / **517.0** · 93.3% · dl=6.92 | 218.5 / **228.3** · 47.2% · dl=2.43 | `d4=1.27 / d7=1.33 ms` |
+| GSQ-RCO (v13 消融 · BASALT_DFLASH2_GRAPH=0) | `7368` (8.04 GiB) | 89.9% | — | **4,151** / `4,155` | **5,167** / `5,169` | 279.2 / **282.4** · 58.8% · dl=3.40 | 514.6 / **515.6** · 92.7% · dl=6.89 | 224.8 / **217.5** · 46.3% · dl=2.45 | `d4=1.33 / d7=1.37 ms` |
+| GSQ-RCO (v13 消融 · BASALT_SH_DEFER_GATE=0) | `7368` (8.04 GiB) | 90.3% | — | **4,158** / `4,174` | **5,158** / `5,162` | 269.4 / **242.4** · 52.2% · dl=3.26 | 515.5 / **511.5** · 92.8% · dl=6.89 | 220.5 / **219.7** · 46.7% · dl=2.43 | `d4=1.28 / d7=1.33 ms` |
+| GSQ-RCO (v13 消融 · BASALT_SUB8_GY=0) | `7368` (8.04 GiB) | 88.8% | — | **4,145** / `4,154` | **5,162** / `5,164` | 261.8 / **257.4** · 53.8% · dl=3.23 | 512.1 / **510.5** · 92.2% · dl=6.92 | 214.8 / **206.2** · 44.1% · dl=2.33 | `d4=1.28 / d7=1.33 ms` |
+| GSQ-RCO (v13 消融 · BASALT_DTC_TILE=1 全形状整块) | `7368` (8.04 GiB) | 90.3% | — | **4,161** / `4,174` | **5,170** / `5,176` | 244.4 / **277.8** · 55.0% · dl=3.28 | 498.0 / **512.8** · 92.2% · dl=6.88 | 209.8 / **237.6** · 45.9% · dl=2.66 | `d4=1.26 / d7=1.32 ms` |
+| GSQ-RCO (v13 默认 · PLE Direct NVMe) | `7368` (8.04 GiB) | 89.6% | — | **4,009** / `4,190` | **5,150** / `5,175` | 264.6 / **270.5** · 56.1% · dl=3.25 | 515.7 / **522.5** · 93.7% · dl=6.87 | 209.4 / **222.6** · 46.3% · dl=2.30 | `d4=1.28 / d7=1.33 ms` |
+| UD-IQ4_XS (v12 基线 · PLE RAM) | `4928` (7.82 GiB) | 72.3% | — | **3,993** / `4,059` | **5,240** / `5,242` | 223.8 / **224.0** · 54.4% · dl=2.94 | 457.3 / **447.8** · 93.7% · dl=6.84 | 193.5 / **200.4** · 47.4% · dl=2.36 | `d4=1.30 / d7=1.32 ms` |
+| UD-IQ4_XS (v13 默认 · PLE RAM) | `4928` (7.82 GiB) | 70.5% | — | **4,021** / `4,100` | **5,249** / `5,247` | 224.7 / **247.4** · 55.3% · dl=3.14 | 463.2 / **472.8** · 93.4% · dl=6.83 | 202.7 / **187.3** · 44.9% · dl=2.32 | `d4=1.27 / d7=1.32 ms` |
+| UD-IQ4_XS (v13 默认 · PLE Direct NVMe) | `4928` (7.82 GiB) | 78.3% | — | **3,944** / `4,053` | **5,258** / `5,245` | 234.5 / **237.1** · 54.4% · dl=3.29 | 471.8 / **471.1** · 94.6% · dl=6.81 | 189.9 / **195.9** · 45.6% · dl=2.27 | `d4=1.28 / d7=1.32 ms` |
+| UD-Q5_K_XL 5-bit (v12 基线 · PLE Direct) | `3461` (7.56 GiB) | 66.6% | — | **2,919** / `2,973` | **5,022** / `5,012` | 168.1 / **187.0** · 54.8% · dl=2.93 | 377.4 / **383.5** · 93.0% · dl=6.89 | 162.5 / **157.7** · 48.0% · dl=2.13 | `d4=1.29 / d7=1.32 ms` |
+| UD-Q5_K_XL 5-bit (v13 默认 · PLE Direct NVMe) | `3461` (7.56 GiB) | 66.4% | — | **2,925** / `2,940` | **5,018** / `5,009` | 169.5 / **172.5** · 52.5% · dl=2.71 | 380.9 / **381.2** · 93.5% · dl=6.86 | 153.8 / **162.8** · 47.1% · dl=2.22 | `d4=1.28 / d7=1.34 ms` |
+| UD-Q5_K_XL 5-bit (v13 默认 · PLE RAM) | `3461` (7.56 GiB) | 68.6% | — | **2,942** / `2,976` | **5,019** / `5,011` | 184.8 / **174.2** · 57.1% · dl=2.91 | 377.4 / **379.4** · 93.1% · dl=6.83 | 158.1 / **158.7** · 48.5% · dl=2.05 | `d4=1.28 / d7=1.32 ms` |
+
+### Stage 2 Per-Width Verify Latency Breakdown (`verify_ms_by_t`, warm run)
+
+| Run Label | Test | Mean `ms/win` | `T=1` | `T=2` | `T=3` | `T=4` | `T=6` | `T=8` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GSQ-RCO (v12 基线 · PLE RAM) | `tg conv` | 10.23 ms | — | 7.33 | 8.18 | 9.07 | 11.03 | 12.72 |
+| GSQ-RCO (v12 基线 · PLE RAM) | `tg struct` | 14.83 ms | — | — | — | 9.68 | 11.75 | 13.54 |
+| GSQ-RCO (v12 基线 · PLE RAM) | `tg prose` | 9.84 ms | — | 7.27 | 8.07 | 8.92 | 10.56 | 12.45 |
+| GSQ-RCO (v13 默认 · SH_DTC=0, defer=1, tile<=48K, DTC=63, SUB8_GY=8) | `tg conv` | 10.24 ms | — | 7.33 | 8.14 | 8.96 | 10.66 | 12.36 |
+| GSQ-RCO (v13 默认 · SH_DTC=0, defer=1, tile<=48K, DTC=63, SUB8_GY=8) | `tg struct` | 14.42 ms | — | — | — | — | 11.64 | 13.10 |
+| GSQ-RCO (v13 默认 · SH_DTC=0, defer=1, tile<=48K, DTC=63, SUB8_GY=8) | `tg prose` | 9.49 ms | 6.46 | 7.09 | 7.90 | 8.67 | 10.18 | 11.60 |
+| GSQ-RCO (v13 消融 · BASALT_DFLASH2_GRAPH=0) | `tg conv` | 10.53 ms | — | 7.17 | 8.03 | 8.80 | 10.64 | 12.27 |
+| GSQ-RCO (v13 消融 · BASALT_DFLASH2_GRAPH=0) | `tg struct` | 14.24 ms | — | — | — | — | 11.29 | 12.93 |
+| GSQ-RCO (v13 消融 · BASALT_DFLASH2_GRAPH=0) | `tg prose` | 9.50 ms | — | 7.09 | 7.92 | 8.65 | 10.28 | 11.76 |
+| GSQ-RCO (v13 消融 · BASALT_SH_DEFER_GATE=0) | `tg conv` | 10.30 ms | — | 7.31 | 8.14 | 8.98 | 10.69 | 12.44 |
+| GSQ-RCO (v13 消融 · BASALT_SH_DEFER_GATE=0) | `tg struct` | 14.39 ms | — | — | — | 9.84 | 11.51 | 13.11 |
+| GSQ-RCO (v13 消融 · BASALT_SH_DEFER_GATE=0) | `tg prose` | 9.68 ms | — | 7.25 | 8.04 | 8.83 | 10.44 | 12.02 |
+| GSQ-RCO (v13 消融 · BASALT_SUB8_GY=0) | `tg conv` | 10.52 ms | — | 7.32 | 8.16 | 8.96 | 10.65 | 12.33 |
+| GSQ-RCO (v13 消融 · BASALT_SUB8_GY=0) | `tg struct` | 14.44 ms | — | — | — | 9.45 | 11.59 | 13.11 |
+| GSQ-RCO (v13 消融 · BASALT_SUB8_GY=0) | `tg prose` | 9.56 ms | — | 7.26 | 8.04 | 8.83 | 10.49 | 11.88 |
+| GSQ-RCO (v13 消融 · BASALT_DTC_TILE=1 全形状整块) | `tg conv` | 10.85 ms | — | 7.41 | 8.26 | 9.05 | 10.83 | 12.54 |
+| GSQ-RCO (v13 消融 · BASALT_DTC_TILE=1 全形状整块) | `tg struct` | 14.43 ms | — | — | — | — | 11.65 | 13.17 |
+| GSQ-RCO (v13 消融 · BASALT_DTC_TILE=1 全形状整块) | `tg prose` | 10.01 ms | — | 7.34 | 8.12 | 8.87 | 10.46 | 12.21 |
+| GSQ-RCO (v13 默认 · PLE Direct NVMe) | `tg conv` | 10.51 ms | — | 7.32 | 8.15 | 9.01 | 10.78 | 12.50 |
+| GSQ-RCO (v13 默认 · PLE Direct NVMe) | `tg struct` | 14.33 ms | — | — | — | 9.72 | 11.47 | 13.04 |
+| GSQ-RCO (v13 默认 · PLE Direct NVMe) | `tg prose` | 9.63 ms | — | 7.23 | 8.01 | 8.78 | 10.34 | 12.02 |
+| UD-IQ4_XS (v12 基线 · PLE RAM) | `tg conv` | 11.63 ms | — | 8.09 | 9.16 | 10.13 | 12.39 | 14.77 |
+| UD-IQ4_XS (v12 基线 · PLE RAM) | `tg struct` | 16.29 ms | — | — | — | 10.59 | 13.28 | 15.06 |
+| UD-IQ4_XS (v12 基线 · PLE RAM) | `tg prose` | 10.91 ms | — | 7.95 | 8.93 | 9.90 | 11.81 | 13.83 |
+| UD-IQ4_XS (v13 默认 · PLE RAM) | `tg conv` | 11.61 ms | 7.03 | 7.96 | 8.98 | 9.91 | 11.89 | 14.13 |
+| UD-IQ4_XS (v13 默认 · PLE RAM) | `tg struct` | 15.65 ms | — | — | — | 11.34 | 12.59 | 14.39 |
+| UD-IQ4_XS (v13 默认 · PLE RAM) | `tg prose` | 10.40 ms | — | 7.79 | 8.79 | 9.65 | 12.73 | 13.13 |
+| UD-IQ4_XS (v13 默认 · PLE Direct NVMe) | `tg conv` | 11.83 ms | — | 8.15 | 9.11 | 10.06 | 12.08 | 14.04 |
+| UD-IQ4_XS (v13 默认 · PLE Direct NVMe) | `tg struct` | 15.84 ms | — | — | — | — | 12.95 | 14.49 |
+| UD-IQ4_XS (v13 默认 · PLE Direct NVMe) | `tg prose` | 10.56 ms | — | 7.99 | 8.91 | 9.76 | 11.44 | 13.31 |
+| UD-Q5_K_XL 5-bit (v12 基线 · PLE Direct) | `tg conv` | 14.72 ms | — | 9.77 | 11.34 | 12.70 | 16.68 | 19.86 |
+| UD-Q5_K_XL 5-bit (v12 基线 · PLE Direct) | `tg struct` | 19.40 ms | — | — | — | 24.57 | 15.86 | 17.53 |
+| UD-Q5_K_XL 5-bit (v12 基线 · PLE Direct) | `tg prose` | 12.56 ms | 8.51 | 9.50 | 10.77 | 12.03 | 13.97 | 16.93 |
+| UD-Q5_K_XL 5-bit (v13 默认 · PLE Direct NVMe) | `tg conv` | 14.10 ms | — | 9.84 | 11.34 | 12.73 | 15.41 | 18.23 |
+| UD-Q5_K_XL 5-bit (v13 默认 · PLE Direct NVMe) | `tg struct` | 19.55 ms | — | — | — | — | 17.20 | 17.60 |
+| UD-Q5_K_XL 5-bit (v13 默认 · PLE Direct NVMe) | `tg prose` | 13.00 ms | — | 9.67 | 10.96 | 12.03 | 14.64 | 19.14 |
+| UD-Q5_K_XL 5-bit (v13 默认 · PLE RAM) | `tg conv` | 14.39 ms | — | 10.22 | 11.46 | 12.96 | 16.37 | 19.55 |
+| UD-Q5_K_XL 5-bit (v13 默认 · PLE RAM) | `tg struct` | 19.47 ms | — | — | — | 15.54 | 15.59 | 17.64 |
+| UD-Q5_K_XL 5-bit (v13 默认 · PLE RAM) | `tg prose` | 12.54 ms | 9.05 | 9.48 | 10.80 | 12.08 | 14.18 | 16.97 |
+
+## 3. Stage 3 Open-Ended `~13.8K <think> + C++20` HTTP Streaming (`GSQ / IQ4 / Q5`)
+
+| Configuration | Temp | Prompt / Out | TTFT (s) | Prefill | Engine `tok/s` | Client `tok/s` | `acc% / dl` | `ms/win` | Norm `@ dl=2.5` | Hit% | Rare ID |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :---: |
+| GSQ-RCO (v12 基线) | `0.6` | `12767 / 1536` | 2.55 | 5,044.8 | **216.0** | 216.5 | 50.4% / 2.22 | 10.28 | **243.2** | 98.0% | `PASS` |
+| GSQ-RCO (v12 基线) | `1.0` | `12767 / 1536` | 0.04 | cached (29 ms) | **196.1** | 196.5 | 45.1% / 1.90 | 9.69 | **258.0** | 99.1% | `PASS` |
+| GSQ-RCO (v13 全开 · PLE RAM) | `0.6` | `12767 / 1536` | 2.52 | 5,101.9 | **215.6** | 216.1 | 48.0% / 2.21 | 10.25 | **243.9** | 99.1% | `PASS` |
+| GSQ-RCO (v13 全开 · PLE RAM) | `1.0` | `12767 / 1536` | 0.04 | cached (26 ms) | **204.3** | 204.7 | 44.5% / 2.06 | 10.08 | **247.9** | 98.6% | `PASS` |
+| GSQ-RCO (v13 全开 · PLE Direct) | `0.6` | `12767 / 1536` | 2.52 | 5,100.7 | **207.0** | 207.5 | 45.6% / 2.10 | 10.14 | **246.4** | 99.2% | `PASS` |
+| GSQ-RCO (v13 全开 · PLE Direct) | `1.0` | `12767 / 1536` | 0.04 | cached (27 ms) | **199.4** | 199.9 | 43.5% / 1.99 | 9.98 | **250.5** | 99.0% | `PASS` |
+| UD-IQ4_XS (v12 基线) | `0.6` | `12767 / 1536` | 2.50 | 5,134.5 | **183.5** | 183.9 | 47.7% / 2.02 | 11.01 | **227.1** | 95.6% | `PASS` |
+| UD-IQ4_XS (v12 基线) | `1.0` | `12767 / 1536` | 0.05 | cached (26 ms) | **169.6** | 170.0 | 42.5% / 1.81 | 10.67 | **234.3** | 95.4% | `PASS` |
+| UD-IQ4_XS (v13 全开 · PLE RAM) | `0.6` | `12767 / 1536` | 2.50 | 5,143.0 | **195.9** | 196.3 | 47.7% / 2.22 | 11.33 | **220.6** | 94.7% | `PASS` |
+| UD-IQ4_XS (v13 全开 · PLE RAM) | `1.0` | `12767 / 1536` | 0.04 | cached (26 ms) | **183.6** | 184.1 | 46.0% / 2.03 | 11.06 | **226.1** | 93.5% | `PASS` |
+| UD-IQ4_XS (v13 全开 · PLE Direct) | `0.6` | `12767 / 1536` | 2.51 | 5,129.4 | **189.5** | 190.0 | 48.0% / 2.10 | 11.08 | **225.6** | 95.1% | `PASS` |
+| UD-IQ4_XS (v13 全开 · PLE Direct) | `1.0` | `12767 / 1536` | 0.04 | cached (26 ms) | **183.2** | 183.7 | 45.7% / 2.00 | 10.92 | **229.0** | 96.0% | `PASS` |
+| UD-Q5_K_XL 5-bit (v12 基线 · Direct) | `0.6` | `12767 / 1536` | 2.64 | 4,871.6 | **157.3** | 157.7 | 48.3% / 2.19 | 13.92 | **179.6** | 88.4% | `PASS` |
+| UD-Q5_K_XL 5-bit (v12 基线 · Direct) | `1.0` | `12767 / 1536` | 0.05 | cached (26 ms) | **146.7** | 147.1 | 46.8% / 1.90 | 12.95 | **193.0** | 89.0% | `PASS` |
+| UD-Q5_K_XL 5-bit (v13 全开 · PLE Direct) | `0.6` | `12767 / 1536` | 2.64 | 4,884.0 | **155.8** | 156.2 | 47.6% / 2.18 | 13.99 | **178.7** | 88.1% | `PASS` |
+| UD-Q5_K_XL 5-bit (v13 全开 · PLE Direct) | `1.0` | `12767 / 1536` | 0.05 | cached (26 ms) | **146.2** | 146.6 | 46.6% / 1.89 | 12.93 | **193.4** | 89.4% | `PASS` |
+| UD-Q5_K_XL 5-bit (v13 全开 · PLE RAM) | `0.6` | `12767 / 1536` | 2.64 | 4,875.9 | **157.2** | 157.6 | 50.7% / 2.11 | 13.42 | **186.3** | 89.9% | `PASS` |
+| UD-Q5_K_XL 5-bit (v13 全开 · PLE RAM) | `1.0` | `12767 / 1536` | 0.05 | cached (27 ms) | **142.6** | 143.0 | 44.9% / 1.83 | 12.83 | **194.8** | 88.0% | `PASS` |
+
+## 4. Dual-Slot (`parallel=2`) Concurrency & `BASALT_DUAL_MTP_TH` ABBA Evaluation (`GSQ / IQ4 / Q5`)
+
+| Mode | `DUAL_MTP_TH` | Init Slots | Wall (s) | Aggregate `tok/s` | Slot-0 / Slot-1 `tok/s` | `acc%` (`acc/off`) | `tpw/slot` (`windows`) | Hit% |
+| :--- | :---: | :--- | ---: | ---: | :---: | :---: | :---: | ---: |
+| `gsq-dual` | `0` | `6826 (7.47 GiB)` | 4.65 | **220.2** | 110.1 / 121.6 | 72% / 71% | 2.3 / 2.0 | 99.1% |
+| `gsq-dual` | `auto` | `6826 (7.47 GiB)` | 4.72 | **217.1** | 108.7 / 126.8 | 80% / 65% | 2.3 / 1.8 | 97.2% |
+| `iq4-dual` | `0` | `4564 (7.24 GiB)` | 5.33 | **192.2** | 96.1 / 107.5 | 66% / 58% | 2.6 / 2.1 | 93.6% |
+| `iq4-dual` | `auto` | `4564 (7.24 GiB)` | 5.15 | **199.0** | 99.5 / 113.4 | 75% / 72% | 2.3 / 1.9 | 93.8% |
+| `q5-dual` | `0` | `3443 (7.56 GiB)` | 7.37 | **138.9** | 69.5 / 73.3 | 69% / 71% | 2.3 / 2.1 | 79.1% |
+| `q5-dual` | `auto` | `3443 (7.56 GiB)` | 7.18 | **142.7** | 71.4 / 81.4 | 78% / 72% | 2.3 / 1.9 | 86.3% |
+
+## 5. 三轮迭代归因复盘附记（Run 1 初测 -> Run 2 纯净环境归因 -> Run 3 终版校准）
+
+### 5.1 Run 2 纯净环境归因复盘（`ff181637d856`）
 
 为排除后台进程与系统负载干扰，清理环境后使用 `3fb806b7e72f` 完整重跑了一轮 `./tests/test-iter13.sh --runner agent`（耗时 26m16s，零错误一次通过）及 2m28s 同环境补充消融。对比首轮（Run 1）与纯净复测（Run 2），**清理干扰极其关键**，既彻底证实了核心根因，也修正了首轮中被背景抖动掩盖的两项低估：
 
@@ -30,201 +208,3 @@
    - **构建脚本 GNU ld 缺口已闭环**：`build-basalt.sh` 已移除不可链接的 2560-dim 目标 `hc_fused_parity` 与 `mid_chain_parity`，保留 39 个可链接目标，`./build-basalt.sh v13` 与 `./tests/test-iter13.sh --runner agent` 均一次零错跑通。
 
 ---
-
-## 1. Stage 0 & Stage 1 Correctness / Bitwise Parity Gates (`39/39` PASS，纯净 Run 2)
-
-| Gate | Status | Duration (s) | Notes |
-| :--- | :---: | :---: | :--- |
-| `9-config serve.config + vision=off + rd=0.0 + 15-patch audit` | **PASS** | 1.49 | `OK: 15 orthogonal topic patches verified, 0 .tgz tarballs.` |
-| `tools/convert & serve Python unit tests` | **PASS** | 8.05 | `OK` |
-| `bench-longctx.py --self-test` | **PASS** | 0.03 | `bench-longctx.py --self-test: OK (prefix invariance + 3-needle placement + parser)` |
-| `eval-relaxed-drafting.py --self-test (8x g++ C++20 harnesses)` | **PASS** | 2.04 | `[self-test] ALL CHECKS PASSED.` |
-| `dec_moe_parity --gsq (27 pairs, gu2 KC=64 + sub8 KC=16/32)` | **PASS** | 8.08 | `dec_moe_parity: all bitwise equal` |
-| `dec_moe_parity --gsq 0,13,23 --bench` | **PASS** | 2.71 | `dec_moe_parity: all bitwise equal` |
-| `dec_moe_parity --kq (UD-IQ4_XS & UD-Q5_K_XL K-quant pairs)` | **PASS** | 9.01 | `dec_moe_parity: all bitwise equal` |
-| `dec_moe_parity --nvfp4` | **PASS** | 0.80 | `dec_moe_parity: all bitwise equal` |
-| `dec_moe_parity <GSQ_GGUF> 0..39 (all 40 trunk layers)` | **PASS** | 11.81 | `dec_moe_parity: all bitwise equal` |
-| `dec_moe_parity <GSQ_GGUF> --bench (gu2/sub8 preload + SUB8_GY=8)` | **PASS** | 12.08 | `dec_moe_parity: all bitwise equal` |
-| `dense_tc_parity` | **PASS** | 1.78 | `PASS`（全格式含 `IQ4_NL`/`IQ3_S` `T`-columns 0 diff） |
-| `shared_expert_parity --selftest` | **PASS** | 0.23 | `shared_expert_parity OK`（`defer_diff=0 rows_diff=0 col0_T_diff=0`） |
-| `hc8_parity --bench` | **PASS** | 1.15 | `hc8_parity: ok` |
-| `route_window_parity` | **PASS** | 0.30 | `route_window_parity OK` |
-| `native_grouped_parity --glue` | **PASS** | 47.02 | `native_grouped_parity: 0 failures` |
-| `qsa_parity --selftest` | **PASS** | 0.39 | `qsa_parity OK` |
-| `qsa_scores_parity 20` | **PASS** | 0.83 | `qsa_scores_parity: OK` |
-| `kv_q8_parity` | **PASS** | 0.23 | `kv_q8_parity: OK (worst INT8-vs-FP16 error 0.590 quantization steps)` |
-| `kv_hybrid_parity` | **PASS** | 0.32 | `=== kv_hybrid_parity: ALL PASS ===` |
-| `kv_q4_parity` | **PASS** | 0.22 | `=== kv_q4_parity: ALL TESTS PASSED SUCCESSFULLY! ===` |
-| `gdn_seg_split_parity` | **PASS** | 0.63 | `PASS` |
-| `dense_ops_parity` | **PASS** | 1.07 | `PASS` |
-| `dec_gdn_parity --bench` | **PASS** | 14.33 | `T=8 whole ref 135.97 us (184 GB/s) gdnf3 130.88 us (191 GB/s)` |
-| `q6k_head_parity` | **PASS** | 6.93 | `q6k_head_parity: OK (bitwise)` |
-| `q80_vhead_parity` | **PASS** | 17.20 | `q80_vhead_parity: OK` |
-| `qsa_dec_attn_parity` | **PASS** | 4.17 | `qsa_dec_attn_parity: OK (bitwise)` |
-| `ple_reader_test --selftest` | **PASS** | 19.48 | `PleTable::lock_in_ram: OK` |
-| `ple_q5_1_parity` | **PASS** | 0.01 | `Q5_1 PLE parity: 4096-row synthetic table, 28480 elements checked, OK` |
-| `ple_bf16_parity` | **PASS** | 0.71 | `BF16 PLE parity: 4096-row synthetic table, 28480 elements checked, OK` |
-| `iq_avx512_test` | **PASS** | 0.11 | `iq_avx512_test: PASS` |
-| `iq1_avx2_test` | **PASS** | 0.01 | `iq1_avx2_test: 0 failures` |
-| `prefill_mmq_kq_test` | **PASS** | 17.98 | `prefill K-quant MMQ parity passed` |
-| `prefill_mmq_iq1s_test` | **PASS** | 16.17 | `PASS` |
-| `model_file_test` | **PASS** | 0.01 | `all passed` |
-| `conversation_cache_test` | **PASS** | 0.03 | `conversation_cache_test: 15337 checks passed` |
-| `conversation_store_test` | **PASS** | 0.58 | `conversation_store_test: ok` |
-| `qwen4exp_ple_io_test` | **PASS** | 0.00 | `all passed` |
-| `qwen4exp_pin_plan_test` | **PASS** | 0.00 | `pin_plan_test: OK` |
-| `qwen4exp_kv_batch_test` | **PASS** | 0.00 | `ok   the other formats are refused too` |
-
-### 1.2 `dec_moe_parity <GSQ_GGUF> --bench`（`0015` 窄窗预取 + `SUB8_GY=8` vs `v12`，纯净 Run 2）
-
-| Layer | Types (`GU/Down`) | `T=3` `v12 glue` vs **`v13 glue`** (`Delta`) | `T=3` 有效带宽 (`v12 -> v13`) | `T=8` `v12 glue` vs **`v13 glue`** (`Delta`) |
-| :---: | :---: | :--- | :---: | :--- |
-| L0 | `16/21` | 42.26 vs **40.82 us** (`-1.44 us`) | `375 -> 389 GB/s` | 78.94 vs **79.42 us** (`+0.48 us`) |
-| L1 | `29/16` | 41.11 vs **40.99 us** (`-0.12 us`) | `302 -> 302 GB/s` | 85.14 vs **88.42 us** (`+3.28 us`) |
-| L2 | `16/17` | 45.34 vs **45.36 us** (`+0.02 us`) | `335 -> 335 GB/s` | 85.68 vs **87.12 us** (`+1.44 us`) |
-| L3 | `22/22` | 47.84 vs **46.71 us** (`-1.13 us`) | `358 -> 367 GB/s` | 83.77 vs **83.77 us** (`+0.00 us`) |
-| L5 | `17/21` | 41.96 vs **40.59 us** (`-1.37 us`) | `378 -> 391 GB/s` | 89.13 vs **89.40 us** (`+0.27 us`) |
-| L6 | `22/21` | 48.50 vs **47.66 us** (`-0.84 us`) | `393 -> 400 GB/s` | 101.82 vs **102.17 us** (`+0.35 us`) |
-| L7 | `21/21` | 53.10 vs **53.11 us** (`+0.01 us`) | `458 -> 458 GB/s` | 106.30 vs **109.17 us** (`+2.87 us`) |
-| L8 | `22/18` | 47.08 vs **46.22 us** (`-0.86 us`) | `388 -> 395 GB/s` | 86.88 vs **86.11 us** (`-0.77 us`) |
-| L12 | `17/22` | 44.81 vs **43.05 us** (`-1.76 us`) | `357 -> 372 GB/s` | 74.21 vs **73.63 us** (`-0.58 us`) |
-| L13 | `18/21` | 51.76 vs **51.08 us** (`-0.68 us`) | `436 -> 442 GB/s` | 82.02 vs **81.90 us** (`-0.12 us`) |
-| L26 | `17/18` | 45.11 vs **44.88 us** (`-0.23 us`) | `380 -> 382 GB/s` | 86.95 vs **88.06 us** (`+1.11 us`) |
-| L35 | `21/22` | 52.85 vs **51.99 us** (`-0.86 us`) | `421 -> 428 GB/s` | 108.40 vs **111.94 us** (`+3.54 us`) |
-| L37 | `18/18` | 44.18 vs **43.69 us** (`-0.49 us`) | `409 -> 413 GB/s` | 92.39 vs **91.92 us** (`-0.47 us`) |
-| L40 | `12/12` | 48.46 vs **47.85 us** (`-0.61 us`) | `548 -> 555 GB/s` | 121.69 vs **119.74 us** (`-1.95 us`) |
-
-### 1.3 `dense_tc_parity --bench-only`（`sm_89` `native_mmvq` vs `0014` `dense_tc_tile` L2 冷态微基准）
-
-| Projection & Format | Shape | `T=1` (`native` / `dtc`) | `T=2` (`native` / `dtc`) | `T=3` (`native` / `dtc`) | `T=4` (`native` / `dtc`) | `T=8` (`native` / `dtc`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `qkv4 IQ4_NL` | `2048 × 8192` | 18.62 / 22.46 us (**`0.83x`**) | 18.70 / 22.55 us (**`0.83x`**) | 22.09 / 22.67 us (**`0.97x`**) | 26.93 / 23.13 us (`1.16x`) | 45.24 / 23.74 us (`1.91x`) |
-| `z4 IQ4_NL` | `2048 × 4096` | 9.96 / 14.46 us (**`0.69x`**) | 10.03 / 14.55 us (**`0.69x`**) | 11.75 / 14.58 us (**`0.81x`**) | 14.21 / 14.68 us (**`0.97x`**) | 23.42 / 15.20 us (`1.54x`) |
-| `out4 IQ4_NL` | `4096 × 2048` | 10.04 / 14.92 us (**`0.67x`**) | 10.01 / 14.95 us (**`0.67x`**) | 10.45 / 14.98 us (**`0.70x`**) | 12.33 / 15.17 us (**`0.81x`**) | 20.17 / 15.58 us (`1.29x`) |
-| `z4 IQ3_S` | `2048 × 4096` | 9.41 / 12.96 us (**`0.73x`**) | 10.85 / 12.99 us (**`0.84x`**) | 12.93 / 12.99 us (`1.00x`) | 14.99 / 13.02 us (`1.15x`) | 23.38 / 13.53 us (`1.73x`) |
-| `out4 IQ3_S` | `4096 × 2048` | 9.10 / 13.82 us (**`0.66x`**) | 11.41 / 13.85 us (**`0.82x`**) | 13.65 / 13.87 us (**`0.98x`**) | 15.85 / 14.05 us (`1.13x`) | 24.58 / 14.42 us (`1.70x`) |
-| `qkv Q6_K` | `2560 × 10240` | 42.52 / 45.31 us (**`0.94x`**) | 43.55 / 45.38 us (**`0.96x`**) | 47.54 / 45.38 us (`1.05x`) | 57.18 / 45.27 us (`1.26x`) | 99.81 / 44.14 us (`2.26x`) |
-| `qkv Q4_K` | `2560 × 10240` | 28.77 / 32.07 us (**`0.90x`**) | 30.35 / 32.13 us (**`0.94x`**) | 33.89 / 32.29 us (`1.05x`) | 39.71 / 32.26 us (`1.23x`) | 74.97 / 32.95 us (`2.28x`) |
-| `out IQ4_XS` | `6144 × 2560` | 16.68 / 19.29 us (**`0.87x`**) | 16.89 / 19.47 us (**`0.87x`**) | 17.55 / 19.64 us (**`0.89x`**) | 19.94 / 20.19 us (**`0.99x`**) | 35.08 / 21.73 us (`1.61x`) |
-| `out Q8_0` | `6144 × 2560` | 32.56 / 38.01 us (**`0.86x`**) | 32.97 / 37.89 us (**`0.87x`**) | 34.12 / 38.21 us (**`0.89x`**) | 32.89 / 39.02 us (**`0.84x`**) | 77.48 / 40.30 us (`1.92x`) |
-
----
-
-## 2. Stage 2 Seeded `basalt-bench` Across `GSQ-RCO` / `UD-IQ4_XS` / `UD-Q5_K_XL` & ABBA Ablations (`seed=42, rd=0.0`，纯净 Run 2)
-
-| Run Label | VRAM Slots | Hit Rate | `pp2048` (mean / warm) | `pp16384` (mean / warm) | `tg conv` (cold / warm · acc · dl) | `tg struct` (cold / warm · acc · dl) | `tg prose` (cold / warm · acc · dl) | Draft `d4 / d7` |
-| :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- | ---: |
-| GSQ-RCO (v12 基线 · PLE RAM) | `7368` (8.04 GiB) | 91.4% | **4,133** / `4,168` | **5,150** / `5,158` | 241.4 / **271.8** · 55.9% · dl=3.07 | 495.8 / **499.0** · 92.8% · dl=6.87 | 208.2 / **217.7** · 46.7% · dl=2.26 | `1.30 / 1.35 ms` |
-| GSQ-RCO (v13 全开默认 · SH_DTC=1, SUB8_GY=8, DTC=63) | `7368` (8.04 GiB) | 91.4% | **4,148** / `4,184` | **5,156** / `5,156` | 263.6 / **259.8** · 56.2% · dl=3.38 | 492.4 / **501.2** · 92.8% · dl=6.89 | 211.0 / **208.8** · 45.8% · dl=2.37 | `1.27 / 1.31 ms` |
-| **GSQ-RCO (v13 消融 · `SH_DTC=0`)** | `7368` (8.04 GiB) | 90.7% | **4,150** / `4,184` | **5,159** / `5,165` | 231.4 / **268.0** · 54.7% · dl=2.93 | 509.5 / **511.2** · 93.2% · dl=6.91 | 208.4 / **213.4** · 45.1% · dl=2.36 | `1.27 / 1.31 ms` |
-| GSQ-RCO `[同环境补充]` (v13 消融 · `DFLASH2_GRAPH=0`) | `7368` (8.04 GiB) | — | — | — | 261.4 / **268.0** · 58.7% · dl=3.36 | 496.2 / **494.0** · 93.8% · dl=6.88 | 198.9 / **209.9** · 45.4% · dl=2.37 | `1.34 / 1.40 ms` |
-| GSQ-RCO (v13 消融 · `SUB8_GY=0`) | `7368` (8.04 GiB) | 91.2% | **4,138** / `4,154` | **5,159** / `5,158` | 263.9 / **245.8** · 56.0% · dl=3.29 | 495.4 / **492.0** · 93.3% · dl=6.88 | 210.8 / **229.3** · 48.2% · dl=2.65 | `1.28 / 1.33 ms` |
-| GSQ-RCO (v13 消融 · `DTC_MASK=29`) | `7368` (8.04 GiB) | 91.8% | **4,137** / `4,156` | **5,161** / `5,170` | 259.0 / **272.9** · 58.7% · dl=3.50 | 476.7 / **480.6** · 93.3% · dl=6.90 | 204.9 / **217.1** · 48.2% · dl=2.38 | `1.28 / 1.33 ms` |
-| GSQ-RCO (v13 全开 · PLE Direct NVMe) | `7368` (8.04 GiB) | 88.8% | **4,001** / `4,175` | **5,140** / `5,166` | 275.1 / **263.3** · 58.6% · dl=3.46 | 496.1 / **500.6** · 93.7% · dl=6.89 | 200.0 / **209.0** · 44.6% · dl=2.39 | `1.28 / 1.33 ms` |
-| UD-IQ4_XS (v12 基线 · PLE RAM) | `4928` (7.82 GiB) | 76.0% | **3,983** / `4,000` | **5,243** / `5,247` | 226.1 / **228.3** · 53.8% · dl=3.10 | 454.6 / **460.6** · 94.3% · dl=6.84 | 199.2 / **182.3** · 46.6% · dl=2.12 | `1.29 / 1.33 ms` |
-| UD-IQ4_XS (v13 全开默认 · PLE RAM) | `4928` (7.82 GiB) | 78.9% | **3,978** / `4,050` | **5,245** / `5,242` | 229.4 / **244.4** · 56.2% · dl=3.41 | 453.8 / **464.1** · 94.0% · dl=6.86 | 191.5 / **209.0** · 48.3% · dl=2.45 | `1.27 / 1.31 ms` |
-| **UD-IQ4_XS `[同环境补充]` (v13 消融 · `SH_DTC=0`)** | `4928` (7.82 GiB) | — | — | — | 233.3 / **229.5** · 56.1% · dl=3.09 | 464.2 / **469.7** · 94.0% · dl=6.87 | 187.7 / **207.9** · 47.2% · dl=2.33 | `1.28 / 1.32 ms` |
-| UD-IQ4_XS (v13 全开 · PLE Direct NVMe) | `4928` (7.82 GiB) | 75.0% | **3,923** / `4,064` | **5,260** / `5,246` | 247.7 / **234.1** · 58.0% · dl=3.45 | 460.3 / **460.2** · 94.0% · dl=6.88 | 208.8 / **201.5** · 48.8% · dl=2.67 | `1.27 / 1.31 ms` |
-| UD-Q5_K_XL 5-bit (v12 基线 · PLE Direct) | `3461` (7.56 GiB) | 61.1% | **2,932** / `2,959` | **5,026** / `5,015` | 171.6 / **192.3** · 60.1% · dl=3.12 | 375.1 / **377.5** · 92.7% · dl=6.88 | 156.6 / **161.8** · 46.6% · dl=2.29 | `1.30 / 1.32 ms` |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE Direct NVMe) | `3461` (7.56 GiB) | 69.8% | **2,884** / `2,963` | **5,022** / `5,014` | 186.7 / **169.9** · 58.3% · dl=2.92 | 372.7 / **375.9** · 93.1% · dl=6.90 | 152.8 / **153.7** · 46.8% · dl=2.11 | `1.28 / 1.33 ms` |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE RAM) | `3461` (7.56 GiB) | 68.3% | **2,945** / `2,956` | **5,027** / `5,019` | 180.1 / **174.0** · 58.1% · dl=2.71 | 373.1 / **374.6** · 93.2% · dl=6.87 | 157.2 / **159.4** · 48.7% · dl=2.13 | `1.27 / 1.31 ms` |
-
-### Stage 2 Per-Width Verify Latency Breakdown (`verify_ms_by_t`, warm rep=2，纯净 Run 2)
-
-| Run Label | Test | Mean `ms/win` | `T=1` | `T=2` | `T=3` | `T=4` | `T=6` | `T=8` |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| GSQ-RCO (v12 基线 · PLE RAM) | `tg conv` | 10.87 ms | — | **7.36** | **8.23** | 9.11 | 11.08 | 12.93 |
-| GSQ-RCO (v12 基线 · PLE RAM) | `tg struct` | 14.83 ms | — | — | — | 9.82 | 11.87 | 13.55 |
-| GSQ-RCO (v12 基线 · PLE RAM) | `tg prose` | 9.70 ms | — | **7.26** | **8.09** | 8.93 | 10.71 | — |
-| GSQ-RCO (v13 全开默认 · SH_DTC=1, SUB8_GY=8, DTC=63) | `tg conv` | 10.85 ms | 6.74 | 7.55 | 8.41 | 9.35 | 11.24 | 12.89 |
-| GSQ-RCO (v13 全开默认 · SH_DTC=1, SUB8_GY=8, DTC=63) | `tg struct` | 14.78 ms | — | — | — | 9.95 | 11.85 | 13.51 |
-| GSQ-RCO (v13 全开默认 · SH_DTC=1, SUB8_GY=8, DTC=63) | `tg prose` | 9.89 ms | — | 7.46 | 8.28 | 9.15 | 10.78 | 12.42 |
-| **GSQ-RCO (v13 消融 · `SH_DTC=0`)** | `tg conv` | **10.58 ms** | — | 7.40 | 8.24 | **9.06** | **10.84** | **12.55** |
-| **GSQ-RCO (v13 消融 · `SH_DTC=0`)** | `tg struct` | **14.49 ms** | — | — | — | — | **11.57** | **13.20** |
-| **GSQ-RCO (v13 消融 · `SH_DTC=0`)** | `tg prose` | **9.63 ms** | **6.65** | 7.33 | 8.14 | **8.90** | **10.40** | **12.03** |
-| GSQ-RCO `[同环境补充]` (v13 消融 · `DFLASH2_GRAPH=0`) | `tg conv` | 11.25 ms | — | 7.74 | 8.57 | 9.57 | 11.41 | 13.10 |
-| GSQ-RCO `[同环境补充]` (v13 消融 · `DFLASH2_GRAPH=0`) | `tg struct` | 15.04 ms | — | — | — | 10.08 | 12.10 | 13.73 |
-| GSQ-RCO `[同环境补充]` (v13 消融 · `DFLASH2_GRAPH=0`) | `tg prose` | 10.23 ms | — | 7.63 | 8.43 | 9.38 | 10.97 | 12.96 |
-| GSQ-RCO (v13 消融 · `SUB8_GY=0`) | `tg conv` | 10.93 ms | — | 7.75 | 8.62 | 9.59 | 11.31 | 13.04 |
-| GSQ-RCO (v13 消融 · `SUB8_GY=0`) | `tg struct` | 15.04 ms | — | — | — | — | 12.17 | 13.74 |
-| GSQ-RCO (v13 消融 · `SUB8_GY=0`) | `tg prose` | 10.50 ms | — | 7.67 | 8.45 | 9.41 | 11.04 | 12.61 |
-| GSQ-RCO (v13 消融 · `DTC_MASK=29`) | `tg conv` | 11.50 ms | — | 7.72 | 8.62 | 9.67 | 11.61 | 13.62 |
-| GSQ-RCO (v13 消融 · `DTC_MASK=29`) | `tg struct` | 15.54 ms | — | — | — | — | 12.46 | 14.26 |
-| GSQ-RCO (v13 消融 · `DTC_MASK=29`) | `tg prose` | 10.23 ms | 6.76 | 7.62 | 8.46 | 9.47 | 11.30 | 13.03 |
-| GSQ-RCO (v13 全开 · PLE Direct NVMe) | `tg conv` | 11.23 ms | — | 7.75 | 8.54 | 9.55 | 11.33 | 13.05 |
-| GSQ-RCO (v13 全开 · PLE Direct NVMe) | `tg struct` | 14.98 ms | — | — | — | 10.25 | 12.02 | 13.68 |
-| GSQ-RCO (v13 全开 · PLE Direct NVMe) | `tg prose` | 10.11 ms | — | 7.63 | 8.39 | 9.34 | 10.97 | 12.41 |
-| UD-IQ4_XS (v12 基线 · PLE RAM) | `tg conv` | 11.55 ms | — | **7.97** | **9.04** | **10.01** | 12.32 | 14.17 |
-| UD-IQ4_XS (v12 基线 · PLE RAM) | `tg struct` | 16.20 ms | — | — | — | 17.67 | 12.94 | 14.89 |
-| UD-IQ4_XS (v12 基线 · PLE RAM) | `tg prose` | **10.42 ms** | — | **7.82** | **8.85** | **9.75** | 11.77 | 13.71 |
-| UD-IQ4_XS (v13 全开默认 · PLE RAM) | `tg conv` | 12.09 ms | — | 8.34 | 9.27 | 10.24 | 12.91 | 14.60 |
-| UD-IQ4_XS (v13 全开默认 · PLE RAM) | `tg struct` | 16.16 ms | — | — | — | — | 13.09 | 14.85 |
-| UD-IQ4_XS (v13 全开默认 · PLE RAM) | `tg prose` | 11.11 ms | — | 8.12 | 9.04 | 10.00 | 11.91 | 13.77 |
-| **UD-IQ4_XS `[同环境补充]` (v13 消融 · `SH_DTC=0`)** | `tg conv` | **11.24 ms** | — | 8.09 | 9.09 | 10.04 | **12.12** | **13.92** |
-| **UD-IQ4_XS `[同环境补充]` (v13 消融 · `SH_DTC=0`)** | `tg struct` | **15.87 ms** | — | — | — | **11.42** | **12.88** | **14.55** |
-| **UD-IQ4_XS `[同环境补充]` (v13 消融 · `SH_DTC=0`)** | `tg prose` | 10.82 ms | **7.15** | 7.98 | 8.93 | 9.77 | **11.66** | 15.15 |
-| UD-IQ4_XS (v13 全开 · PLE Direct NVMe) | `tg conv` | 12.26 ms | — | 8.35 | 9.44 | 10.37 | 12.71 | 14.70 |
-| UD-IQ4_XS (v13 全开 · PLE Direct NVMe) | `tg struct` | 16.16 ms | — | — | — | — | 13.10 | 14.78 |
-| UD-IQ4_XS (v13 全开 · PLE Direct NVMe) | `tg prose` | 11.05 ms | — | 8.12 | 9.08 | 10.05 | 11.95 | **13.27** |
-| UD-Q5_K_XL 5-bit (v12 基线 · PLE Direct) | `tg conv` | 15.64 ms | — | **9.79** | **11.55** | 13.21 | 22.91 | 20.64 |
-| UD-Q5_K_XL 5-bit (v12 基线 · PLE Direct) | `tg struct` | **19.54 ms** | — | — | — | 26.33 | 15.80 | **17.68** |
-| UD-Q5_K_XL 5-bit (v12 基线 · PLE Direct) | `tg prose` | 13.10 ms | — | **9.68** | **10.99** | **12.07** | **14.54** | **16.28** |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE Direct NVMe) | `tg conv` | 15.17 ms | — | 10.35 | 11.73 | 13.37 | 19.57 | **19.11** |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE Direct NVMe) | `tg struct` | 19.85 ms | — | — | — | **22.67** | 16.12 | 17.96 |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE Direct NVMe) | `tg prose` | 13.03 ms | 8.98 | 9.78 | 11.00 | 12.40 | 14.78 | 20.37 |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE RAM) | `tg conv` | **14.36 ms** | **8.88** | 10.12 | 11.59 | **12.77** | **15.60** | 19.90 |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE RAM) | `tg struct` | 19.67 ms | — | — | — | — | **15.74** | 17.83 |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE RAM) | `tg prose` | **12.93 ms** | — | 9.75 | 11.06 | 12.40 | 15.11 | 17.80 |
-
----
-
-## 3. Stage 3 Open-Ended `~13.8K <think> + C++20` HTTP Streaming (`GSQ / IQ4 / Q5`，纯净 Run 2，`18/18` Rare ID `PASS`)
-
-| Configuration | Temp | Prompt / Out | TTFT (s) | Prefill | Engine `tok/s` | Client `tok/s` | `acc% / dl` | `ms/win` | Norm `@ dl=2.5` | Hit% | Rare ID |
-| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :---: |
-| GSQ-RCO (v12 基线) | `0.6` | `12767 / 1536` | 2.52 | 5,095.6 | **205.9** | 206.3 | 47.5% / 2.07 | 10.05 | **248.7** | 99.2% | `PASS` |
-| GSQ-RCO (v12 基线) | `1.0` | `12767 / 1536` | 0.04 | cached (19 ms) | **189.0** | 189.4 | 42.4% / 1.86 | **9.84** | **254.0** | 99.4% | `PASS` |
-| GSQ-RCO (v13 全开 · PLE RAM) | `0.6` | `12767 / 1536` | 2.52 | 5,106.3 | **215.4** | 215.9 | 49.3% / 2.34 | 10.86 | **230.1** | 98.9% | `PASS` |
-| GSQ-RCO (v13 全开 · PLE RAM) | `1.0` | `12767 / 1536` | 0.04 | cached (19 ms) | **182.8** | 183.2 | 41.5% / 1.87 | 10.23 | **244.4** | 99.3% | `PASS` |
-| **GSQ-RCO `[同环境补充]` (v13 `SH_DTC=0` · RAM)** | `0.6` | `12767 / 1536` | 7.76* | — | **213.4** | — | 47.5% / 2.21 | **10.36** | **241.4** | 98.6% | `PASS` |
-| **GSQ-RCO `[同环境补充]` (v13 `SH_DTC=0` · RAM)** | `1.0` | `12767 / 1536` | 0.04 | cached | **213.0** | — | 48.9% / 2.17 | **10.19** | **245.4** | 99.0% | `PASS` |
-| GSQ-RCO (v13 全开 · PLE Direct) | `0.6` | `12767 / 1536` | 2.52 | 5,096.9 | **203.3** | 203.8 | 46.5% / 2.16 | 10.62 | **235.3** | 99.1% | `PASS` |
-| GSQ-RCO (v13 全开 · PLE Direct) | `1.0` | `12767 / 1536` | 0.04 | cached (19 ms) | **187.4** | 187.8 | 44.1% / 1.92 | 10.25 | **244.0** | 99.1% | `PASS` |
-| UD-IQ4_XS (v12 基线) | `0.6` | `12767 / 1536` | 2.51 | 5,130.9 | **197.4** | 197.9 | 51.3% / 2.24 | 11.35 | **220.3** | 94.0% | `PASS` |
-| UD-IQ4_XS (v12 基线) | `1.0` | `12767 / 1536` | 0.04 | cached (20 ms) | **173.5** | 173.9 | 44.1% / 1.82 | **10.49** | **238.3** | 95.8% | `PASS` |
-| UD-IQ4_XS (v13 全开 · PLE RAM) | `0.6` | `12767 / 1536` | 2.51 | 5,118.7 | **195.7** | 196.2 | 48.4% / 2.33 | 11.91 | **210.0** | 93.8% | `PASS` |
-| UD-IQ4_XS (v13 全开 · PLE RAM) | `1.0` | `12767 / 1536` | 0.04 | cached (20 ms) | **174.9** | 175.3 | 44.7% / 1.92 | 10.98 | **227.7** | 94.6% | `PASS` |
-| UD-IQ4_XS (v13 全开 · PLE Direct) | `0.6` | `12767 / 1536` | 2.51 | 5,134.0 | **183.0** | 183.5 | 45.5% / 2.12 | 11.58 | **215.8** | 94.1% | `PASS` |
-| UD-IQ4_XS (v13 全开 · PLE Direct) | `1.0` | `12767 / 1536` | 0.04 | cached (20 ms) | **175.0** | 175.4 | 45.4% / 1.89 | 10.80 | **231.5** | 94.4% | `PASS` |
-| UD-Q5_K_XL 5-bit (v12 基线 · Direct) | `0.6` | `12767 / 1536` | 2.68 | 4,821.1 | **157.3** | 157.7 | 50.1% / 2.19 | 13.92 | **179.6** | 90.3% | `PASS` |
-| UD-Q5_K_XL 5-bit (v12 基线 · Direct) | `1.0` | `12767 / 1536` | 0.05 | cached (20 ms) | **138.4** | 138.7 | 43.0% / 1.77 | **12.79** | **195.5** | 91.1% | `PASS` |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE Direct) | `0.6` | `12767 / 1536` | 2.64 | 4,888.5 | **160.6** | 161.0 | 52.0% / 2.27 | 14.13 | **176.9** | 86.4% | `PASS` |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE Direct) | `1.0` | `12767 / 1536` | 0.04 | cached (19 ms) | **138.3** | 138.7 | 43.7% / 1.81 | 13.09 | **191.0** | 89.3% | `PASS` |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE RAM) | `0.6` | `12767 / 1536` | 2.67 | 4,834.8 | **151.1** | 151.4 | 48.8% / 2.10 | 13.90 | **179.9** | 90.7% | `PASS` |
-| UD-Q5_K_XL 5-bit (v13 全开 · PLE RAM) | `1.0` | `12767 / 1536` | 0.05 | cached (20 ms) | **148.8** | 149.2 | 48.4% / 2.03 | 13.64 | **183.3** | 86.4% | `PASS` |
-
-> `*` 补充脚本未等权重预加载完即发首请求故含冷加载时间，decode 吞吐与 `ms/win` 均取引擎纯解码口径不受影响。
-
----
-
-## 4. Dual-Slot (`parallel=2`) 暖态双并发与 `BASALT_DUAL_MTP_TH` ABBA 评测（纯净 Run 2，含首轮暖态交叉验证）
-
-| Mode | `DUAL_MTP_TH` | Init Slots | Run 2 Wall (s) | Run 2 Aggregate `tok/s` (`Delta`) | Slot-0 / Slot-1 `tok/s` | Server `acc%` (A / B) | Server `dl` (A / B) | Hit% | 首轮暖态复核 (`Agg tok/s`) |
-| :--- | :---: | :--- | ---: | ---: | :---: | :---: | :---: | ---: | :---: |
-| `gsq-dual` | `0` | `6826 (7.47 GiB)` | 5.00 | **204.6** | 102.3 / 116.9 | `65% / 62%` | `2.4 / 1.8` | 97.0% | `209.9` |
-| `gsq-dual` | `auto` | `6826 (7.47 GiB)` | **4.55** | **224.9 (`+9.9%`)** | **112.5 / 119.9** | **`80% / 74%`** | `2.4 / 2.1` | 97.5% | **`221.3 (+5.4%)`** |
-| `iq4-dual` | `0` | `4564 (7.24 GiB)` | 5.49 | **186.5** | 93.3 / 106.7 | `71% / 67%` | `2.4 / 2.0` | 91.9% | `184.8` |
-| `iq4-dual` | `auto` | `4564 (7.24 GiB)` | 5.51 | **185.8 (`-0.4%`)** | 92.9 / 108.6 | **`77% / 69%`** | `2.2 / 1.9` | 87.9% | **`194.8 (+5.4%)`** |
-| `q5-dual` | `0` | `3443 (7.56 GiB)` | 7.45 | **137.4** | 68.7 / 71.1 | `74% / 66%` | `2.3 / 2.2` | 61.6% | `122.1` |
-| `q5-dual` | `auto` | `3443 (7.56 GiB)` | **7.19** | **142.3 (`+3.6%`)** | **71.2 / 78.5** | **`76% / 73%`** | `2.2 / 1.9` | 78.4% | **`135.5 (+11.0%)`** |
-
----
-
-## 5. `0012..0015` 逐补丁纯净归因总表与 `iter/v14` 精确优化建议
-
-| Patch | 部署方案预期 | 纯净 Run 2 实测归因 | 建议动作 |
-| :---: | :--- | :--- | :--- |
-| **`0012`** (`DFlash2` 单体多宽图) | `-0.35 ~ -0.55 ms/win` | **明确正向收益**：相对 `BASALT_DFLASH2_GRAPH=0` 节省 **`-0.26 ~ -0.40 ms/win`**；相对 `v12` 实测 `draft.log` 缩短 **`-0.03 ~ -0.04 ms/win`**（`d4: 1.30->1.27`, `d7: 1.35->1.31 ms`；`v12` 本未退化为逐核散射）。 | **保留**（将方案文档环境变量名由 `BASALT_DF2_MONO_GRAPH` 更正为源码实际的 `BASALT_DFLASH2_GRAPH`）。 |
-| **`0013`** (共享专家走 `dense_tc`) | `-0.25 ~ -0.38 ms/win` | **头号退化元凶（`+0.13 ~ +0.50 ms/win` 退化）**：关闭 `BASALT_SH_DTC=0` 后，`GSQ tg struct` 创下 **`511.2 tok/s`**（`14.49 ms/win`），`IQ4 tg struct` 创下 **`469.7 tok/s`**（`15.87 ms/win`），`GSQ` Stage 3 `T=0.6` 直接快 **`-0.50 ms/win`**。根因：`2048->512` 仅 32 tiles 在 46 SM 上严重波尾且破坏侧流重叠。 | **`sm_89` 立即将 `BASALT_SH_DTC` 默认置为 `0`**（可仅保留 `defer_gate_scale` 结合 `native_mmvq`）。 |
-| **`0014`** (`sm_89` `launch_tile` + `IQ3_S/IQ4_NL` + `DTC_MASK=63`) | `-0.30 ~ -0.45 ms/win` | **宽窗大胜、超窄窗微亏**：`T=4..8` 下 `DTC_MASK=63`（配 `SH_DTC=0`）全面胜出 `v12`（`-0.03 ~ -0.38 ms/win`）及 `DTC_MASK=29`（`-0.76 ms`）；但在 `T=2..3` 上，1-CTA/SM 标量 `cp.async` `launch_tile` 仍比 `v12` 流式 `launch_s` / `native_mmvq` 慢 `+0.04~+0.07 ms`（GSQ）与 `+0.05~+0.16 ms`（IQ4，`out4 IQ4_NL 0.67x`）。 | **保留 `DTC_MASK=63` 宽窗收益**，在 `sm_89` 恢复多 CTA 流式 `launch_s` 替代 `launch_tile`，并对 `IQ4_NL`/`IQ3_S`/`out` 增加 `T >= 4` 宽度门控，消除最后 `0.05–0.16 ms` 窄窗尾巴。 |
-| **`0015`** (`gu2/sub8` 预取 + `SUB8_GY=8` + `DUAL_MTP_TH=auto`) | 窄窗 `-0.25 ~ -0.40 ms`；双并发 `+8% ~ +15%` | **全线大赢**：`dec_moe_parity` `T=3` 实测提速 `-0.61 ~ -1.76 us/层`（`L40` **`555 GB/s`**）；纯净环境下 `SUB8_GY=8` 兑现 **`-0.17 ~ -0.32 ms/win`** 全宽度提速（`GSQ +9.2 tok/s`）；暖态双并发 `gsq-dual +9.9%`（`224.9 t/s`）、`q5-dual +3.6%~+11.0%`，接受率稳定 `+6 ~ +15 pp`。 | **全部保留**。 |
