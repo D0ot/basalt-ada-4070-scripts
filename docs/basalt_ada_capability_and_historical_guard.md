@@ -1,0 +1,90 @@
+# Basalt-Ada 能力防退化与历史根基线（`620095845f86`）回溯验收指南
+
+配套自动化套件：`tests/test-capability-guard.py`
+
+## 1. 设计目标：为什么算子 Parity 通过后仍需能力与历史回溯门禁？
+
+在 35B MoE + 混合注意力（30 层 GDN + 10 层稀疏 QSA）架构中，残差连接与多头冗余具有极强的掩蔽效应：单头尾块掩码偏差、浮点累加树重排（如 `dense_tc`）、次正规数冲零（FTZ `q8_1`）或有损 KV / 稀疏索引压缩（`--kv nvfp4 --qsa-idx fp8`）即使在局部引入分布偏移，模型在常规对话与高显著度简单大海捞针中仍可能“看起来运行正常”，却在**多步数学/代码边界逻辑、中等权重跨段状态追踪**上发生静默能力退化，或在十余轮迭代链式对比中产生“温水煮青蛙”式累积漂移。
+
+`tests/test-capability-guard.py` 从四个正交维度构建闭环防线，并支持通过 `--ref-engine` 直接跨代锚定**零补丁最初上游基线 `kurryn/main@620095845f86`**：
+
+1. **Stage 1 — 贪心词元、并发批处理、投机窗口宽度与 `.bcs` 快照落盘不变性**：
+   - **Stage 1A（`batch_identity`）**：固定 `--expert-cache` 与 `--adapt-swaps 0`，在 `--kv nvfp4 --qsa-idx fp8` 与 `temperature=0` 下校验 `batch=1` 单跑、`batch=2` 单槽与 `batch=2` 双并发逐词元 `100% IDENTICAL`。
+   - **Stage 1B（`spec=0` vs `spec=8` & `.bcs format=36` 冷重启恢复）**：校验纯自回归与 8 词元投机验证输出一致性，并强制将会话驱逐落盘为 `.bcs`（`format=36`），冷重启新引擎进程恢复后续写，断言与未缓存全量预填充逐位一致。
+   - **Stage 1C（跨历史版本 `greedy_identity`，传入 `--ref-engine` 时启用）**：在关闭 `DTC/FTZ` 的纯 IEEE MMVQ 路径下校验当前引擎与历史/上游原版引擎的贪心输出逐词元一致性。
+
+2. **Stage 2 — 固定专家槽位的全词表（`248,320` 维 `float32`）PPL 与精确 KL 散度差分（`score_top=0`）**：
+   - 直接调用引擎原生 `--serve --ppl-out` 的 `GEN 1 score=<pos> score_top=0 ppl_t=8` 二进制全词表对数概率协议（无需外部 `.kld` 文件，同时支持通过 `--kld-base` 挂载独立 `llama-perplexity` 真值），在 `data/bench/prefill.ids` 真实词元流的两个深度带上进行无截断 `float64` 归约：
+     - **`mid_4k`（`pos 4096..4607`）**：跨出 `DFlash2` 2,048 局部滑窗的中程稀疏区间；
+     - **`deep_14k`（`pos 14336..14847`）**：Top-512 稀疏块选择仅保留 `14.3%` 上下文块的深层稀疏区间。
+   - 统一锁定 `--expert-cache` 与 `--adapt-swaps 0`（彻底剥离显存槽位数差异），同时审计：
+     - `nvfp4 + fp8` vs `int8 + fp32`（默认门禁：`NaN/Inf == 0`、`ln(PPL_cand/PPL_ref) <= 0.006`、均值 `KLD <= 0.015 nats`、`p99 KLD <= 0.080`、Top-1 一致率 `>= 92%`）；
+     - `nvfp4 + fp32` 与旋转 `BASALT_NVFP4_ROT=1` 消融（在真实 Qwen4 Logits 上定量验证未旋转 QAT 先验优于 Hadamard 旋转）；
+     - `BASALT_DTC_MASK=0 BASALT_HC8_ATTN_Q8=0` 纯 IEEE `native_mmvq` 对照（单独锁定 `patch/0004` + `patch/0014` 非逐位算子的均值 `KLD <= 0.001 nats`、Top-1 一致率 `>= 98%`）；
+     - **Stage 2H（历史根锚点直连，传入 `--ref-engine` 时启用）**：同时对比当前 `int8`（隔离审计 `patch/0001..0017`）及当前 `nvfp4+fp8`（端到端审计 `patch/0001..0019`）相对最初上游 `620095845f86`（`int8` 或未量化 `fp16` KV）的总散度。
+
+3. **Stage 3 — 严格无损（`rd = 0.0`）同种子可执行 C++20 `g++` 单测与 32K/64K 多跳状态账本 A/B**：
+   - 调用 `tests/eval-relaxed-drafting.py --rds 0.0` 在相同随机种子（默认 `42..46`）上对比 `<tier>`（`int8`）与 `<tier>-nvfp4`（`nvfp4+fp8`）：覆盖 8 道 `g++ -std=c++20 -O2` 实机编译与边界断言测试题、4 道长程多跳状态账本精确匹配题与 2 道 `<think>` 工具调用 JSON 结构校验题，确认中等注意力权重的推理链未被 `NVFP4` 或 `FP8` Top-512 误伤。
+
+4. **Stage 4 — `64K -> 192K -> 384K -> 490K` 满 512K 极限稀疏度（`0.39%` Top-512）三针与代码综合**：
+   - 在 `<tier>-512k` 上利用单调前缀复用一路推进至 `501,760` 目标词元（`~490K`，在 `524,288` 上限内留出安全生成余量），要求全部深度 `3/3` 针 100% 精确命中且零溢出错误。
+
+---
+
+## 2. 全部 19 枚自研补丁（`0001..0019`）数值等价性分类账本
+
+| 类别 | 覆盖补丁 | 数学等价性契约 | 对应锁定门禁 |
+| :--- | :--- | :--- | :--- |
+| **I. 结构/路由/精确存储** | `0001`, `0006`, `0011`, `0016`, `0017` | 主干算术零改动；`0011` 修复 `<=512K` 误开 YaRN；`0016` 升级共享 `Q8_0` PLE（PPL `-0.9883%`）并隔离 `.bcs` 指纹；`0017` `27/27` 段 SHA-256 逐位一致 | `conversation_cache_test`, `rope_parity`, `ple_io_test`, `verify_pack.py`, Stage 1B |
+| **II. 投机草稿器 (`DFlash2`/`MTP`)** | `0005`, `0009`, `0012`, `0015`(双槽阈值) | `relaxed-drafting = 0.0` 严格拒绝采样下**数学上 0 比特改变输出分布**；仅需防异步流与恢复滑窗串扰 | `q6k_head_parity`, `q80_vhead_parity`, Stage 1A/1B, 线上 `acc%` 监控 |
+| **III-A. 逐位全等主干核 (`0 ULP`)** | `0002`, `0007`, `0008`, `0010`, `0013`, `0015`(预取), `0019` | 严格保留 IEEE-754 归约树或 0-ULP 寄存器变换（`0019` 与 `0018` 输出误差逐位全等） | 40 层真实权重 `dec_moe_parity` (`all bitwise equal`), `hc8_parity`, `shared_expert_parity`, `qsa_prompt_attn_parity` |
+| **III-B. 浮点重排 / FTZ 主干核** | `0003`, `0004`, `0014` | `0003` BF16 路由器与分段 GDN；`0004` Half-0 FTZ `q8_1`（仅 `<2^-126` 次正规数块有差异）；`0014` `dense_tc` Tensor Core 归约（`<1e-3` RMS 且强制 `T=1..8` 列逐位不变性） | `route_window_parity`, `dec_gdn_parity`, `dense_tc_parity`, Stage 1C & Stage 2 `int8_ieee_mmvq` 对照 |
+| **IV. 有损 KV 与稀疏索引压缩** | `0018` (`--kv nvfp4 --qsa-idx fp8`) | 唯一主动有损近似（`576 B/cell` 未旋转 NVFP4 KV + `36 B/cell` FP8 E4M3 索引键） | `nvfp4_idx_fp8_host_test`, `qsa_*_parity`, Stage 1–4 全套门禁 |
+
+---
+
+## 3. 一键运行命令手册
+
+### 3.1 日常当前版本全套能力防退化验收
+
+```bash
+cd /home/doot/repo/basalt-ada
+
+# 离线数学与故障注入自检（<2 秒）
+./tests/test-capability-guard.py --self-test
+
+# 完整四阶段验收（GSQ-RCO 或 UD-IQ4_XS，输出 docs/basalt_ada_capability_guard_v15_gsq.{md,json}）
+./tests/test-capability-guard.py --build v15 --tier gsq
+
+# 快速冒烟模式（256 评分词元、2 种子/4 道 C++20 题、64K->384K->490K 三针）
+./tests/test-capability-guard.py --build v15 --tier gsq --quick
+```
+
+### 3.2 跨代回溯最初上游干净基线 `620095845f86`（`v0-upstream`）与对数二分定位
+
+原版 `620095845f86` 原生支持标准 Unsloth `UD-IQ4_XS`（内嵌 PLE）及 `score_top=0` 协议：
+
+```bash
+cd /home/doot/repo/basalt-ada
+
+# 1. 使用独立 git worktree 编译零补丁最初上游 620095845f86（不触碰当前工作树）
+git -C Basalt-Ada worktree add /tmp/basalt-v0-src 620095845f86
+cmake -S /tmp/basalt-v0-src -B Basalt-Ada/build-v0-upstream   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
+cmake --build Basalt-Ada/build-v0-upstream -j"$(nproc)" --target basalt
+git -C Basalt-Ada worktree remove --force /tmp/basalt-v0-src
+
+# 2. 0 字节软链组合原始 IQ4_XS shard-1 与 Q8_0 ngram shard-2，临时生成统一内嵌 Q8_0 PLE 锚点包（测完即删）
+mkdir -p /tmp/iq4_anchor_shards
+ln -sf /mnt/storage/doot/models/unsloth/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf        /tmp/iq4_anchor_shards/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+ln -sf /mnt/storage/doot/models/ista-lab-qwen4/Qwen4-35B-A3B-ngram-Q8_0.gguf        /tmp/iq4_anchor_shards/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+./Basalt-Ada/.venv/bin/python Basalt-Ada/tools/convert/convert.py   /tmp/iq4_anchor_shards/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf   -o /mnt/storage/doot/models/basalt/tmp_iq4_anchor_q8ple.basalt
+
+# 3. 跨代审计 A：对比原版 620095845f86 (int8) vs iter/v15 (隔离审计 0001..0017 主干改造 + 贪心一致性)
+./tests/test-capability-guard.py --build v15 --tier iq4   --ref-engine Basalt-Ada/build-v0-upstream/basalt   --ref-model /mnt/storage/doot/models/basalt/tmp_iq4_anchor_q8ple.basalt   --ref-embedded-ple --ref-kv int8 --skip-stage3 --skip-stage4
+
+# 4. 跨代审计 B：对比原版 620095845f86 (未量化 fp16 KV 真值) vs iter/v15 (端到端审计 0001..0019 总信息损失)
+./tests/test-capability-guard.py --build v15 --tier iq4   --ref-engine Basalt-Ada/build-v0-upstream/basalt   --ref-model /mnt/storage/doot/models/basalt/tmp_iq4_anchor_q8ple.basalt   --ref-embedded-ple --ref-kv fp16 --skip-stage1 --skip-stage3 --skip-stage4
+
+# 5. 清理临时锚点包，释放 40.7 GiB 磁盘空间
+rm -rf /tmp/iq4_anchor_shards /mnt/storage/doot/models/basalt/tmp_iq4_anchor_q8ple.basalt
+```
