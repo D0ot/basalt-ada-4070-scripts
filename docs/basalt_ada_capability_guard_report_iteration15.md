@@ -1,14 +1,15 @@
 # Basalt-Ada Iteration 15 能力防退化与历史根基线（`620095845f86`）方案 Review 及本地实测报告
 
-- **审计对象**：外层提交 `743fed6b9b23`（`tests/test-capability-guard.py` + `docs/basalt_ada_capability_and_historical_guard.md`）与内层引擎 `Basalt-Ada@cfeb28e5304c`（`iter/v15`，19 枚正交补丁 `patch/0001..0019-*.patch`）
+- **审计对象**：外层提交 `743fed6b9b23`..`9c1bad94c711`（`tests/test-capability-guard.py`、`tests/test-iter15.sh`、`build-basalt.sh`、`docs/basalt_ada_capability_and_historical_guard.md`）与内层引擎 `Basalt-Ada@e23286199fa8`（`iter/v15`，20 枚正交补丁 `patch/0001..0020-*.patch`，其中 `0020` 为双几何纯测试扩展，引擎计算核与 `cfeb28e5304c` 逐字节一致）
 - **历史根基线**：零补丁上游原版 `KurrynDev13/Basalt-Ada@620095845f86`（独立 worktree 本地编译为 `Basalt-Ada/build-v0-upstream/basalt`）
 - **硬件与系统基线**：`NVIDIA GeForce RTX 4070 12 GB`（`sm_89`, 46 SMs, 空闲显存 `11,925 MiB`）+ `AMD Ryzen 9 9950X`（16C/32T）+ `64 GB DDR5` + `CUDA 13.2.51` + `g++-15 (15.3.0)`
 - **配套原始账本**：
   - 日常全四阶段 `v15 · GSQ-RCO-IQ3_XXS`：[basalt_ada_capability_guard_v15_gsq.md](./basalt_ada_capability_guard_v15_gsq.md) / [JSON](./basalt_ada_capability_guard_v15_gsq.json)
   - 跨代审计 A（`620095845f86 int8` vs `v15 · UD-IQ4_XS`）：[basalt_ada_capability_guard_v15_iq4_vs_build-v0-upstream_int8.md](./basalt_ada_capability_guard_v15_iq4_vs_build-v0-upstream_int8.md) / [JSON](./basalt_ada_capability_guard_v15_iq4_vs_build-v0-upstream_int8.json)
   - 跨代审计 B（`620095845f86 fp16` vs `v15 · UD-IQ4_XS`）：[basalt_ada_capability_guard_v15_iq4_vs_build-v0-upstream_fp16.md](./basalt_ada_capability_guard_v15_iq4_vs_build-v0-upstream_fp16.md) / [JSON](./basalt_ada_capability_guard_v15_iq4_vs_build-v0-upstream_fp16.json)
-  - 测试指南与可执行套件：[basalt_ada_capability_and_historical_guard.md](./basalt_ada_capability_and_historical_guard.md)、[../tests/test-capability-guard.py](../tests/test-capability-guard.py)
-- **验收时间**：`2026-12-09`（`02:01–02:53 +08:00`）
+  - 5-bit `UD-Q5_K_XL` 定向全检（Stage 1 + Stage 2 含 `v15 fp16` 真值 + Stage 4 `q5-512k` 490K）：[basalt_ada_capability_guard_v15_q5_vs_build-v15_fp16.md](./basalt_ada_capability_guard_v15_q5_vs_build-v15_fp16.md) / [JSON](./basalt_ada_capability_guard_v15_q5_vs_build-v15_fp16.json)
+  - 测试指南与可执行套件：[basalt_ada_capability_and_historical_guard.md](./basalt_ada_capability_and_historical_guard.md)、[../tests/test-capability-guard.py](../tests/test-capability-guard.py)、[../tests/test-iter15.sh](../tests/test-iter15.sh)
+- **验收时间**：`2026-12-09`（`02:01–03:30 +08:00`）
 
 ---
 
@@ -21,7 +22,14 @@
 3. **`nvfp4 + fp8`（`patch/0018..0019`）：客观评价为“中等可感知有损压缩”，而非“近无损”**：
    - 在 `deep_14k`（14.3% Top-512 稀疏）上，`nvfp4 + fp8` 相对未量化 `fp16 KV` 的 `ΔPPL = +1.33%`、`Mean KLD = 0.02619`、`Mean TV = 0.0527`、`Top-1 = 93.55%`、`max|ΔNLL| = 3.28`——量级**约等于在 `IQ4_XS` 权重上再额外叠了一层 `Q8_0` 量化的分布偏移**。
    - **长程召回与显式状态追踪零退化**：Stage 3 32K 多跳状态账本 `100.0% (8/8)`、`<tool_call>` `100.0% (4/4)`；Stage 4 `gsq-512k` 在 `64K / 192K / 384K / 490K`（`501,278` 词元、`0.39%` 稀疏度）**全部 `3/3` 精确命中**（490K 仍保持 `pp 3,353 tok/s`、`tg 236.6 tok/s`、`4,950` 存活槽）。
-   - **边界逻辑敏感度与消融拆分**：Stage 3 `gsq` C++20 `g++` 编译单测 `Pass@1` 为 `50.0% (20/40) -> 42.5% (17/40)`（`n=40` 双比例检验 `z = -0.67, p = 0.50`，未达统计显著但与 `KLD ~0.022` 方向一致）；同时在 `UD-IQ4_XS` 上拆分出**纯 `--kv nvfp4`（`fp32` 索引器）14K `ΔPPL` 仅 `+0.22%`**，而 `--qsa-idx fp8` 单独贡献 `+0.79%` PPL、仅省 `460 MiB` 显存（@512K）。
+   - **边界逻辑敏感度与消融拆分**：Stage 3 `gsq` C++20 `g++` 编译单测 `Pass@1` 为 `50.0% (20/40) -> 42.5% (17/40)`（`n=40` 双比例检验 `z = -0.67, p = 0.50`，未达统计显著但与 `KLD ~0.022` 方向一致）；同时三档模型一致拆出**纯 `--kv nvfp4`（`fp32` 索引器）在 14K 几乎无 PPL 损失（`GSQ -0.61%`、`IQ4 +0.22%`、`Q5 -0.92%`）**，而 `--qsa-idx fp8` 稳定额外引入 `+0.8% ~ +2.0%` PPL、仅省 `460 MiB` 显存（@512K）。
+4. **`UD-Q5_K_XL`（5-bit）定向全检（`6/6 ALL PASS`）与三档规律**：
+   - `v15 int8_fp32` 对比同代未量化 `v15 fp16 KV` 在 `deep_14k` 表现极佳（`ΔPPL -0.28%`、`Mean KLD 0.0090`、`Top-1 96.09%`）。
+   - 横向对比 `GSQ -> IQ4 -> Q5_K_XL`：`nvfp4+fp8` vs `int8` 的绝对散度恒定在 `Mean KLD 0.0218–0.0223 / TV 0.0505–0.0520`，但权重越精密，`ΔPPL` 越显著（`+0.64% -> +1.01% -> +1.13%`）、`Top-1` 单调下降（`95.31% -> 94.53% -> 92.97%`），`Q5 nvfp4+fp8` 的 `deep_14k PPL (3.3723)` 反而略差于 `IQ4 int8 (3.3375)`，证实 `<=256K` 下 `Q5` 绝不应开 `nvfp4+fp8`。
+   - **512K 槽位驱逐与三针压测超预期稳健**：`q5-512k` 在 `490K`（`501,278` 词元）存活槽由 `3,449` 降至 `2,236`（命中率 `66.7%`），全程 **0 OOM、`deferred_swaps = 0`、剩余内存 `17.79 GiB`**，四档深度（`64K/192K/384K/490K`）**全部 `3/3` 精确命中**，490K 仍保持 `pp 3,278 tok/s`、`tg 151.1 tok/s`。
+5. **`patch/0020`（`Basalt-Ada@e23286199fa8`, `9c1bad94c711`）双几何（`G=8 / 35B` & `G=12 / 122B`）门禁补齐与全量实测**：
+   - 确认 `patch/0020` 仅新增 `qsa_qwen4_35b_shapes()` 辅助函数并扩展 13 个测试源码，不改动任何推理运行态核逻辑；重编 `build-v15 --testing`（49 目标）后，实机运行全部受影响的 Stage 0 + Stage 1 门禁取得 **`55/55 PASS`**，补跑默认（非 `--glue`）`native_grouped_parity` 取得 **`0 failures`**（`qsa_mid_parity` 在 `sm_89` 按预期返回 `rc=77` Hopper 跳过）。
+   - 新增的 `IQ=4`（Qwen4 真实 4 头稀疏索引器）测试实测 `128K` 下 FP8 相对得分误差为 **`2.057%`**（是原 `IQ=64` 测试 `0.513%` 的 **4.0×**），从算子微机理上直接解释了三档 Stage 2 中 `--qsa-idx fp8` 普遍拉高 `deep_14k PPL` 的现象。
 
 ---
 
@@ -149,6 +157,84 @@ C++20 逐题明细（每题 5 seeds）：
 
 ---
 
+### 3.3 5-bit `v15 · UD-Q5_K_XL` 定向实测（Stage 1 + Stage 2 含 `v15 fp16` + Stage 4 `q5-512k`）与三档横向对比
+
+原始账本：[basalt_ada_capability_guard_v15_q5_vs_build-v15_fp16.md](./basalt_ada_capability_guard_v15_q5_vs_build-v15_fp16.md) / [JSON](./basalt_ada_capability_guard_v15_q5_vs_build-v15_fp16.json)（耗时 6 分 58 秒，**`6/6 ALL PASS`**）
+
+#### Stage 1（不变量门禁，锁定 `3,079` 槽 / `6.73 GiB`）
+- **Stage 1A（`batch_identity`, `--kv int8 --qsa-idx fp8`）**：**`PASS`** — 双并发 `102.7 tok/s`，`slot 0 conv` 与 `slot 1 struct` 均 `BATCH IDENTICAL`。
+- **Stage 1B（`spec=0` vs `spec=8` & `.bcs format=36` 冷重启）**：**`PASS`** — `spec=0` vs `spec=8` **`256/256 EXACT`**；落盘 `7` 个 `.bcs`，`live/disk RESUME=8400/8400 (DISK-HIT)`，磁盘冷重启续写 vs 同进程内存恢复 **`256/256 BIT-IDENTICAL`**。
+- **Stage 1C（`v15 fp16` IEEE MMVQ 确定性自检）**：**`PASS`** — `768/768 tokens GREEDY IDENTICAL`。
+
+#### Stage 2（锁定 `3,079` 槽，非重复 `mid_4k` & `deep_14k` 全词表 KLD/PPL）
+
+实测 KV 显存：`v15 fp16 = 750.3 MiB`（`786,731,008 B`）、`v15 int8 = 440.3 MiB`、`v15 nvfp4+fp8 = 261.5 MiB`：
+
+| 对比组（`UD-Q5_K_XL`, 3,079 槽） | 区间（`PPL_ref`） | `PPL_arm` (`Δ%`) | Median KLD | Mean KLD | `p99 / max KLD` | Mean TV | Top-1 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `int8_ieee_mmvq` vs `int8_fp32`（1-ULP 标尺） | `mid_4k` (`1.24857`) | `1.25028 (+0.14%)` | `0.000027` | `0.00742` | `0.1204 / 0.5211` | `0.01422` | `98.63%` |
+| `int8_ieee_mmvq` vs `int8_fp32`（1-ULP 标尺） | `deep_14k` (`3.33445`) | `3.33962 (+0.16%)` | `0.001803` | `0.00533` | `0.0544 / 0.1768` | `0.02518` | `97.07%` |
+| **`int8_fp32` vs `v15 fp16 KV`** | `mid_4k` (`1.24752`) | `1.24857 (+0.08%)` | `0.000033` | `0.00706` | `0.1462 / 0.3261` | `0.01495` | **`99.02%`** |
+| **`int8_fp32` vs `v15 fp16 KV`** | `deep_14k` (`3.34391`) | **`3.33445 (-0.28%)`** | `0.003040` | **`0.00900`** | `0.0711 / 0.0965` | `0.03294` | **`96.09%`** |
+| `nvfp4_fp32` vs `int8_fp32`（纯 NVFP4 KV） | `mid_4k` (`1.24857`) | `1.23707 (-0.92%)` | `0.000056` | `0.01309` | `0.2636 / 0.7499` | `0.01907` | `98.63%` |
+| `nvfp4_fp32` vs `int8_fp32`（纯 NVFP4 KV） | `deep_14k` (`3.33445`) | **`3.30376 (-0.92%)`** | `0.008674` | `0.02356` | `0.2591 / 0.7796` | `0.05067` | `93.36%` |
+| **`nvfp4_fp8` vs `int8_fp32`** | `mid_4k` (`1.24857`) | `1.25030 (+0.14%)` | `0.000088` | `0.01325` | `0.2273 / 0.6334` | `0.01984` | `98.83%` |
+| **`nvfp4_fp8` vs `int8_fp32`** | `deep_14k` (`3.33445`) | **`3.37231 (+1.13%)`** | `0.008787` | `0.02231` | `0.2120 / 0.2519` | `0.05201` | **`92.97%`** |
+| `nvfp4_rot1_fp8` vs `int8_fp32`（旋转消融） | `deep_14k` (`3.33445`) | `3.31577 (-0.56%)` | `0.009089` | `0.02164` | `0.1530 / 0.6171` | `0.05127` | `92.97%` |
+| **`nvfp4_fp8` vs `v15 fp16 KV`** | `mid_4k` (`1.24752`) | `1.25030 (+0.22%)` | `0.000080` | `0.01574` | `0.2970 / 0.8601` | `0.02139` | `98.63%` |
+| **`nvfp4_fp8` vs `v15 fp16 KV`** | `deep_14k` (`3.34391`) | **`3.37231 (+0.85%)`** | `0.007831` | **`0.02066`** | `0.1570 / 0.2317` | `0.05013` | **`93.16%`** |
+
+#### Stage 4（`q5-512k` 满 512K 极稀三针 `64K -> 192K -> 384K -> 490K`）：**`PASS`**
+
+| 目标深度 | 实际 Prompt 词元 | Reused / Read | 存活专家槽 (`3449 -> live`) | Prefill (`tok/s`) | TTFT (s) | Engine Decode (`tok/s`) | `acc% / dl` | Hit% | 3-Needle | 可用 RAM (GiB) |
+| ---: | ---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: | :---: | ---: |
+| `64K` | `65,149` | `0 / 65,149` | `3449 -> 3378` | **5,131.6** | `18.6` | **187.9** | `67.4% / 3.86` | `79.4%` | **`3/3`** | `20.83` |
+| `192K` | `196,266` | `40,960 / 155,306` | `3449 -> 3033` | **4,678.4** | `33.3` | **162.6** | `67.4% / 3.22` | `77.7%` | **`3/3`** | `20.05` |
+| `384K` | `392,754` | `173,824 / 218,930` | `3449 -> 2513` | **3,829.6** | `57.3` | **149.2** | `70.0% / 3.39` | `70.0%` | **`3/3`** | `18.48` |
+| **`490K`** | **`501,278`** | `374,528 / 126,750` | `3449 -> 2236` | **3,278.4** | `38.9` | **151.1** | `75.9% / 4.07` | `66.7%` | **`3/3`** | `17.79` |
+
+#### 三档模型 `deep_14k` 横向实测规律总结
+
+| 指标（`deep_14k`, 512 行全词表） | `GSQ-RCO-IQ3_XXS` (5,802 槽) | `UD-IQ4_XS` (4,000 槽) | `UD-Q5_K_XL` (3,079 槽) |
+| :--- | :--- | :--- | :--- |
+| 基线 `PPL`（`v15 int8_fp32`） | `3.4530`（`mid_4k 1.406`） | `3.3375`（`mid_4k 1.272`） | **`3.3345`（`mid_4k 1.249`）** |
+| 1-ULP 底噪（`ieee` vs `int8`） | `KLD 0.0050`, `Top-1 97.07%` | `KLD 0.0057`, `Top-1 97.66%` | `KLD 0.0053`, `Top-1 97.07%` |
+| **`nvfp4_fp8` vs `v15 int8_fp32`** | `ΔPPL +0.64%`, `KLD 0.0222`, `TV 0.0505`, **`Top-1 95.31%`** | `ΔPPL +1.01%`, `KLD 0.0218`, `TV 0.0510`, **`Top-1 94.53%`** | **`ΔPPL +1.13%`**, `KLD 0.0223`, `TV 0.0520`, **`Top-1 92.97%`** |
+| **`nvfp4_fp32` vs `v15 int8_fp32`** | `ΔPPL -0.61%`, `KLD 0.0206`, `Top-1 96.09%` | `ΔPPL +0.22%`, `KLD 0.0227`, `Top-1 94.14%` | **`ΔPPL -0.92%`**, `KLD 0.0236`, `Top-1 93.36%` |
+| 490K 存活槽 / 解码 / 3-Needle | `4,950` 槽 / `236.6 tok/s` / **`3/3`** | — | `2,236` 槽 / `151.1 tok/s` / **`3/3`** |
+
+---
+
+### 3.4 `patch/0020`（`Basalt-Ada@e23286199fa8`, `9c1bad94c711`）双几何算子测试扩展解读与全量复验
+
+#### 补丁解读与受影响范围
+- **核心修复**：此前上游大部分算子 parity 门禁仅硬编码测试 122B Flash-Next 几何（`n_head=24, n_head_kv=2 -> G=12`、`2560x640 top-10`、`IQ=64`），存在实际部署的 **Qwen4-35B-A3B 几何（`n_head=16, n_head_kv=2 -> G=8`、`2048x512 top-8`、`IQ=4`）** 覆盖盲区，且 `qsa_dec_attn_parity.cpp:351` 存在硬编码 `h / 12`（已修为 `h / (NH / H)`）、`native_grouped_parity.cpp:635` `mess` 模式 `r[9]` 存在 `KK=8` 越界写入（已加 `KK > 9` 保护）。
+- **纯测试边界**：仅在 `include/basalt/models/qwen4exp/kernels/qsa.hpp` 新增内联辅助 `qsa_qwen4_35b_shapes()` 并修改 13 个 `tests/.../*.cpp` 测试文件，**零改动任何推理运行态核逻辑**；因此端到端 Stage 2 / 3 / 4 数据无需重跑，受影响范围为 `tests/test-iter15.sh` 的 **Stage 0（20-patch 审计）+ Stage 1（全部双几何算子门禁）**，以及额外新增/扩展的 `qsa_mid_parity` 与默认（非 `--glue`）模式 `native_grouped_parity`。
+
+#### 全量受影响门禁实测结果（`build-v15 --testing`, 49 目标编译 20 s）
+
+- **`tests/test-iter15.sh --skip-bench --skip-http`（Stage 0 + Stage 1）**：**`55/55 PASS`**（耗时 5 分 22 秒，日志 `/tmp/basalt-iter15-results-20261209-032348`）。
+- 全部 13 项直接受 `patch/0020` 影响的测试明细：
+
+| 测试门禁 | `patch/0020` 新增/修复覆盖 | 实测结果 | 关键定量证据 |
+| :--- | :--- | :---: | :--- |
+| `20-patch audit`（Stage 0） | 审计 `patch/0001..0020` + 9 配置 | **`PASS`** | `20 orthogonal topic patches (0001..0020) verified, 0 .tgz` |
+| `nvfp4_idx_fp8_host_test` | 新增真实 **`IQ=4`** 4 头索引器对照 `IQ=64` | **`PASS`** | **`IQ=4`: Top-512 recall `97.90%`, mass `99.9813%`, mean rel err `2.057%`**（`IQ=64`: `97.97%`, `99.9848%`, `0.513%`） |
+| `qsa_dec_fused_parity`（5 组合） | `G=8` & `G=12`（`int8/q4_0/nvfp4/split/rot`） | **`5/5 PASS`** | 全部 `OK (bitwise, G=8 & G=12)` |
+| `qsa_prompt_attn_parity` | `G=8` & `G=12`（`fp16/int8/q4_0/nvfp4`） | **`PASS`** | `FAILURES: 0`；`[G=8] nvfp4 ctx=8192`: **`0.514 ms (7.05x)`** 优于 `int8` (`0.701 ms`) |
+| `qsa_dec_attn_parity 20` | `G=8` & `G=12`，修复 `h / 12 -> h / (NH / H)` | **`PASS`** | `OK (bitwise, G=8 & G=12)` |
+| `qsa_seg_parity 20` | 新接入 `build-basalt.sh` & Stage 1，`G=8` & `G=12` | **`PASS`** | `S=1/2/5/8` `int8/fp16` 全部 `OK (bitwise, G=8 & G=12)` |
+| `qsa_parity --selftest` | `G=8` & `G=12` 全路径 | **`PASS`** | `qsa_parity OK`（`0 failures`） |
+| `kv_stream_parity` | `G=8` & `G=12`（含 `launch_qsa_dec_attn_seg_g<8>`） | **`PASS`** | `int8/fp16/q4_0/nvfp4` + 分段流式全部 `PASS (G=8 & G=12)`（`0 failures`） |
+| `kv_hybrid_parity` | `G=8` & `G=12`（含 `cudaFree` 泄漏修复） | **`PASS`** | `kv_hybrid_parity (G=8 & G=12): ALL PASS` |
+| `dec_moe_parity` | 新增 `--kq --35b`、`--nvfp4 --35b`（`2048x512 top-8`） | **`7/7 PASS`** | `--gsq`、`--kq/--nvfp4`（`35B` + `122B`）、40 层真实 GSQ 权重全部 `all bitwise equal` |
+| `dense_tc_parity`（2 模式） | 新增 12 项 35B `q4/kv4/out4`（`Q4_K/Q5_K/Q6_K/IQ4_XS/Q8_0`） | **`2/2 PASS`** | 默认与 `BASALT_DTC_TILE=1` 均 `T-columns bitwise: yes`，RMS `9.8e-8 ~ 1.6e-7` |
+| `native_grouped_parity`（双模式） | `--glue`（`35B` + `122B`）+ 默认模式新增 4 项 `2048x512` `check()` | **`2/2 PASS`** | 两种模式均 **`0 failures`**（`IQ3_S/IQ4_NL`, `NVFP4`, `Q4_K/Q5_1`, `Q5_K/Q8_0` `2048x512` 全部 `bitwise equal to v1`） |
+| `prefill_mmq_kq_test` | 新增 `2048x512 top-8` + 原 `2560x640 top-10` | **`PASS`** | `prefill K-quant MMQ parity passed` |
+| `qsa_mid_parity`（额外单独验证） | 新接入 `build-basalt.sh`，`G=8` & `G=12` | **`SKIP (rc=77)`** | `qsa_mid_parity: needs compute capability 9.0+`（Hopper `sm_90+` 专属核，RTX 4070 `sm_89` 预期跳过） |
+
+---
+
 ## 4. 关键指标客观评价：`Top-1` / `KLD` / `TV` 数值到底好不好？
 
 结合 `Basalt-Ada/docs/precision/qwen38-flash-next.md` 的官方权重量化标尺（同样 `PPL ≈ 3.3`：Basalt `Q8_0` vs `BF16` 为 `KLD = 0.0200, Top-1 = 95.34%`；`llama.cpp Q8_0` vs `BF16` 为 `KLD = 0.0325, Top-1 = 93.98%`；`NVFP4` 权重 vs `BF16` 为 `KLD = 0.0628, Top-1 = 91.55%`）：
@@ -156,16 +242,18 @@ C++20 逐题明细（每题 5 seeds）：
 1. **`v15 int8` 路径（全部 `256k` / `dual` 日常主力配置）的 `Top-1` 是真的好**：
    - 仅 `1.1e-7` RMS 的 FP32 累加顺序重排，在 14K + 40 层 MoE + 30 层 GDN 递归上的基底 Top-1 一致率就是 `97.66%`（`12/512` 个近乎平票词元翻面、`TV = 0.026`）。
    - 叠加全部 17 枚主干补丁后，`v15 int8` 对比上游 `int8` 仍有 `96.88%`（仅多翻 4 个词），对比未量化 `fp16 KV` 为 `95.12%`、`ΔPPL = +0.32%`、`max|ΔNLL| = 1.11`，无累积退化。
-2. **`nvfp4 + fp8` 的 `Top-1 = 93.55% ~ 95.31%` 属于“中等可感知有损压缩”，不应包装成“近无损”**：
-   - 在 14K 深度上，`nvfp4 + fp8` 相对未量化 `fp16 KV` 的 `KLD = 0.0262 / Top-1 = 93.55% / TV = 0.0527 / max|ΔNLL| = 3.28`，**大约相当于在原有权重之上再额外叠了一层 `Q8_0` 权重量化的分布偏移**（平均每 15~18 个词元有 1 个 greedy argmax 翻面）。
-   - 在 4-bit KV 压缩赛道中它依然表现优良：KV+索引显存压缩 **~3.5×**（32K `758.6 -> 261.5 MiB`，512K 压至 `3.1 GiB`），且比旋转 `nvfp4_rot1` 的 `ΔPPL`（`+1.97%` vs `+1.01%`）小近一半。
-3. **`FP8` 索引器与 `NVFP4 KV` 的性价比拆分**：
-   - 在 `UD-IQ4_XS` 上，纯 `--kv nvfp4 --qsa-idx fp32` 在 `deep_14k` 的 `ΔPPL` 仅 **`+0.22%`**（`max|ΔNLL| 1.65`），而开启 `--qsa-idx fp8` 额外引入了 `+0.79%` PPL（`max|ΔNLL|` 升至 `2.17`），在 512K 上下文仅节省 `460 MiB` 显存（`640 -> 180 MiB`，远小于 `NVFP4 KV` 省下的 `~2.5 GiB`）。
+2. **`nvfp4 + fp8` 的 `Top-1 = 92.97% ~ 95.31%` 属于“中等可感知有损压缩”，不应包装成“近无损”**：
+   - 在 14K 深度上，三档模型的 `nvfp4 + fp8` vs `int8` 散度高度恒定（`Mean KLD = 0.0218 ~ 0.0223`、`Mean TV = 0.0505 ~ 0.0520`），相对未量化 `fp16 KV` 为 `KLD = 0.0207 ~ 0.0262 / Top-1 = 93.16% ~ 93.55%`，**大约相当于在原有权重之上再额外叠了一层 `Q8_0` 权重量化的分布偏移**（平均每 14~18 个词元有 1 个 greedy argmax 翻面）。
+   - 随着基础权重量化位宽升高（`GSQ -> IQ4 -> Q5_K_XL`），`nvfp4+fp8` 相对 `int8` 的 `ΔPPL` 单调升高（`+0.64% -> +1.01% -> +1.13%`）、`Top-1` 单调下降（`95.31% -> 94.53% -> 92.97%`），在 `UD-Q5_K_XL` 上甚至会将 `deep_14k PPL` 拉至 `3.3723`（略逊于 `UD-IQ4_XS int8` 的 `3.3375`）。
+   - 在 4-bit KV 压缩赛道中它依然表现优良：KV+索引显存压缩 **~3.5×**（32K `758.6 -> 261.5 MiB`，512K 压至 `3.1 GiB`），并让单卡 RTX 4070 在 5-bit `UD-Q5_K_XL` 上也能以 `151.1 tok/s` 稳定跑满 512K 490K 三针全中。
+3. **`FP8` 索引器与 `NVFP4 KV` 的性价比拆分（现已获得 `IQ=4` 算子级机理解释）**：
+   - 三档模型一致显示：纯 `--kv nvfp4 --qsa-idx fp32` 在 `deep_14k` 几乎无 PPL 损失（`GSQ -0.61%`、`IQ4 +0.22%`、`Q5 -0.92%`），而开启 `--qsa-idx fp8` 会稳定额外抬升 `+0.8% ~ +2.0%` PPL，在 512K 仅节省 `460 MiB` 显存（`640 -> 180 MiB`，约 205 个 Q5 槽，远小于 `NVFP4 KV` 省下的 `~2.5 GiB`）。
+   - `patch/0020` 新增的 `nvfp4_idx_fp8_host_test (IQ=4)` 揭示了根因：Qwen4 真实索引器仅有 **`IQ=4` 个头**（而非原先测试的 64 头），头间平均效应减弱 `4×`，导致 FP8 E4M3 块得分平均相对误差从 `0.513%` 放大至 **`2.057%`**，在 Top-512 稀疏边界处产生更多选块抖动。
 
 ---
 
 ## 5. 生产选型与工程后续建议
 
-1. **日常 Coding / 高精度推理（`<= 256K`）**：继续坚持现有默认 `iq4` / `gsq` / `q5` 配置（`--kv int8 --qsa-idx fp32`），不要在显存充裕的 256K 场景下长期切换为 `nvfp4 + fp8`。
-2. **512K 超长上下文（`*-512k`）**：保持默认 `--kv nvfp4 --qsa-idx fp8` 以换取最大显存槽位与 `490K 3/3` 稳定召回；若在 512K 下对精密代码/推理质量更敏感，可显式覆盖 `--qsa-idx fp32`（多花 `460 MiB` 显存将 14K `ΔPPL` 从 `+1.01%` 压回 `+0.22%`）。
+1. **日常 Coding / 高精度推理（`<= 256K`）**：继续坚持现有默认 `iq4` / `gsq` / `q5` 配置（`--kv int8 --qsa-idx fp32`），**尤其严禁在 `UD-Q5_K_XL` 256K 下开启 `nvfp4 + fp8`**（会直接抵消 5-bit 相对 4-bit 的精度优势）。
+2. **512K 超长上下文（`*-512k`）**：`gsq-512k`（490K `236.6 tok/s`, `4,950` 槽）与 `q5-512k`（490K `151.1 tok/s`, `2,236` 槽）均已通过 490K 0-OOM 与 `3/3` 全中验证，保持默认 `--kv nvfp4 --qsa-idx fp8`；若在 `q5-512k` / `iq4-512k` 下对精密代码/推理质量更敏感，可显式覆盖 `--qsa-idx fp32`（仅多花 `460 MiB` 显存即可消除 `IQ=4` FP8 索引器 `2.06%` 误差带来的 `+0.8% ~ +2.0%` 14K PPL 抬升）。
 3. **内层引擎修复待办**：建议后续在 `Basalt-Ada/src/program/serve/decode_loop.hpp:174` 将 `a = T - 1;` 修复为 `emit_a = a = T - 1;`（并向上游提交 PR），彻底修复 `ppl_t > 1` 时的重复写行缺陷。
