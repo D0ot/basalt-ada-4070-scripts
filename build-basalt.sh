@@ -288,7 +288,8 @@ BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
 if [[ "$TESTING_FLAG" == "ON" ]]; then
   BUILD_TARGETS+=(
     model_file_test conversation_cache_test conversation_store_test
-    conversation_validation_test conversation_transfer_test
+    conversation_validation_test
+    reply_rows_test conversation_transfer_test
     conversation_snapshot_test prompt_split_state_test
     nvfp4_idx_fp8_host_test
     qwen4exp_ple_io_test qwen4exp_pin_plan_test qwen4exp_kv_batch_test

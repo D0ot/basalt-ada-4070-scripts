@@ -16,11 +16,11 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs, 
 
   1. Coding Agent (UD-IQ4_XS · alias: qwen4-35b-a3b-ud-iq4_xs · shared Q8_0 Engram):
      iq4 | code               [DEFAULT] 256K int8 KV + DFlash2 Listed + Direct Q8_0 PLE (4M cache, qwen4-iq4-256k.json)
-     iq4-512k | 512k          512K unrotated nvfp4 KV + fp8 QSA indexer (3,060 MiB @ 512K) + DFlash2 Listed (qwen4-iq4-512k.json)
+     iq4-512k | 512k          512K unrotated nvfp4 KV + fp32 QSA indexer (3,510 MiB @ 512K, +0.22% 14K PPL) + DFlash2 (qwen4-iq4-512k.json)
 
   2. Technical Research & Deep Learning (UD-Q5_K_XL · alias: qwen4-35b-a3b-ud-q5_k_xl · shared Q8_0 Engram):
      q5 | research            256K int8 KV + DFlash2 Listed + Direct Q8_0 PLE (saves ~13.8-19.7 GiB RAM, qwen4-q5-256k.json)
-     q5-512k                  512K unrotated nvfp4 KV + fp8 QSA indexer + DFlash2 Listed + Direct Q8_0 PLE (qwen4-q5-512k.json)
+     q5-512k                  512K unrotated nvfp4 KV + fp32 QSA indexer (-0.92% 14K PPL) + DFlash2 + Direct Q8_0 PLE (qwen4-q5-512k.json)
 
   3. Daily Multi-Task Agent / Hermes Agent (parallel=2 · kv-pool=true · shared Q8_0 Engram):
      iq4-dual | hermes | dual 2 concurrent slots up to 256K int8 KV + lossless MTP v2 + Direct Q8_0 PLE (qwen4-iq4-dual.json)
@@ -28,11 +28,13 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs, 
 
   4. High-Residency 3.25-bpw RCO + INT8 Engram (GSQ-RCO-IQ3_XXS · alias: qwen4-35b-a3b-gsq-rco-iq3_xxs · shared Q8_0 Engram):
      gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + Direct Q8_0 PLE (7,333 VRAM slots, qwen4-gsq-256k.json)
-     gsq-512k                 512K unrotated nvfp4 KV + fp8 QSA indexer (saves 1,660 MiB vs k8v4) + DFlash2 (qwen4-gsq-512k.json)
+     gsq-512k                 512K unrotated nvfp4 KV + fp32 QSA indexer (-0.61% 14K PPL, saves 1,210 MiB vs k8v4) + DFlash2 (qwen4-gsq-512k.json)
      gsq-dual | gsq-hermes    2 concurrent slots up to 256K int8 KV + Direct Q8_0 PLE (qwen4-gsq-dual.json)
 
   5. Zero-file CLI diagnostic overlays:
-     iq4-nvfp4 | q5-nvfp4 | gsq-nvfp4               256K + `--kv nvfp4 --qsa-idx fp8` (1,530 MiB @ 256K, +1,265 slots vs int8)
+     iq4-nvfp4 | q5-nvfp4 | gsq-nvfp4               256K + `--kv nvfp4 --qsa-idx fp32` (1,755 MiB @ 256K, near-zero PPL delta)
+     iq4-nvfp4-fp8 | q5-nvfp4-fp8 | gsq-nvfp4-fp8   256K + `--kv nvfp4 --qsa-idx fp8` (1,530 MiB @ 256K, max VRAM slot density)
+     iq4-512k-fp8 | q5-512k-fp8 | gsq-512k-fp8      512K + `--kv nvfp4 --qsa-idx fp8` (3,060 MiB @ 512K, saves extra 450 MiB)
      iq4-512k-k8v4 | q5-512k-k8v4 | gsq-512k-k8v4   512K + `--kv k8v4 --qsa-idx fp32` (v14 512K baseline A/B comparison)
      iq4-ram | q5-ram | gsq-ram       256K + `--ple-io ram` (lock full 20.3 GiB Q8_0 PLE in RAM for A/B comparison)
      iq4-auto | q5-auto | gsq-auto    256K + `--ple-io auto` (lock PLE in RAM only if room stays above reserve)
@@ -149,10 +151,18 @@ case "$MODE" in
     ;;
   iq4-nvfp4|code-nvfp4)
     CFG="$CFG_DIR/qwen4-iq4-256k.json"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32)
+    ;;
+  iq4-nvfp4-fp8|code-nvfp4-fp8)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8)
     ;;
   iq4-512k|512k)
     CFG="$CFG_DIR/qwen4-iq4-512k.json"
+    ;;
+  iq4-512k-fp8|512k-fp8)
+    CFG="$CFG_DIR/qwen4-iq4-512k.json"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8)
     ;;
   iq4-512k-k8v4|512k-k8v4)
     CFG="$CFG_DIR/qwen4-iq4-512k.json"
@@ -186,6 +196,10 @@ case "$MODE" in
     ;;
   q5-nvfp4|research-nvfp4)
     CFG="$CFG_DIR/qwen4-q5-256k.json"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32)
+    ;;
+  q5-nvfp4-fp8|research-nvfp4-fp8)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8)
     ;;
   q5-lowram|q5-direct)
@@ -202,6 +216,10 @@ case "$MODE" in
     ;;
   q5-512k)
     CFG="$CFG_DIR/qwen4-q5-512k.json"
+    ;;
+  q5-512k-fp8)
+    CFG="$CFG_DIR/qwen4-q5-512k.json"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8)
     ;;
   q5-512k-k8v4)
     CFG="$CFG_DIR/qwen4-q5-512k.json"
@@ -223,6 +241,10 @@ case "$MODE" in
     ;;
   gsq-nvfp4|iq3-nvfp4)
     CFG="$CFG_DIR/qwen4-gsq-256k.json"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32)
+    ;;
+  gsq-nvfp4-fp8|iq3-nvfp4-fp8)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8)
     ;;
   gsq-lowram|gsq-direct|iq3-lowram)
@@ -239,6 +261,10 @@ case "$MODE" in
     ;;
   gsq-512k|iq3-512k)
     CFG="$CFG_DIR/qwen4-gsq-512k.json"
+    ;;
+  gsq-512k-fp8|iq3-512k-fp8)
+    CFG="$CFG_DIR/qwen4-gsq-512k.json"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8)
     ;;
   gsq-512k-k8v4|iq3-512k-k8v4)
     CFG="$CFG_DIR/qwen4-gsq-512k.json"

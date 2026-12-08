@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Self-contained, deterministic Iteration 15 (iter/v15) verification, ABBA ablation & 3-tier (GSQ / IQ4 / Q5 5-bit) suite.
 # Covers:
-#   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K, ple-io="direct"+4M cache, 512k kv="nvfp4"+qsa-idx="fp8")
-#            + 20-topic patch audit (0001..0020, 0 .tgz) + Python/C++20 offline self-tests
+#   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K, ple-io="direct"+4M cache, 512k kv="nvfp4"+qsa-idx="fp32")
+#            + 21-topic patch audit (0001..0021, 0 .tgz) + Python/C++20 offline self-tests
 #   Stage 1: 40+ host/AVX-512/MMQ/QSA/NVFP4-KV/FP8-Indexer/snapshot/sm_89 CUDA parity gates
 #            (nvfp4_idx_fp8_host_test, kv_q4_parity, qsa_scores_parity, qsa_dec_attn_parity, qsa_dec_fused_parity [nvfp4+fp8/split/rot],
 #             qsa_prompt_attn_parity, kv_stream_parity, conversation_validation_test, conversation_transfer_test,
@@ -485,9 +485,9 @@ stop_active_server() {
 # ------------------------------------------------------------------------------
 # Stage 0: Offline Config, 20-Patch Hygiene, Python Unit Tests & Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, direct+4M PLE, 512k nvfp4+fp8), 20-patch archive, and offline self-tests..."
+echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, direct+4M PLE, 512k nvfp4+fp32), 21-patch archive, and offline self-tests..."
 
-run_gate "9-config serve.config + vision=off + rd=0.0 + nvfp4/fp8 + 20-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "9-config serve.config + vision=off + rd=0.0 + nvfp4/fp32 + 21-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, pathlib, sys
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(basalt_dir))
@@ -510,7 +510,7 @@ for p in cfgs:
     assert raw_m.get("ple-row-cache") == 4194304, f"{p}: expected ple-row-cache=4194304, got {raw_m.get('ple-row-cache')!r}"
     if "-512k.json" in p:
         assert raw_m.get("kv") == "nvfp4", f"{p}: expected kv=nvfp4, got {raw_m.get('kv')!r}"
-        assert raw_m.get("qsa-idx") == "fp8", f"{p}: expected qsa-idx=fp8, got {raw_m.get('qsa-idx')!r}"
+        assert raw_m.get("qsa-idx") == "fp32", f"{p}: expected qsa-idx=fp32, got {raw_m.get('qsa-idx')!r}"
     ple_m = raw_m.get("ple-model", "")
     assert "Qwen4-35B-A3B-ngram-Q8_0.gguf" in ple_m or "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt" in ple_m, (
         f"{p}: expected shared Q8_0 ple-model, got {ple_m!r}"
@@ -519,9 +519,9 @@ for p in cfgs:
 
 patches = sorted(glob.glob(str(root / "patch" / "*.patch")))
 tgzs = glob.glob(str(root / "patch" / "*.tgz"))
-assert len(patches) == 20, f"Expected 20 orthogonal topic patches (0001..0020) in patch/, found {len(patches)}"
+assert len(patches) == 21, f"Expected 21 orthogonal topic patches (0001..0021) in patch/, found {len(patches)}"
 assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 20 orthogonal topic patches (0001..0020) verified, 0 .tgz tarballs.")
+print("OK: 21 orthogonal topic patches (0001..0021) verified, 0 .tgz tarballs.")
 PYEOF
 
 run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR:$BASALT_DIR/tools/convert" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end

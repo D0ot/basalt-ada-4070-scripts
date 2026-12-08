@@ -21,7 +21,7 @@
      - `nvfp4 + fp8` vs `int8 + fp32`（默认门禁：`NaN/Inf == 0`、`ln(PPL_cand/PPL_ref) <= 0.012`、中位 `KLD <= 0.010`、均值 `KLD <= 0.025 nats`、`p99 KLD <= 0.350`、Top-1 一致率 `>= 92%`）；
      - `nvfp4 + fp32` 与旋转 `BASALT_NVFP4_ROT=1` 消融（在真实 Qwen4 Logits 上定量验证未旋转 QAT 先验优于 Hadamard 旋转）；
      - `BASALT_DTC_MASK=0 BASALT_HC8_ATTN_Q8=0` 纯 IEEE `native_mmvq` 对照（单独锁定 `patch/0004` + `patch/0014` 非逐位算子的中位 `KLD <= 0.003`、均值 `KLD <= 0.010`、`p99 KLD <= 0.180`、Top-1 一致率 `>= 97%`）；
-     - **Stage 2H（历史根锚点直连，传入 `--ref-engine` 时启用）**：同时对比当前 `int8`（隔离审计 `patch/0001..0017`）及当前 `nvfp4+fp8`（端到端审计 `patch/0001..0020`）相对最初上游 `620095845f86`（`int8` 或未量化 `fp16` KV）的总散度。
+     - **Stage 2H（历史根锚点直连，传入 `--ref-engine` 时启用）**：同时对比当前 `int8`（隔离审计 `patch/0001..0017`）及当前 `nvfp4+fp8`（端到端审计 `patch/0001..0021`）相对最初上游 `620095845f86`（`int8` 或未量化 `fp16` KV）的总散度。
 
 3. **Stage 3 — 严格无损（`rd = 0.0`）同种子可执行 C++20 `g++` 单测与 32K/64K 多跳状态账本 A/B**：
    - 调用 `tests/eval-relaxed-drafting.py --rds 0.0` 在相同随机种子（默认 `42..46`）上对比 `<tier>`（`int8`）与 `<tier>-nvfp4`（`nvfp4+fp8`）：覆盖 8 道 `g++ -std=c++20 -O2` 实机编译与边界断言测试题、4 道长程多跳状态账本精确匹配题与 2 道 `<think>` 工具调用 JSON 结构校验题，确认中等注意力权重的推理链未被 `NVFP4` 或 `FP8` Top-512 误伤。
@@ -31,11 +31,11 @@
 
 ---
 
-## 2. 全部 20 枚自研补丁（`0001..0020`）数值等价性分类账本
+## 2. 全部 21 枚自研补丁（`0001..0021`）数值等价性分类账本
 
 | 类别 | 覆盖补丁 | 数学等价性契约 | 对应锁定门禁 |
 | :--- | :--- | :--- | :--- |
-| **I. 结构/路由/精确存储** | `0001`, `0006`, `0011`, `0016`, `0017` | 主干算术零改动；`0011` 修复 `<=512K` 误开 YaRN；`0016` 升级共享 `Q8_0` PLE（PPL `-0.9883%`）并隔离 `.bcs` 指纹；`0017` `27/27` 段 SHA-256 逐位一致 | `conversation_cache_test`, `rope_parity`, `ple_io_test`, `verify_pack.py`, Stage 1B |
+| **I. 结构/路由/精确存储** | `0001`, `0006`, `0011`, `0016`, `0017`, `0021` | 主干算术零改动；`0011` 修复 `<=512K` 误开 YaRN；`0016` 升级共享 `Q8_0` PLE（PPL `-0.9883%`）并隔离 `.bcs` 指纹；`0017` `27/27` 段 SHA-256 逐位一致；`0021` 修复 `decode_loop.hpp:174` 在 `ppl != nullptr` 下 `emit_a = a = T - 1` | `conversation_cache_test`, `rope_parity`, `ple_io_test`, `verify_pack.py`, Stage 1B |
 | **II. 投机草稿器 (`DFlash2`/`MTP`)** | `0005`, `0009`, `0012`, `0015`(双槽阈值) | `relaxed-drafting = 0.0` 严格拒绝采样下**数学上 0 比特改变输出分布**；仅需防异步流与恢复滑窗串扰 | `q6k_head_parity`, `q80_vhead_parity`, Stage 1A/1B, 线上 `acc%` 监控 |
 | **III-A. 逐位全等主干核 (`0 ULP`)** | `0002`, `0007`, `0008`, `0010`, `0013`, `0015`(预取), `0019` | 严格保留 IEEE-754 归约树或 0-ULP 寄存器变换（`0019` 与 `0018` 输出误差逐位全等） | 40 层真实权重 `dec_moe_parity` (`all bitwise equal`), `hc8_parity`, `shared_expert_parity`, `qsa_prompt_attn_parity` |
 | **III-B. 浮点重排 / FTZ 主干核** | `0003`, `0004`, `0014` | `0003` BF16 路由器与分段 GDN；`0004` Half-0 FTZ `q8_1`（仅 `<2^-126` 次正规数块有差异）；`0014` `dense_tc` Tensor Core 归约（`<1e-3` RMS 且强制 `T=1..8` 列逐位不变性） | `route_window_parity`, `dec_gdn_parity`, `dense_tc_parity`, Stage 1C & Stage 2 `int8_ieee_mmvq` 对照 |

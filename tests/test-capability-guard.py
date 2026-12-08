@@ -1208,13 +1208,13 @@ def render_guard_report(
             "| Arm (`rd=0.0`) | C++20 `g++` Compile % | C++20 `Pass@1` | C++20 `Pass@k` | Multi-Hop Ledger EM | `<tool_call>` Valid % | Mean Decode `tok/s` | Mean `dl` | `relaxed_kept` |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | ---: | ---: | :---: |",
             f"| `{meta['tier']}` (`int8 + fp32`) | {r_i8['cpp_compile_rate']*100:.1f}% | **{r_i8['cpp_pass_at_1']*100:.1f}%** | **{r_i8['cpp_pass_at_k']*100:.1f}%** | **{r_i8['ledger_em']*100:.1f}%** | **{r_i8['tool_valid_rate']*100:.1f}%** | {r_i8['mean_tps']:.1f} | {r_i8['mean_dl']:.2f} | {r_i8['relaxed_kept']} |",
-            f"| `{meta['tier']}-nvfp4` (`nvfp4 + fp8`) | {r_nv['cpp_compile_rate']*100:.1f}% | **{r_nv['cpp_pass_at_1']*100:.1f}%** | **{r_nv['cpp_pass_at_k']*100:.1f}%** | **{r_nv['ledger_em']*100:.1f}%** | **{r_nv['tool_valid_rate']*100:.1f}%** | {r_nv['mean_tps']:.1f} | {r_nv['mean_dl']:.2f} | {r_nv['relaxed_kept']} |",
+            f"| `{meta['tier']}-nvfp4` (`nvfp4 + fp32`) | {r_nv['cpp_compile_rate']*100:.1f}% | **{r_nv['cpp_pass_at_1']*100:.1f}%** | **{r_nv['cpp_pass_at_k']*100:.1f}%** | **{r_nv['ledger_em']*100:.1f}%** | **{r_nv['tool_valid_rate']*100:.1f}%** | {r_nv['mean_tps']:.1f} | {r_nv['mean_dl']:.2f} | {r_nv['relaxed_kept']} |",
         ])
 
     if stage4_rows:
         lines.extend([
             "",
-            "## 4. Stage 4 Extreme-Sparsity `512K` (`64K -> 490K`) 3-Needle & Synthesis Matrix (`nvfp4 + fp8`)",
+            "## 4. Stage 4 Extreme-Sparsity `512K` (`64K -> 490K`) 3-Needle & Synthesis Matrix (`*-512k` default `nvfp4 + fp32`)",
             "",
             "| Target Depth | Actual Prompt Tokens | Reused / Read | Live Expert Slots | Prefill (`tok/s`) | TTFT (s) | Engine Decode (`tok/s`) | `acc% / dl` | Hit% | 3-Needle | Free RAM (GiB) |",
             "| ---: | ---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: | :---: | ---: |",

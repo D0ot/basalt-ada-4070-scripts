@@ -9,7 +9,7 @@
       "kv-pool": true,
       "max-context": 524288,
       "kv": "nvfp4",
-      "qsa-idx": "fp8",
+      "qsa-idx": "fp32",
       "vision": "off",
       "drafter": "auto",
       "spec": 8,
