@@ -298,7 +298,29 @@ EXTRA_ARGS=("${MODE_OVERRIDES[@]}")
 [[ -n "${HOST:-}" ]] && EXTRA_ARGS+=(--host "$HOST")
 [[ -n "${PORT:-}" ]] && EXTRA_ARGS+=(--port "$PORT")
 
-export LD_LIBRARY_PATH="/opt/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+detect_cuda_root() {
+  if [[ -n "${CUDA_ROOT:-}" ]]; then
+    echo "$CUDA_ROOT"
+    return 0
+  fi
+  local cand nvcc_bin
+  for cand in /opt/cuda /usr/local/cuda; do
+    if [[ -d "$cand/lib64" || -x "$cand/bin/nvcc" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
+  if [[ -n "$nvcc_bin" ]]; then
+    nvcc_bin="$(readlink -f "$nvcc_bin" 2>/dev/null || echo "$nvcc_bin")"
+    dirname "$(dirname "$nvcc_bin")"
+    return 0
+  fi
+  echo "/opt/cuda"
+}
+
+CUDA_ROOT="$(detect_cuda_root)"
+export LD_LIBRARY_PATH="$CUDA_ROOT/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 TMP_CFG=""
 cleanup() {

@@ -252,10 +252,26 @@ def load_tier_paths(root_dir: Path, tier: str) -> Tuple[Path, Optional[Path], Pa
     return Path(model_str).expanduser().resolve(), ple_path, cfg_512
 
 
+def detect_cuda_lib64() -> str:
+    cuda_root = os.environ.get("CUDA_ROOT", "").strip()
+    if cuda_root:
+        return str(Path(cuda_root) / "lib64")
+    for cand in ("/opt/cuda/lib64", "/usr/local/cuda/lib64"):
+        if os.path.isdir(cand):
+            return cand
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        cand = Path(nvcc).resolve().parent.parent / "lib64"
+        if cand.is_dir():
+            return str(cand)
+    return "/opt/cuda/lib64"
+
+
 def cuda_env(extra_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = dict(os.environ)
     ld = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = f"/opt/cuda/lib64:{ld}" if ld else "/opt/cuda/lib64"
+    cuda_lib = detect_cuda_lib64()
+    env["LD_LIBRARY_PATH"] = f"{cuda_lib}:{ld}" if ld else cuda_lib
     if extra_env:
         env.update(extra_env)
     return env

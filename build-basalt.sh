@@ -31,6 +31,9 @@ Options:
   --no-activate           Keep current Basalt-Ada/bin/* untouched after archiving build-v<N>
   --allow-mismatch        Allow building even if scripts repo & Basalt-Ada branches differ
   --models "<list>"       Override BASALT_MODELS (default: "qwen4exp;inkling2")
+  --cuda-root <dir>       Override CUDA toolkit root (default: auto-detect /opt/cuda, /usr/local/cuda, or PATH nvcc)
+  --cuda-arch <arch>      Override CMAKE_CUDA_ARCHITECTURES (default: 89)
+  --gcc-version <N>       Override GCC/G++ major version (default: auto-detect highest nvcc-supported gcc-N/g++-N)
   -j, --jobs <N>          Parallel build jobs (default: nproc or 32)
   --snapshot-bin <v<N>>   Copy existing Basalt-Ada/bin/* into Basalt-Ada/build-v<N>/ without rebuilding
   --from-build <dir>      Source build dir for basalt-device during --snapshot-bin (default: build-ada)
@@ -87,6 +90,70 @@ list_builds() {
   fi
 }
 
+detect_cuda_root() {
+  if [[ -n "${CUDA_ROOT:-}" ]]; then
+    echo "$CUDA_ROOT"
+    return 0
+  fi
+  local cand nvcc_bin
+  for cand in /opt/cuda /usr/local/cuda; do
+    if [[ -x "$cand/bin/nvcc" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
+  if [[ -n "$nvcc_bin" ]]; then
+    nvcc_bin="$(readlink -f "$nvcc_bin" 2>/dev/null || echo "$nvcc_bin")"
+    dirname "$(dirname "$nvcc_bin")"
+    return 0
+  fi
+  echo "/opt/cuda"
+}
+
+cuda_max_gcc_major() {
+  local root="$1"
+  local hdr="$root/include/crt/host_config.h"
+  local max_v=""
+  if [[ -f "$hdr" ]]; then
+    max_v="$(sed -nE 's/^[[:space:]]*#[[:space:]]*if[[:space:]]+__GNUC__[[:space:]]*>[[:space:]]*([0-9]+).*/\1/p' "$hdr" | head -n 1)"
+  fi
+  echo "${max_v:-15}"
+}
+
+detect_gcc_pair() {
+  local max_v="$1"
+  local c_bin g_bin v sys_v
+  if [[ -n "${GCC_VERSION:-}" ]]; then
+    c_bin="$(command -v "gcc-$GCC_VERSION" 2>/dev/null || echo "/usr/bin/gcc-$GCC_VERSION")"
+    g_bin="$(command -v "g++-$GCC_VERSION" 2>/dev/null || echo "/usr/bin/g++-$GCC_VERSION")"
+    echo "$c_bin;$g_bin"
+    return 0
+  fi
+  if [[ -n "${CC:-}" && -n "${CXX:-}" ]]; then
+    echo "$CC;$CXX"
+    return 0
+  fi
+  for ((v = max_v; v >= 11; v--)); do
+    c_bin="$(command -v "gcc-$v" 2>/dev/null || true)"
+    g_bin="$(command -v "g++-$v" 2>/dev/null || true)"
+    if [[ -n "$c_bin" && -n "$g_bin" ]]; then
+      echo "$c_bin;$g_bin"
+      return 0
+    fi
+  done
+  c_bin="$(command -v gcc 2>/dev/null || true)"
+  g_bin="$(command -v g++ 2>/dev/null || true)"
+  if [[ -n "$c_bin" && -n "$g_bin" ]]; then
+    sys_v="$("$c_bin" -dumpversion 2>/dev/null | cut -d. -f1 || true)"
+    if [[ "$sys_v" =~ ^[0-9]+$ && "$sys_v" -le "$max_v" ]]; then
+      echo "$c_bin;$g_bin"
+      return 0
+    fi
+  fi
+  echo "/usr/bin/gcc-15;/usr/bin/g++-15"
+}
+
 VER=""
 ACTION="build"
 TESTING_MODE="${BASALT_TESTING:-ON}"
@@ -95,6 +162,9 @@ ALLOW_MISMATCH=0
 MODELS="${BASALT_MODELS:-qwen4exp;inkling2}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 32)}"
 FROM_BUILD="build-ada"
+CUDA_ROOT="${CUDA_ROOT:-}"
+CUDA_ARCH="${CUDA_ARCH:-89}"
+GCC_VERSION="${GCC_VERSION:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -138,6 +208,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --models)
       MODELS="${2:?--models requires a semicolon-separated model list}"
+      shift 2
+      ;;
+    --cuda-root)
+      CUDA_ROOT="${2:?--cuda-root requires a directory path}"
+      shift 2
+      ;;
+    --cuda-arch)
+      CUDA_ARCH="${2:?--cuda-arch requires a CUDA SM architecture (e.g. 89)}"
+      shift 2
+      ;;
+    --gcc-version)
+      GCC_VERSION="${2:?--gcc-version requires a GCC major version (e.g. 13 or 15)}"
       shift 2
       ;;
     -j|--jobs)
@@ -267,15 +349,29 @@ if [[ -d "$BIN_DIR" ]]; then
   fi
 fi
 
-echo "[build-basalt] Configuring build-$VER (Basalt-Ada=$ENGINE_BR@$ENGINE_SHA, scripts=$SCRIPTS_BR@$SCRIPTS_SHA, testing=$TESTING_FLAG)"
+CUDA_ROOT="$(detect_cuda_root)"
+CUDA_COMPILER="$CUDA_ROOT/bin/nvcc"
+if [[ ! -x "$CUDA_COMPILER" ]]; then
+  echo "ERROR: nvcc not found at $CUDA_COMPILER (set CUDA_ROOT or --cuda-root)" >&2
+  exit 1
+fi
+CUDA_MAX_GCC="$(cuda_max_gcc_major "$CUDA_ROOT")"
+IFS=';' read -r C_COMPILER CXX_COMPILER <<< "$(detect_gcc_pair "$CUDA_MAX_GCC")"
+if [[ ! -x "$C_COMPILER" || ! -x "$CXX_COMPILER" ]]; then
+  echo "ERROR: Compatible GCC/G++ not found (tried CC=$C_COMPILER, CXX=$CXX_COMPILER; CUDA at $CUDA_ROOT supports GCC <= $CUDA_MAX_GCC)." >&2
+  echo "       Set GCC_VERSION=<N> / --gcc-version <N> or CC/CXX explicitly." >&2
+  exit 1
+fi
+
+echo "[build-basalt] Configuring build-$VER (Basalt-Ada=$ENGINE_BR@$ENGINE_SHA, scripts=$SCRIPTS_BR@$SCRIPTS_SHA, testing=$TESTING_FLAG, cuda=$CUDA_ROOT, arch=$CUDA_ARCH, cxx=$CXX_COMPILER)"
 cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=89 \
-  -DCUDAToolkit_ROOT=/opt/cuda \
-  -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc \
-  -DCMAKE_C_COMPILER=/usr/bin/gcc-15 \
-  -DCMAKE_CXX_COMPILER=/usr/bin/g++-15 \
-  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-15 \
+  -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
+  -DCUDAToolkit_ROOT="$CUDA_ROOT" \
+  -DCMAKE_CUDA_COMPILER="$CUDA_COMPILER" \
+  -DCMAKE_C_COMPILER="$C_COMPILER" \
+  -DCMAKE_CXX_COMPILER="$CXX_COMPILER" \
+  -DCMAKE_CUDA_HOST_COMPILER="$CXX_COMPILER" \
   -DWERROR=OFF \
   -DBUILD_TESTING="$TESTING_FLAG" \
   "-DBASALT_MODELS=${MODELS}"
@@ -344,7 +440,7 @@ fi
 trap - ERR INT TERM
 
 if [[ -x "$BUILD_DIR/basalt-device" ]]; then
-  export LD_LIBRARY_PATH="/opt/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export LD_LIBRARY_PATH="$CUDA_ROOT/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   "$BUILD_DIR/basalt-device" --selftest
 fi
 
