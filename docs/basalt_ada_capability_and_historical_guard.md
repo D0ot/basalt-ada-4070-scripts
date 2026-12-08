@@ -18,13 +18,13 @@
      - **`mid_4k`（`pos 4096..4607`）**：跨出 `DFlash2` 2,048 局部滑窗的中程稀疏区间；
      - **`deep_14k`（`pos 14336..14847`）**：Top-512 稀疏块选择仅保留 `14.3%` 上下文块的真实高熵深层稀疏区间。
    - 统一锁定 `--kv-pool off --expert-cache` 与 `--adapt-swaps 0` 并校验所有臂加载的 VRAM 槽位数严格一致（彻底剥离显存槽位数与弹性收缩差异），同时审计（阈值按 40 层 256 专家 Top-8 离散路由噪声底校准：加入 `Median KLD` 直接锁定典型词元分布精度，同时保留 `Mean / p99 KLD` 防止尾部分布偏移）：
-     - `nvfp4 + fp8` vs `int8 + fp32`（默认门禁：`NaN/Inf == 0`、`ln(PPL_cand/PPL_ref) <= 0.012`、中位 `KLD <= 0.010`、均值 `KLD <= 0.025 nats`、`p99 KLD <= 0.350`、Top-1 一致率 `>= 92%`）；
-     - `nvfp4 + fp32` 与旋转 `BASALT_NVFP4_ROT=1` 消融（在真实 Qwen4 Logits 上定量验证未旋转 QAT 先验优于 Hadamard 旋转）；
+     - `nvfp4 + fp32`（生产 `*-512k` 默认）vs `int8 + fp32`（默认门禁：`NaN/Inf == 0`、`ln(PPL_cand/PPL_ref) <= 0.012`、中位 `KLD <= 0.010`、均值 `KLD <= 0.025 nats`、`p99 KLD <= 0.350`、Top-1 一致率 `>= 92%`）；
+     - `nvfp4 + fp8` 与旋转 `BASALT_NVFP4_ROT=1` 消融（在真实 Qwen4 Logits 上定量验证 `FP8` 索引器偏移及未旋转 QAT 先验优于 Hadamard 旋转）；
      - `BASALT_DTC_MASK=0 BASALT_HC8_ATTN_Q8=0` 纯 IEEE `native_mmvq` 对照（单独锁定 `patch/0004` + `patch/0014` 非逐位算子的中位 `KLD <= 0.003`、均值 `KLD <= 0.010`、`p99 KLD <= 0.180`、Top-1 一致率 `>= 97%`）；
-     - **Stage 2H（历史根锚点直连，传入 `--ref-engine` 时启用）**：同时对比当前 `int8`（隔离审计 `patch/0001..0017`）及当前 `nvfp4+fp8`（端到端审计 `patch/0001..0021`）相对最初上游 `620095845f86`（`int8` 或未量化 `fp16` KV）的总散度。
+     - **Stage 2H（历史根锚点直连，传入 `--ref-engine` 时启用）**：同时对比当前 `int8`（隔离审计 `patch/0001..0017`）及当前 `nvfp4+fp32` / `nvfp4+fp8`（端到端审计 `patch/0001..0021`）相对最初上游 `620095845f86`（`int8` 或未量化 `fp16` KV）的总散度。
 
 3. **Stage 3 — 严格无损（`rd = 0.0`）同种子可执行 C++20 `g++` 单测与 32K/64K 多跳状态账本 A/B**：
-   - 调用 `tests/eval-relaxed-drafting.py --rds 0.0` 在相同随机种子（默认 `42..46`）上对比 `<tier>`（`int8`）与 `<tier>-nvfp4`（`nvfp4+fp8`）：覆盖 8 道 `g++ -std=c++20 -O2` 实机编译与边界断言测试题、4 道长程多跳状态账本精确匹配题与 2 道 `<think>` 工具调用 JSON 结构校验题，确认中等注意力权重的推理链未被 `NVFP4` 或 `FP8` Top-512 误伤。
+   - 调用 `tests/eval-relaxed-drafting.py --rds 0.0` 在相同随机种子（默认 `42..46`）上对比 `<tier>`（`int8+fp32`）与 `<tier>-nvfp4`（`nvfp4+fp32`）：覆盖 8 道 `g++ -std=c++20 -O2` 实机编译与边界断言测试题、4 道长程多跳状态账本精确匹配题与 2 道 `<think>` 工具调用 JSON 结构校验题，确认中等注意力权重的推理链未被 `NVFP4` KV 误伤。
 
 4. **Stage 4 — `64K -> 192K -> 384K -> 490K` 满 512K 极限稀疏度（`0.39%` Top-512）三针与代码综合**：
    - 在 `<tier>-512k` 上利用单调前缀复用一路推进至 `501,760` 目标词元（`~490K`，在 `524,288` 上限内留出安全生成余量），要求全部深度 `3/3` 针 100% 精确命中且零溢出错误。
@@ -94,7 +94,7 @@ git -C Basalt-Ada worktree remove --force /tmp/basalt-v0-src
   --ref-model /mnt/storage/doot/models/basalt/tmp_iq4_anchor_q8ple.basalt \
   --ref-embedded-ple --ref-kv int8 --skip-stage3 --skip-stage4
 
-# 4. 跨代审计 B：对比原版 620095845f86 (未量化 fp16 KV 真值) vs iter/v15 (端到端审计 0001..0019 总信息损失)
+# 4. 跨代审计 B：对比原版 620095845f86 (未量化 fp16 KV 真值) vs iter/v15 (端到端审计 0001..0021 总信息损失)
 ./tests/test-capability-guard.py --build v15 --tier iq4 \
   --ref-engine Basalt-Ada/build-v0-upstream/basalt \
   --ref-model /mnt/storage/doot/models/basalt/tmp_iq4_anchor_q8ple.basalt \

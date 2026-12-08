@@ -4,13 +4,14 @@
 #   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K, ple-io="direct"+4M cache, 512k kv="nvfp4"+qsa-idx="fp32")
 #            + 21-topic patch audit (0001..0021, 0 .tgz) + Python/C++20 offline self-tests
 #   Stage 1: 40+ host/AVX-512/MMQ/QSA/NVFP4-KV/FP8-Indexer/snapshot/sm_89 CUDA parity gates
-#            (nvfp4_idx_fp8_host_test, kv_q4_parity, qsa_scores_parity, qsa_dec_attn_parity, qsa_dec_fused_parity [nvfp4+fp8/split/rot],
-#             qsa_prompt_attn_parity, kv_stream_parity, conversation_validation_test, conversation_transfer_test,
-#             conversation_snapshot_test, prompt_split_state_test, dense_tc_parity, shared_expert_parity, dec_moe_parity)
+#            (nvfp4_idx_fp8_host_test, reply_rows_test, kv_q4_parity, qsa_scores_parity, qsa_dec_attn_parity,
+#             qsa_dec_fused_parity [nvfp4+fp8/split/rot], qsa_prompt_attn_parity, kv_stream_parity,
+#             conversation_validation_test, conversation_transfer_test, conversation_snapshot_test,
+#             prompt_split_state_test, dense_tc_parity, shared_expert_parity, dec_moe_parity)
 #   Stage 2: Seeded basalt-bench (--seed 42, rd=0.0) across GSQ-RCO (3.25-bit), UD-IQ4_XS (4.25-bit), and UD-Q5_K_XL (5-bit)
-#            comparing patch/0016 (shared Q8_0 Direct + 4M row cache) and patch/0018 (--kv int8 vs --kv nvfp4 --qsa-idx fp8 vs fp32 vs nvfp4_rot=1)
-#   Stage 3: Live ~13.8K <think>+C++20 HTTP streaming across GSQ / IQ4 / Q5 (int8 & nvfp4+fp8) + parallel=2 dual-slot checks
-#   Stage 4: Optional --with-rd-eval and --with-longctx (64K->192K 3-needle check on gsq-512k [nvfp4+fp8] vs gsq-512k-k8v4)
+#            comparing patch/0016 (shared Q8_0 Direct + 4M row cache) and patch/0018 (--kv int8 vs --kv nvfp4 --qsa-idx fp32 vs fp8 vs nvfp4_rot=1)
+#   Stage 3: Live ~13.8K <think>+C++20 HTTP streaming across GSQ / IQ4 / Q5 (int8 & nvfp4+fp32) + parallel=2 dual-slot checks
+#   Stage 4: Optional --with-rd-eval and --with-longctx (64K->192K 3-needle check on gsq-512k [nvfp4+fp32] vs gsq-512k-k8v4)
 #   Stage 5: Synthesizes docs/basalt_ada_test_results_iteration15.md
 set -euo pipefail
 
@@ -69,12 +70,12 @@ Options:
   --with-q5                 Include 5-bit UD-Q5_K_XL across Stage 2 & Stage 3 (enabled by default)
   --no-q5                   Skip 5-bit UD-Q5_K_XL runs
   --with-rd-eval            Run Stage 4 `tests/eval-relaxed-drafting.py` (uses --quick when --quick is set)
-  --with-longctx            Run Stage 4 64K->192K long-context 3-needle check (`gsq-512k` nvfp4+fp8 vs `gsq-512k-k8v4`)
-  --quick                   Fast pass (-r 1, T=0.6 only, skips secondary PLE/rotation ablations)
+  --with-longctx            Run Stage 4 64K->192K long-context 3-needle check (`gsq-512k` nvfp4+fp32 vs `gsq-512k-k8v4`)
+  --quick                   Fast pass (-r 1, T=0.6 only, skips secondary PLE/FP8/rotation ablations)
   -r, --reps <N>            basalt-bench repetitions per run (default: 2; 1st=cold, 2nd=warm)
   --runner <WHO>            Record execution actor: manual (default) or agent
   --min-vram <MiB>          Minimum free GPU VRAM required before touching GPU (default: 11000)
-  --skip-ablation           Skip secondary PLE (`ram`/self) and NVFP4 (`qsa-idx=fp32` / `nvfp4_rot=1`) ablations
+  --skip-ablation           Skip secondary PLE (`ram`/self) and NVFP4 (`qsa-idx=fp8` / `nvfp4_rot=1`) ablations
   --skip-parity             Skip Stage 1 unit & CUDA parity gates
   --skip-bench              Skip Stage 2 basalt-bench suite
   --skip-http               Skip Stage 3 live ~13.8K HTTP + dual-slot suite
@@ -114,13 +115,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 detect_cuda_root() {
-  if [[ -n "${CUDA_ROOT:-}" ]]; then
-    echo "$CUDA_ROOT"
+  local env_root="${CUDA_ROOT:-${CUDA_HOME:-}}"
+  if [[ -n "$env_root" ]]; then
+    echo "${env_root%/}"
     return 0
   fi
-  local cand nvcc_bin
+  local arch cand nvcc_bin
+  arch="$(uname -m 2>/dev/null || echo x86_64)"
   for cand in /opt/cuda /usr/local/cuda; do
-    if [[ -d "$cand/lib64" || -x "$cand/bin/nvcc" ]]; then
+    if [[ -d "$cand/lib64" || -d "$cand/targets/${arch}-linux/lib" || -x "$cand/bin/nvcc" ]]; then
       echo "$cand"
       return 0
     fi
@@ -134,8 +137,24 @@ detect_cuda_root() {
   echo "/opt/cuda"
 }
 
+detect_cuda_libdir() {
+  local root="$1"
+  local arch cand
+  arch="$(uname -m 2>/dev/null || echo x86_64)"
+  for cand in "$root/lib64" "$root/targets/${arch}-linux/lib" "$root/lib/${arch}-linux-gnu" "$root/lib"; do
+    if [[ -d "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  echo ""
+}
+
 CUDA_ROOT="$(detect_cuda_root)"
-export LD_LIBRARY_PATH="$CUDA_ROOT/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+CUDA_LIBDIR="$(detect_cuda_libdir "$CUDA_ROOT")"
+if [[ -n "$CUDA_LIBDIR" ]]; then
+  export LD_LIBRARY_PATH="$CUDA_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 mkdir -p "$(dirname "$OUT_MD")"
 
 synthesize_report() {
@@ -157,7 +176,7 @@ if (src / "meta.json").exists():
     meta = json.loads((src / "meta.json").read_text(encoding="utf-8"))
 
 lines = [
-    "# Basalt-Ada Iteration 15 (`iter/v15`) Shared `Q8_0` Engram, Native Unrotated `NVFP4` KV + `FP8` Indexer & 3-Tier Report",
+    "# Basalt-Ada Iteration 15 (`iter/v15`) Shared `Q8_0` Engram, Native Unrotated `NVFP4` KV + `FP32/FP8` Indexer & 3-Tier Report",
     "",
     f"- **Timestamp**: `{meta.get('timestamp', 'unknown')}` · **Runner**: `{runner}` · **Seed**: `{meta.get('seed', 42)}`",
     f"- **Basalt-Ada**: `{meta.get('engine_branch', '?')}@{meta.get('engine_sha', '?')}` · **Scripts**: `{meta.get('scripts_branch', '?')}@{meta.get('scripts_sha', '?')}`",
@@ -192,7 +211,7 @@ if gates_tsv.exists():
 bench_tsv = src / "bench_list.tsv"
 if bench_tsv.exists() and bench_tsv.read_text(encoding="utf-8").strip():
     lines.extend([
-        "## 2. Stage 2 Seeded `basalt-bench` (`patch/0016` Shared `Q8_0` Direct + `patch/0018` `--kv nvfp4` / `--qsa-idx fp8` ABBA, `seed=42, rd=0.0`)",
+        "## 2. Stage 2 Seeded `basalt-bench` (`patch/0016` Shared `Q8_0` Direct + `patch/0018` `--kv nvfp4` / `--qsa-idx fp32|fp8` ABBA, `seed=42, rd=0.0`)",
         "",
         "| Run Label | VRAM Slots | Hit Rate | KV / Indexer | `pp2048` (mean / warm) | `pp16384` (mean / warm) | `tg conv` (cold / warm · acc · dl) | `tg struct` (cold / warm · acc · dl) | `tg prose` (cold / warm · acc · dl) | Draft `ms/win` |",
         "| :--- | :--- | ---: | :---: | ---: | ---: | :--- | :--- | :--- | ---: |",
@@ -294,7 +313,7 @@ if bench_tsv.exists() and bench_tsv.read_text(encoding="utf-8").strip():
 http_jl = src / "http_results.jsonl"
 if http_jl.exists() and http_jl.read_text(encoding="utf-8").strip():
     lines.extend([
-        "## 3. Stage 3 Open-Ended `~13.8K <think> + C++20` HTTP Streaming (`GSQ / IQ4 / Q5`, `int8` vs `nvfp4+fp8`)",
+        "## 3. Stage 3 Open-Ended `~13.8K <think> + C++20` HTTP Streaming (`GSQ / IQ4 / Q5`, `int8` vs `nvfp4+fp32`)",
         "",
         "| Configuration | VRAM Slots | Temp | Prompt / Out | TTFT (s) | Prefill | Engine `tok/s` | Client `tok/s` | `acc% / dl` | `ms/win` | Norm `@ dl=2.5` | Hit% | Rare ID |",
         "| :--- | :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :---: |",
@@ -358,7 +377,7 @@ if dual_jl.exists() and dual_jl.read_text(encoding="utf-8").strip():
 longctx_jl = src / "longctx_v15.jsonl"
 if longctx_jl.exists() and longctx_jl.read_text(encoding="utf-8").strip():
     lines.extend([
-        "## 5. Long-Context (`64K -> 192K`) 3-Needle Regression Check (`gsq-512k` `nvfp4+fp8` vs `gsq-512k-k8v4`)",
+        "## 5. Long-Context (`64K -> 192K`) 3-Needle Regression Check (`gsq-512k` `nvfp4+fp32` vs `gsq-512k-k8v4`)",
         "",
         "| Mode | Prompt Tokens | Reused / Read | Live Slots (`init -> live`) | Prefill (`tok/s`) | TTFT (s) | Engine Decode (`tok/s`) | `acc% / dl` | Hit% | 3-Needle | Free RAM (GiB) |",
         "| :--- | ---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: | :---: | ---: |",
@@ -594,7 +613,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   fi
   run_gate "qsa_prompt_attn_parity (fp16/int8/q4_0/nvfp4 warp Tensor-Core)" "$QSA_PROMPT_BIN" 8192 256 1
 
-  for conv_bin_name in "conversation_validation_test" "conversation_transfer_test"; do
+  for conv_bin_name in "reply_rows_test" "conversation_validation_test" "conversation_transfer_test"; do
     cbin="$(find_test_bin "$conv_bin_name")"
     if [[ -z "$cbin" ]]; then
       echo "ERROR: $conv_bin_name not found in $BUILD_DIR (rebuild with ./build-basalt.sh v15 --testing)" >&2
@@ -749,10 +768,10 @@ if [[ "$SKIP_BENCH" -eq 0 ]]; then
       run_bench "gsq_base_v14"       "GSQ-RCO (${BASELINE_VER} 基线 · int8 + 共享 Q8_0 Direct 4M)"     "$BASE_BENCH_BIN"         "$GSQ_PACK" "int8"  "int8+fp32"      "direct" "$PLE_GSQ" "4194304"
     fi
     run_bench "gsq_v15_int8"         "GSQ-RCO (v15 · int8 + 共享 Q8_0 Direct 4M)"                      "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "int8"  "int8+fp32"      "direct" "$PLE_GSQ" "4194304"
-    run_bench "gsq_v15_nvfp4_fp8"    "GSQ-RCO (v15 · 原生未旋转 nvfp4 + fp8 idx)"                      "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "nvfp4" "nvfp4+fp8"      "direct" "$PLE_GSQ" "4194304" --qsa-idx fp8
+    run_bench "gsq_v15_nvfp4_fp32"   "GSQ-RCO (v15 · 原生未旋转 nvfp4 + fp32 idx)"                     "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "nvfp4" "nvfp4+fp32"     "direct" "$PLE_GSQ" "4194304" --qsa-idx fp32
     if [[ "$SKIP_ABLATION" -eq 0 ]]; then
-      run_bench "gsq_v15_nvfp4_fp32" "GSQ-RCO (v15 消融 · 未旋转 nvfp4 + fp32 idx)"                    "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "nvfp4" "nvfp4+fp32"     "direct" "$PLE_GSQ" "4194304" --qsa-idx fp32
-      run_bench "gsq_v15_nvfp4_rot"  "GSQ-RCO (v15 消融 · 旋转 nvfp4_rot=1 + fp8 idx)"                 "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "nvfp4" "nvfp4_rot+fp8"  "direct" "$PLE_GSQ" "4194304" --qsa-idx fp8 --exp nvfp4_rot=1
+      run_bench "gsq_v15_nvfp4_fp8"  "GSQ-RCO (v15 消融 · 未旋转 nvfp4 + fp8 idx)"                     "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "nvfp4" "nvfp4+fp8"      "direct" "$PLE_GSQ" "4194304" --qsa-idx fp8
+      run_bench "gsq_v15_nvfp4_rot"  "GSQ-RCO (v15 消融 · 旋转 nvfp4_rot=1 + fp32 idx)"                "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "nvfp4" "nvfp4_rot+fp32" "direct" "$PLE_GSQ" "4194304" --qsa-idx fp32 --exp nvfp4_rot=1
     fi
   fi
 
@@ -762,7 +781,10 @@ if [[ "$SKIP_BENCH" -eq 0 ]]; then
       run_bench "iq4_base_v14"       "UD-IQ4_XS (${BASELINE_VER} 基线 · int8 + 共享 Q8_0 Direct 4M)"   "$BASE_BENCH_BIN"         "$IQ4_PACK" "int8"  "int8+fp32"      "direct" "$PLE_IQ4" "4194304"
     fi
     run_bench "iq4_v15_int8"         "UD-IQ4_XS (v15 · int8 + 共享 Q8_0 Direct 4M)"                    "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "int8"  "int8+fp32"      "direct" "$PLE_IQ4" "4194304"
-    run_bench "iq4_v15_nvfp4_fp8"    "UD-IQ4_XS (v15 · 原生未旋转 nvfp4 + fp8 idx + 共享 Q8_0)"        "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "nvfp4" "nvfp4+fp8"      "direct" "$PLE_IQ4" "4194304" --qsa-idx fp8
+    run_bench "iq4_v15_nvfp4_fp32"   "UD-IQ4_XS (v15 · 原生未旋转 nvfp4 + fp32 idx + 共享 Q8_0)"       "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "nvfp4" "nvfp4+fp32"     "direct" "$PLE_IQ4" "4194304" --qsa-idx fp32
+    if [[ "$SKIP_ABLATION" -eq 0 ]]; then
+      run_bench "iq4_v15_nvfp4_fp8"  "UD-IQ4_XS (v15 消融 · 未旋转 nvfp4 + fp8 idx + 共享 Q8_0)"       "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "nvfp4" "nvfp4+fp8"      "direct" "$PLE_IQ4" "4194304" --qsa-idx fp8
+    fi
   fi
 
   if [[ "$WITH_Q5" -eq 1 && -f "$Q5_PACK" ]]; then
@@ -771,7 +793,10 @@ if [[ "$SKIP_BENCH" -eq 0 ]]; then
       run_bench "q5_base_v14"        "UD-Q5_K_XL 5-bit (${BASELINE_VER} 基线 · int8 + 共享 Q8_0)"      "$BASE_BENCH_BIN"         "$Q5_PACK"  "int8"  "int8+fp32"      "direct" "$PLE_Q5"  "4194304"
     fi
     run_bench "q5_v15_int8"          "UD-Q5_K_XL 5-bit (v15 · int8 + 共享 Q8_0 Direct 4M)"             "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "int8"  "int8+fp32"      "direct" "$PLE_Q5"  "4194304"
-    run_bench "q5_v15_nvfp4_fp8"     "UD-Q5_K_XL 5-bit (v15 · 原生未旋转 nvfp4 + fp8 idx + 共享 Q8_0)" "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "nvfp4" "nvfp4+fp8"      "direct" "$PLE_Q5"  "4194304" --qsa-idx fp8
+    run_bench "q5_v15_nvfp4_fp32"    "UD-Q5_K_XL 5-bit (v15 · 原生未旋转 nvfp4 + fp32 idx + 共享 Q8_0)" "$BUILD_DIR/basalt-bench" "$Q5_PACK" "nvfp4" "nvfp4+fp32"     "direct" "$PLE_Q5"  "4194304" --qsa-idx fp32
+    if [[ "$SKIP_ABLATION" -eq 0 ]]; then
+      run_bench "q5_v15_nvfp4_fp8"   "UD-Q5_K_XL 5-bit (v15 消融 · 未旋转 nvfp4 + fp8 idx + 共享 Q8_0)" "$BUILD_DIR/basalt-bench" "$Q5_PACK" "nvfp4" "nvfp4+fp8"      "direct" "$PLE_Q5"  "4194304" --qsa-idx fp8
+    fi
   fi
 fi
 
@@ -1173,19 +1198,19 @@ PYEOF
 if [[ "$SKIP_HTTP" -eq 0 ]]; then
   if [[ -f "$GSQ_PACK" ]]; then
     run_http_mode "v15" "gsq"       "GSQ-RCO (v15 · 256K int8 + Direct 4M)"              "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
-    run_http_mode "v15" "gsq-nvfp4" "GSQ-RCO (v15 · 256K nvfp4+fp8 + Direct 4M)"         "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
-    run_http_mode "v15" "gsq-512k"  "GSQ-RCO (v15 · 512K nvfp4+fp8 + Direct 4M)"         "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
+    run_http_mode "v15" "gsq-nvfp4" "GSQ-RCO (v15 · 256K nvfp4+fp32 + Direct 4M)"        "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
+    run_http_mode "v15" "gsq-512k"  "GSQ-RCO (v15 · 512K nvfp4+fp32 + Direct 4M)"        "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
   fi
 
   if [[ -f "$IQ4_PACK" ]]; then
     run_http_mode "v15" "iq4"       "UD-IQ4_XS (v15 · 256K int8 + 共享 Q8_0 Direct)"     "qwen4-35b-a3b-ud-iq4_xs"       "$IQ4_PACK"
-    run_http_mode "v15" "iq4-nvfp4" "UD-IQ4_XS (v15 · 256K nvfp4+fp8 + 共享 Q8_0 Direct)" "qwen4-35b-a3b-ud-iq4_xs"      "$IQ4_PACK"
-    run_http_mode "v15" "iq4-512k"  "UD-IQ4_XS (v15 · 512K nvfp4+fp8 + 共享 Q8_0 Direct)" "qwen4-35b-a3b-ud-iq4_xs"      "$IQ4_PACK"
+    run_http_mode "v15" "iq4-nvfp4" "UD-IQ4_XS (v15 · 256K nvfp4+fp32 + 共享 Q8_0 Direct)" "qwen4-35b-a3b-ud-iq4_xs"     "$IQ4_PACK"
+    run_http_mode "v15" "iq4-512k"  "UD-IQ4_XS (v15 · 512K nvfp4+fp32 + 共享 Q8_0 Direct)" "qwen4-35b-a3b-ud-iq4_xs"     "$IQ4_PACK"
   fi
 
   if [[ "$WITH_Q5" -eq 1 && -f "$Q5_PACK" ]]; then
     run_http_mode "v15" "q5"        "UD-Q5_K_XL 5-bit (v15 · 256K int8 + 共享 Q8_0)"     "qwen4-35b-a3b-ud-q5_k_xl"      "$Q5_PACK"
-    run_http_mode "v15" "q5-nvfp4"  "UD-Q5_K_XL 5-bit (v15 · 256K nvfp4+fp8 + 共享 Q8_0)" "qwen4-35b-a3b-ud-q5_k_xl"     "$Q5_PACK"
+    run_http_mode "v15" "q5-nvfp4"  "UD-Q5_K_XL 5-bit (v15 · 256K nvfp4+fp32 + 共享 Q8_0)" "qwen4-35b-a3b-ud-q5_k_xl"    "$Q5_PACK"
   fi
 
   if [[ "$TEST_DUAL" -eq 1 ]]; then

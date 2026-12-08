@@ -299,13 +299,15 @@ EXTRA_ARGS=("${MODE_OVERRIDES[@]}")
 [[ -n "${PORT:-}" ]] && EXTRA_ARGS+=(--port "$PORT")
 
 detect_cuda_root() {
-  if [[ -n "${CUDA_ROOT:-}" ]]; then
-    echo "$CUDA_ROOT"
+  local env_root="${CUDA_ROOT:-${CUDA_HOME:-}}"
+  if [[ -n "$env_root" ]]; then
+    echo "${env_root%/}"
     return 0
   fi
-  local cand nvcc_bin
+  local arch cand nvcc_bin
+  arch="$(uname -m 2>/dev/null || echo x86_64)"
   for cand in /opt/cuda /usr/local/cuda; do
-    if [[ -d "$cand/lib64" || -x "$cand/bin/nvcc" ]]; then
+    if [[ -d "$cand/lib64" || -d "$cand/targets/${arch}-linux/lib" || -x "$cand/bin/nvcc" ]]; then
       echo "$cand"
       return 0
     fi
@@ -319,8 +321,24 @@ detect_cuda_root() {
   echo "/opt/cuda"
 }
 
+detect_cuda_libdir() {
+  local root="$1"
+  local arch cand
+  arch="$(uname -m 2>/dev/null || echo x86_64)"
+  for cand in "$root/lib64" "$root/targets/${arch}-linux/lib" "$root/lib/${arch}-linux-gnu" "$root/lib"; do
+    if [[ -d "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  echo ""
+}
+
 CUDA_ROOT="$(detect_cuda_root)"
-export LD_LIBRARY_PATH="$CUDA_ROOT/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+CUDA_LIBDIR="$(detect_cuda_libdir "$CUDA_ROOT")"
+if [[ -n "$CUDA_LIBDIR" ]]; then
+  export LD_LIBRARY_PATH="$CUDA_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 
 TMP_CFG=""
 cleanup() {

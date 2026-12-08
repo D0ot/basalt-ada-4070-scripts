@@ -21,19 +21,19 @@ Four orthogonal capability defense stages:
             (1C) [When --ref-engine is passed] Basalt-Ada/tools/greedy_identity.py comparing REF_ENGINE
                  (e.g. pristine upstream 620095845f86) vs current ENGINE at pinned --expert-cache.
   Stage 2 - Pinned-Slot Full-Vocabulary Teacher-Forced PPL & Exact KL-Divergence Matrix (`score_top=0`):
-            Uses basalt --serve --ppl-out with `score=<pos> score_top=0 ppl_t=8` over the 16.6K
-            evaluation stream (data/bench/prefill.ids) with pinned --expert-cache and --adapt-swaps 0
+            Uses basalt --serve --ppl-out with `score=<pos> score_top=0 ppl_t=1` over the non-repeating
+            evaluation stream (prefill.ids[:5418] + tokenized docs) with pinned --expert-cache and --adapt-swaps 0
             across Band A (pos 4096..4607) and Band B (pos 14336..14847, deep sparse Top-512 QSA).
             Audits:
               * [When --ref-engine is passed] Pristine REF_ENGINE (int8 or fp16) vs current int8+fp32
-                (isolating patches 0001..0017!) AND vs current nvfp4+fp8 (cumulative 0001..0019 drift!)
-              * nvfp4 + fp8 vs int8 + fp32 (exact full-vocab Forward/Reverse KLD, TV, delta-PPL, Top-1%)
-              * nvfp4 + fp32 & rotated nvfp4_rot=1 ablations (verifying unrotated QAT prior on real logits)
+                (isolating patches 0001..0017!) AND vs current nvfp4+fp32 / nvfp4+fp8 (cumulative 0001..0021 drift!)
+              * nvfp4 + fp32 (production 512K default) vs int8 + fp32 (exact full-vocab Forward/Reverse KLD, TV, delta-PPL, Top-1%)
+              * nvfp4 + fp8 & rotated nvfp4_rot=1 ablations (verifying unrotated QAT prior & FP8 indexer drift on real logits)
               * IEEE native_mmvq (BASALT_DTC_MASK=0 BASALT_HC8_ATTN_Q8=0) vs default dense_tc + FTZ q8_1
               * Optional external independent llama.cpp .kld base via tools/ppl_gate.py (--kld-base)
   Stage 3 - Executable C++20 Unit-Test + 32K/64K Multi-Hop State-Ledger + <tool_call> Same-Seed A/B:
             Runs tests/eval-relaxed-drafting.py at strict lossless --rds 0.0 across identical seeds on
-            <tier> (int8+fp32) vs <tier>-nvfp4 (nvfp4+fp8), compiling generated C++20 with g++ -std=c++20 -O2.
+            <tier> (int8+fp32) vs <tier>-nvfp4 (nvfp4+fp32), compiling generated C++20 with g++ -std=c++20 -O2.
   Stage 4 - 64K -> 192K -> 384K -> 490K Full-512K Extreme-Sparsity (0.39% Top-512) 3-Needle & Synthesis:
             Runs tests/bench-longctx.py on <tier>-512k up to ~501K tokens, requiring 3/3 exact sentinels
             at every depth step with zero context overflow or OOM.
@@ -252,26 +252,38 @@ def load_tier_paths(root_dir: Path, tier: str) -> Tuple[Path, Optional[Path], Pa
     return Path(model_str).expanduser().resolve(), ple_path, cfg_512
 
 
-def detect_cuda_lib64() -> str:
-    cuda_root = os.environ.get("CUDA_ROOT", "").strip()
-    if cuda_root:
-        return str(Path(cuda_root) / "lib64")
-    for cand in ("/opt/cuda/lib64", "/usr/local/cuda/lib64"):
-        if os.path.isdir(cand):
-            return cand
-    nvcc = shutil.which("nvcc")
-    if nvcc:
-        cand = Path(nvcc).resolve().parent.parent / "lib64"
+def _cuda_libdir_from_root(root: Path) -> str:
+    arch = os.uname().machine if hasattr(os, "uname") else "x86_64"
+    for rel in ("lib64", f"targets/{arch}-linux/lib", f"lib/{arch}-linux-gnu", "lib"):
+        cand = root / rel
         if cand.is_dir():
             return str(cand)
-    return "/opt/cuda/lib64"
+    return ""
+
+
+def detect_cuda_lib64() -> str:
+    cuda_root = os.environ.get("CUDA_ROOT", "").strip() or os.environ.get("CUDA_HOME", "").strip()
+    if cuda_root:
+        found = _cuda_libdir_from_root(Path(cuda_root))
+        return found or str(Path(cuda_root) / "lib64")
+    for root_str in ("/opt/cuda", "/usr/local/cuda"):
+        found = _cuda_libdir_from_root(Path(root_str))
+        if found:
+            return found
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        found = _cuda_libdir_from_root(Path(nvcc).resolve().parent.parent)
+        if found:
+            return found
+    return ""
 
 
 def cuda_env(extra_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = dict(os.environ)
     ld = env.get("LD_LIBRARY_PATH", "")
     cuda_lib = detect_cuda_lib64()
-    env["LD_LIBRARY_PATH"] = f"{cuda_lib}:{ld}" if ld else cuda_lib
+    if cuda_lib:
+        env["LD_LIBRARY_PATH"] = f"{cuda_lib}:{ld}" if ld else cuda_lib
     if extra_env:
         env.update(extra_env)
     return env
@@ -922,7 +934,7 @@ def run_stage1_invariance(
 
 
 def evaluate_stage3_ab_pair(ref_row: Dict[str, Any], cand_row: Dict[str, Any]) -> Tuple[bool, str]:
-    """Deterministic regression check between lossless rd=0.0 int8 baseline and nvfp4+fp8 candidate."""
+    """Deterministic regression check between lossless rd=0.0 int8 baseline and nvfp4+fp32 candidate."""
     reasons: List[str] = []
     if int(ref_row.get("relaxed_kept", 0)) != 0 or int(cand_row.get("relaxed_kept", 0)) != 0:
         reasons.append(f"relaxed_kept!=0 ({ref_row.get('relaxed_kept')}/{cand_row.get('relaxed_kept')})")
@@ -970,7 +982,7 @@ def run_stage3_executable_ab(
     t0 = time.monotonic()
     eval_script = root_dir / "tests" / "eval-relaxed-drafting.py"
     arm_records: Dict[str, Any] = {}
-    for arm_key, mode in (("int8", tier), ("nvfp4_fp8", f"{tier}-nvfp4")):
+    for arm_key, mode in (("int8", tier), ("nvfp4_fp32", f"{tier}-nvfp4")):
         out_json = work_dir / f"stage3_{mode}.json"
         out_md = work_dir / f"stage3_{mode}.md"
         cmd = [
@@ -1002,7 +1014,7 @@ def run_stage3_executable_ab(
         arm_records[arm_key] = json.loads(out_json.read_text(encoding="utf-8"))
 
     ref_row = arm_records["int8"]["thresholds"][0]
-    cand_row = arm_records["nvfp4_fp8"]["thresholds"][0]
+    cand_row = arm_records["nvfp4_fp32"]["thresholds"][0]
     ok, detail = evaluate_stage3_ab_pair(ref_row, cand_row)
     return (
         GateVerdict(
@@ -1213,9 +1225,11 @@ def render_guard_report(
             "```",
         ])
 
-    if "int8" in stage3_data and "nvfp4_fp8" in stage3_data:
+    nv_s3_key = "nvfp4_fp32" if "nvfp4_fp32" in stage3_data else ("nvfp4_fp8" if "nvfp4_fp8" in stage3_data else "")
+    if "int8" in stage3_data and nv_s3_key:
         r_i8 = stage3_data["int8"]["thresholds"][0]
-        r_nv = stage3_data["nvfp4_fp8"]["thresholds"][0]
+        r_nv = stage3_data[nv_s3_key]["thresholds"][0]
+        nv_s3_desc = "nvfp4 + fp32" if nv_s3_key == "nvfp4_fp32" else "nvfp4 + fp8"
         k_seeds = len(stage3_data["int8"]["seeds"])
         lines.extend([
             "",
@@ -1224,7 +1238,7 @@ def render_guard_report(
             "| Arm (`rd=0.0`) | C++20 `g++` Compile % | C++20 `Pass@1` | C++20 `Pass@k` | Multi-Hop Ledger EM | `<tool_call>` Valid % | Mean Decode `tok/s` | Mean `dl` | `relaxed_kept` |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | ---: | ---: | :---: |",
             f"| `{meta['tier']}` (`int8 + fp32`) | {r_i8['cpp_compile_rate']*100:.1f}% | **{r_i8['cpp_pass_at_1']*100:.1f}%** | **{r_i8['cpp_pass_at_k']*100:.1f}%** | **{r_i8['ledger_em']*100:.1f}%** | **{r_i8['tool_valid_rate']*100:.1f}%** | {r_i8['mean_tps']:.1f} | {r_i8['mean_dl']:.2f} | {r_i8['relaxed_kept']} |",
-            f"| `{meta['tier']}-nvfp4` (`nvfp4 + fp32`) | {r_nv['cpp_compile_rate']*100:.1f}% | **{r_nv['cpp_pass_at_1']*100:.1f}%** | **{r_nv['cpp_pass_at_k']*100:.1f}%** | **{r_nv['ledger_em']*100:.1f}%** | **{r_nv['tool_valid_rate']*100:.1f}%** | {r_nv['mean_tps']:.1f} | {r_nv['mean_dl']:.2f} | {r_nv['relaxed_kept']} |",
+            f"| `{meta['tier']}-nvfp4` (`{nv_s3_desc}`) | {r_nv['cpp_compile_rate']*100:.1f}% | **{r_nv['cpp_pass_at_1']*100:.1f}%** | **{r_nv['cpp_pass_at_k']*100:.1f}%** | **{r_nv['ledger_em']*100:.1f}%** | **{r_nv['tool_valid_rate']*100:.1f}%** | {r_nv['mean_tps']:.1f} | {r_nv['mean_dl']:.2f} | {r_nv['relaxed_kept']} |",
         ])
 
     if stage4_rows:
@@ -1372,7 +1386,7 @@ def main() -> int:
     ap.add_argument("--quick", action="store_true", help="Fast ~12-min mode (256 score rows, 2 seeds / 4 C++ tasks, 64K->384K->490K).")
     ap.add_argument("--skip-stage1", action="store_true", help="Skip Stage 1 batch/spec/.bcs/greedy invariance checks.")
     ap.add_argument("--skip-stage2", action="store_true", help="Skip Stage 2 full-vocab PPL/KLD differential checks.")
-    ap.add_argument("--skip-ablations", action="store_true", help="In Stage 2, skip nvfp4_fp32/rot/mmvq diagnostic arms.")
+    ap.add_argument("--skip-ablations", action="store_true", help="In Stage 2, skip nvfp4_fp8/rot/mmvq diagnostic arms.")
     ap.add_argument("--skip-stage3", action="store_true", help="Skip Stage 3 C++20 g++ & multi-hop ledger A/B suite.")
     ap.add_argument("--skip-stage4", action="store_true", help="Skip Stage 4 384K/490K extreme-sparsity 512K 3-needle suite.")
     ap.add_argument("--max-ln-ppl-ratio", type=float, default=0.012, help="Stage 2 max ln(PPL_nvfp4 / PPL_ref) (default: 0.012).")
@@ -1515,8 +1529,8 @@ def main() -> int:
             arms: List[Tuple[str, List[str], Optional[Dict[str, str]], float, float, float, float, float]] = [
                 ("int8_fp32", ["--kv", "int8", "--qsa-idx", "fp32"], None, 0.010, 0.001, 0.010, 0.180, 97.0),
                 (
-                    "nvfp4_fp8",
-                    ["--kv", "nvfp4", "--qsa-idx", "fp8"],
+                    "nvfp4_fp32",
+                    ["--kv", "nvfp4", "--qsa-idx", "fp32"],
                     None,
                     args.max_ln_ppl_ratio,
                     args.max_median_kld,
@@ -1528,8 +1542,8 @@ def main() -> int:
             if not args.skip_ablations:
                 arms.extend([
                     (
-                        "nvfp4_fp32",
-                        ["--kv", "nvfp4", "--qsa-idx", "fp32"],
+                        "nvfp4_fp8",
+                        ["--kv", "nvfp4", "--qsa-idx", "fp8"],
                         None,
                         args.max_ln_ppl_ratio,
                         args.max_median_kld,
@@ -1584,8 +1598,8 @@ def main() -> int:
                     f"Lower --pinned-slots so all arms load identical VRAM expert sets."
                 )
 
-            # 2A: If historical anchor was provided, audit candidate int8_ieee_mmvq, int8_fp32 (patches 0001..0017)
-            # AND candidate nvfp4_fp8 (patches 0001..0019) directly against the historical anchor!
+            # 2A: If historical anchor was provided, audit candidate int8_ieee_mmvq, int8_fp32 (patches 0001..0017),
+            # production default nvfp4_fp32, and (when enabled) nvfp4_fp8 (patches 0001..0021) directly against the historical anchor!
             if hist_ref_tag:
                 hist_bins = arm_bins[hist_ref_tag]
                 hist_checks = [
@@ -1597,8 +1611,12 @@ def main() -> int:
                         0.180 if args.ref_kv == "int8" else 0.250,
                         97.0 if args.ref_kv == "int8" else 95.0,
                     ),
-                    ("nvfp4_fp8", args.max_ln_ppl_ratio, args.max_median_kld, args.max_mean_kld, args.max_p99_kld, args.min_top1_agree),
+                    ("nvfp4_fp32", args.max_ln_ppl_ratio, args.max_median_kld, args.max_mean_kld, args.max_p99_kld, args.min_top1_agree),
                 ]
+                if "nvfp4_fp8" in arm_bins:
+                    hist_checks.append(
+                        ("nvfp4_fp8", args.max_ln_ppl_ratio, args.max_median_kld, args.max_mean_kld, args.max_p99_kld, args.min_top1_agree)
+                    )
                 if "int8_ieee_mmvq" in arm_bins:
                     hist_checks.insert(
                         0,
@@ -1684,7 +1702,7 @@ def main() -> int:
 
             nv_summary = "; ".join(
                 f"{b.band_label}: PPL {b.ppl_ref:.4f}->{b.ppl_arm:.4f} (KLD={b.kld_fwd_mean:.5f}, top1={b.top1_agree_pct:.1f}%)"
-                for b in intra_diffs if b.arm == "nvfp4_fp8"
+                for b in intra_diffs if b.arm == "nvfp4_fp32"
             )
             verdicts.append(GateVerdict(
                 stage="Stage 2",
@@ -1721,7 +1739,7 @@ def main() -> int:
                 "--model", str(model_path), "--architecture", "qwen4exp",
                 "--engine-bin", str(engine_bin), "--base", str(kld_path),
                 "--out", str(out_nv), "--chunks", chunks_n, "--t", "4",
-                "--expert-cache", str(pinned_slots), "--kv", "nvfp4", "--qsa-idx", "fp8", *ple_cli,
+                "--expert-cache", str(pinned_slots), "--kv", "nvfp4", "--qsa-idx", "fp32", *ple_cli,
             ], env=cuda_env()).returncode
             diff_res = subprocess.run([
                 py_bin, str(basalt_dir / "tools" / "ppl_gate.py"),

@@ -31,7 +31,7 @@ Options:
   --no-activate           Keep current Basalt-Ada/bin/* untouched after archiving build-v<N>
   --allow-mismatch        Allow building even if scripts repo & Basalt-Ada branches differ
   --models "<list>"       Override BASALT_MODELS (default: "qwen4exp;inkling2")
-  --cuda-root <dir>       Override CUDA toolkit root (default: auto-detect /opt/cuda, /usr/local/cuda, or PATH nvcc)
+  --cuda-root <dir>       Override CUDA toolkit root (default: CUDA_ROOT/CUDA_HOME, /opt/cuda, /usr/local/cuda, or PATH nvcc)
   --cuda-arch <arch>      Override CMAKE_CUDA_ARCHITECTURES (default: 89)
   --gcc-version <N>       Override GCC/G++ major version (default: auto-detect highest nvcc-supported gcc-N/g++-N)
   -j, --jobs <N>          Parallel build jobs (default: nproc or 32)
@@ -91,8 +91,9 @@ list_builds() {
 }
 
 detect_cuda_root() {
-  if [[ -n "${CUDA_ROOT:-}" ]]; then
-    echo "$CUDA_ROOT"
+  local env_root="${CUDA_ROOT:-${CUDA_HOME:-}}"
+  if [[ -n "$env_root" ]]; then
+    echo "${env_root%/}"
     return 0
   fi
   local cand nvcc_bin
@@ -111,11 +112,30 @@ detect_cuda_root() {
   echo "/opt/cuda"
 }
 
+detect_cuda_libdir() {
+  local root="$1"
+  local arch cand
+  arch="$(uname -m 2>/dev/null || echo x86_64)"
+  for cand in "$root/lib64" "$root/targets/${arch}-linux/lib" "$root/lib/${arch}-linux-gnu" "$root/lib"; do
+    if [[ -d "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  echo ""
+}
+
 cuda_max_gcc_major() {
   local root="$1"
-  local hdr="$root/include/crt/host_config.h"
-  local max_v=""
-  if [[ -f "$hdr" ]]; then
+  local arch hdr="" cand max_v=""
+  arch="$(uname -m 2>/dev/null || echo x86_64)"
+  for cand in "$root/include/crt/host_config.h" "$root/targets/${arch}-linux/include/crt/host_config.h"; do
+    if [[ -f "$cand" ]]; then
+      hdr="$cand"
+      break
+    fi
+  done
+  if [[ -n "$hdr" ]]; then
     max_v="$(sed -nE 's/^[[:space:]]*#[[:space:]]*if[[:space:]]+__GNUC__[[:space:]]*>[[:space:]]*([0-9]+).*/\1/p' "$hdr" | head -n 1)"
   fi
   echo "${max_v:-15}"
@@ -151,7 +171,7 @@ detect_gcc_pair() {
       return 0
     fi
   fi
-  echo "/usr/bin/gcc-15;/usr/bin/g++-15"
+  echo "/usr/bin/gcc-${max_v};/usr/bin/g++-${max_v}"
 }
 
 VER=""
@@ -419,6 +439,9 @@ engine_commit=$ENGINE_SHA
 scripts_branch=$SCRIPTS_BR
 scripts_commit=$SCRIPTS_SHA
 build_testing=$TESTING_FLAG
+cuda_root=$CUDA_ROOT
+cuda_arch=$CUDA_ARCH
+cxx_compiler=$CXX_COMPILER
 timestamp=$(date -Is)
 EOF
 
@@ -440,7 +463,10 @@ fi
 trap - ERR INT TERM
 
 if [[ -x "$BUILD_DIR/basalt-device" ]]; then
-  export LD_LIBRARY_PATH="$CUDA_ROOT/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  CUDA_LIBDIR="$(detect_cuda_libdir "$CUDA_ROOT")"
+  if [[ -n "$CUDA_LIBDIR" ]]; then
+    export LD_LIBRARY_PATH="$CUDA_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
   "$BUILD_DIR/basalt-device" --selftest
 fi
 
