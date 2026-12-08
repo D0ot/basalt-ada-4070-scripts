@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASALT_DIR="$ROOT/Basalt-Ada"
 BIN_DIR="$BASALT_DIR/bin"
-DEFAULT_BUILD_DIR="Basalt-Ada/build-v12"
+DEFAULT_BUILD_DIR="Basalt-Ada/build-v13"
 SHIPPED_EXES=(basalt basalt-bench basalt-probe basalt-vision)
 
 usage() {
@@ -18,16 +18,16 @@ Usage:
 Builds Basalt-Ada into an isolated versioned CMake directory (Basalt-Ada/build-v<N>)
 WITHOUT modifying Basalt-Ada's CMake files. After linking, shipped executables
 (basalt, basalt-bench, basalt-probe, basalt-vision) are archived directly inside
-Basalt-Ada/build-v<N>/ alongside basalt-device so multiple iterations can be
-benchmarked side-by-side at any time:
+Basalt-Ada/build-v<N>/ alongside basalt-device and Qwen4 unit/CUDA parity test
+binaries so multiple iterations can be verified and benchmarked side-by-side:
   - Basalt-Ada/build-v<N>/basalt        (install_root() still resolves to Basalt-Ada/)
   - Basalt-Ada/build-v<N>/basalt-bench  (default_engine() auto-picks sibling basalt)
   - Basalt-Ada/build-v<N>/basalt-probe  (default_engine() auto-picks sibling basalt)
   - Basalt-Ada/build-v<N>/basalt-vision (modelfile.py auto-picks sibling basalt-vision)
 
 Options:
-  --testing               Configure with -DBUILD_TESTING=ON (builds parity & unit tests)
-  --no-testing            Configure with -DBUILD_TESTING=OFF (default unless cached ON)
+  --testing               Configure with -DBUILD_TESTING=ON (default: ON; builds all parity & unit tests)
+  --no-testing            Configure with -DBUILD_TESTING=OFF (fast engine-only build)
   --no-activate           Keep current Basalt-Ada/bin/* untouched after archiving build-v<N>
   --allow-mismatch        Allow building even if scripts repo & Basalt-Ada branches differ
   --models "<list>"       Override BASALT_MODELS (default: "qwen4exp;inkling2")
@@ -89,7 +89,7 @@ list_builds() {
 
 VER=""
 ACTION="build"
-TESTING_MODE="auto"
+TESTING_MODE="${BASALT_TESTING:-ON}"
 ACTIVATE=1
 ALLOW_MISMATCH=0
 MODELS="${BASALT_MODELS:-qwen4exp;inkling2}"
@@ -108,7 +108,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --use)
       ACTION="use"
-      VER="$(normalize_ver "${2:?--use requires a version like v11 or v12}")"
+      VER="$(normalize_ver "${2:?--use requires a version like v13 or v14}")"
       shift 2
       ;;
     --snapshot-bin)
@@ -218,7 +218,7 @@ if [[ -z "$VER" ]]; then
   if [[ -n "$ENGINE_VER" ]]; then
     VER="$ENGINE_VER"
   else
-    echo "ERROR: Basalt-Ada is on '$ENGINE_BR' (not iter/v<N>); pass explicit version (e.g. ./build-basalt.sh v12)" >&2
+    echo "ERROR: Basalt-Ada is on '$ENGINE_BR' (not iter/v<N>); pass explicit version (e.g. ./build-basalt.sh v13)" >&2
     exit 2
   fi
 fi
@@ -237,14 +237,10 @@ if [[ "$ALLOW_MISMATCH" -eq 0 ]]; then
 fi
 
 BUILD_DIR="$BASALT_DIR/build-$VER"
-if [[ "$TESTING_MODE" == "auto" ]]; then
-  if [[ -f "$BUILD_DIR/CMakeCache.txt" ]] && grep -q "^BUILD_TESTING:BOOL=ON" "$BUILD_DIR/CMakeCache.txt"; then
-    TESTING_FLAG="ON"
-  else
-    TESTING_FLAG="OFF"
-  fi
+if [[ "$TESTING_MODE" == "OFF" || "$TESTING_MODE" == "0" ]]; then
+  TESTING_FLAG="OFF"
 else
-  TESTING_FLAG="$TESTING_MODE"
+  TESTING_FLAG="ON"
 fi
 
 BACKUP_DIR=""
@@ -286,18 +282,21 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
 
 # When BUILD_TESTING=ON, upstream CMakeLists.txt omits model_qwen4exp_engine on two 2560-dim-only
 # prefill_fused_*_test targets under Linux GNU ld (unresolved active_geometry()). Build shipped
-# binaries + Qwen4-35B-A3B's unit, MMQ prefill, and CUDA decode parity suite explicitly.
+# binaries + Qwen4-35B-A3B's complete unit, PLE/Direct-IO, MMQ prefill, and CUDA decode parity suite explicitly.
 BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
 if [[ "$TESTING_FLAG" == "ON" ]]; then
   BUILD_TARGETS+=(
-    conversation_cache_test qwen4exp_ple_io_test qwen4exp_pin_plan_test
+    model_file_test conversation_cache_test conversation_store_test
+    qwen4exp_ple_io_test qwen4exp_pin_plan_test qwen4exp_kv_batch_test
     grammar_guard_test iq1_avx2_test iq_avx512_test
     draft_policy_test platform_system_test tokenizer_test
+    ple_reader_test ple_q5_1_parity ple_bf16_parity
     prefill_mmq_kq_test prefill_mmq_iq1s_test
-    qsa_parity qsa_scores_parity kv_q8_parity kv_hybrid_parity
-    gdn_seg_split_parity dense_ops_parity
+    qsa_parity qsa_scores_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
+    gdn_seg_split_parity dense_ops_parity dense_tc_parity shared_expert_parity
+    hc_fused_parity mid_chain_parity
     route_window_parity dec_gdn_parity hc8_parity q6k_head_parity q80_vhead_parity
-    native_grouped_parity qsa_dec_attn_parity ple_q5_1_parity dec_moe_parity
+    native_grouped_parity qsa_dec_attn_parity dec_moe_parity
   )
 fi
 
@@ -344,4 +343,4 @@ if [[ -x "$BUILD_DIR/basalt-device" ]]; then
   "$BUILD_DIR/basalt-device" --selftest
 fi
 
-echo "[build-basalt] Ready: $BUILD_DIR/{basalt,basalt-bench,basalt-probe,basalt-vision,basalt-device}"
+echo "[build-basalt] Ready: $BUILD_DIR/{basalt,basalt-bench,basalt-probe,basalt-vision,basalt-device} (targets=${#BUILD_TARGETS[@]}, testing=$TESTING_FLAG)"
