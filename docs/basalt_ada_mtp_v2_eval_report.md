@@ -1,6 +1,6 @@
 # Basalt-Ada Qwen4-35B-A3B MTP v2 原位嫁接与 A/B 对照实测报告
 
-- **生成时间**：`2026-12-08T08:10:00+08:00`（执行者：`agent`）
+- **生成时间**：`2026-12-08T09:15:00+08:00`（执行者：`agent`）
 - **引擎构建**：`Basalt-Ada/build-v12`（`iter/v12@8bec11f02581`）
 - **MTP v2 源权重**：`/mnt/storage/doot/models/unsloth/mtp-Qwen4-35B-A3B-BF16.gguf`（`3.505 GiB` / `3,763,559,936 B`，`layer=40, H=2048, FF=512, NE=256, 32 tensors`，`SHA-256: 4e5f55ce1e550633125d821aa82f55a7f1223d7d19c57ad887f5ab453806a899`）
 - **硬件与统一测试基准**：RTX 4070 `12,282 MiB`（驱动 `620.85.02`，`clocks.max.mem = 11,901 MHz` / CUDA P2 实测 `mem = 11,651 MHz`、`sm = 2,595 MHz`、`200.00 W` 功耗墙，与 `iter/v10` / `iter/v11` / `iter/v12` 历史基准完全对齐）
@@ -12,9 +12,9 @@
    - **结构化代码 / JSON (`tg struct`) 大幅提速**：`GSQ-RCO` **`241.6 → 358.3 tok/s` (`+48.3%`)**，`UD-IQ4_XS` **`223.2 → 336.3 tok/s` (`+50.7%`)**；接受率从 `80.8%–81.7%` 跃升至 **`94.7%–95.2%`**，单窗口净产出 `tpw` 翻倍（`3.06–3.07 → 7.56–7.57`, **`+147%`**）。
    - **对话 / 开放文本 (`tg conv` / `tg prose`) 稳健提速**：MTP v1 超过 1~2 步即失真，被迫锁死 `dl=1.27–1.53`；MTP v2 将窗口放开至 `dl=1.73–2.60`，单窗口 `tpw` 净增 `+6.8%`~`+30.9%`，`UD-IQ4_XS` 全线净增 **`+8.2%` (`conv`) / `+6.1%` (`prose`)**，`GSQ-RCO` **`+6.8%` (`conv`) / `-0.4%` (`prose`, 持平)**。
    - **双并发 (`parallel=2` 开放问答 `*-dual`) 并非真实退化，而是受限于串行双槽草稿开销**：归一化至满槽并发（消除 `temp=0.6` 下两槽完成时刻差导致的 `slots/win` 波动）后，`GSQ-RCO` 活跃单槽速率**完全持平**（`128.4` vs `128.2 tok/s/slot`），`UD-IQ4_XS` 几乎持平（`110.9` vs `108.9 tok/s/slot`，高接受段达 `114.4 tok/s/slot`, `+3.2%`），同时每槽窗口产出提升 **`+13.6%`~`+14.1%`**、Verifier 窗口减少 **`5.1%–16.0%`**。详见第 4 节源码级归因。
-2. **DFlash2 Listed vs MTP v2 定位对比（`GSQ-RCO`, `11,901 MHz`）**：
-   - **单流吞吐 `DFlash2` 全面领先**：`tg struct` **`500.8` vs `358.3 tok/s` (`+39.8%`)**、`tg conv` **`272.3` vs `212.4 tok/s` (`+28.2%`)**、`tg prose` **`209.7` vs `189.1 tok/s` (`+10.9%`)**。虽然 MTP v2 的预测精度已追平甚至反超 `DFlash2`（`tg struct` `tpw 7.56` vs `7.45`, `acc 94.8%` vs `93.5%`），但 `DFlash2` 并行整块起草仅耗时 **`1.32–1.39 ms/win`**，而自回归 MTP v2 串行起草耗时 **`3.01–7.76 ms/win`**（`2.3×–5.6×`）。
-   - **生产选型**：单流场景（`iq4` / `gsq` / `q5`）继续使用默认 `DFlash2 Listed`；双并发场景（`hermes` / `gsq-dual` / `iq4-dual` / `q5-dual`）由 `drafter: auto` 自动启用 `MTP v2`（`DFlash2` 仅支持 `parallel=1`），且 `MTP v2` 具备全量 `248,320` 词表覆盖并节省 `~59 MiB` 显存（`+44` 专家热槽）。
+2. **DFlash2 Listed vs MTP v2 定位对比（`GSQ-RCO` & `UD-Q5_K_XL`, `11,901 MHz`）**：
+   - **单流吞吐 `DFlash2` 全面领先**：`GSQ-RCO` 上 `tg struct` **`500.8` vs `358.3 tok/s` (`+39.8%`)**、`tg conv` **`272.3` vs `212.4 tok/s` (`+28.2%`)**、`tg prose` **`209.7` vs `189.1 tok/s` (`+10.9%`)**；`UD-Q5_K_XL` 上同样呈现一致规律：`tg struct` **`375.9` vs `270.1 tok/s` (`+39.2%`)**、`tg conv` **`173.3` vs `147.1 tok/s` (`+17.8%`)**、`tg prose` **`163.8` vs `140.5 tok/s` (`+16.6%`)**。虽然 MTP v2 的预测精度已追平甚至反超 `DFlash2`（`UD-Q5_K_XL` 因主干最接近 BF16，MTP v2 在 `tg struct` 取得全场最高 **`95.6%` / `tpw=7.62`**，并在 `tg conv` 以 `tpw=2.68` vs `2.66` 反超），但 `DFlash2` 并行整块起草仅耗时 `1.32–2.13 ms/win`，显著低于自回归 MTP v2 的 `3.01–10.71 ms/win`。
+   - **生产选型**：单流场景（`iq4` / `gsq` / `q5`）继续使用默认 `DFlash2 Listed`；双并发场景（`hermes` / `gsq-dual` / `iq4-dual` / `q5-dual`）由 `drafter: auto` 自动启用 `MTP v2`（`DFlash2` 仅支持 `parallel=1`），且 `MTP v2` 具备全量 `248,320` 词表覆盖并节省 `~59 MiB` 显存（`GSQ-RCO +44` / `UD-Q5_K_XL +23` 专家热槽）。
 
 ## 1. `.basalt` 原位原子嫁接、回滚验证与全段 `SHA-256` 校验账本
 
@@ -35,8 +35,10 @@
 | GSQ-RCO (`DFlash2 Listed` · post-graft) | `dflash2` | 4,104 | **272.3** · `56.1%` · `dl=3.12` · `tpw=3.04` | **500.8** · `93.8%` · `dl=6.84` · `tpw=7.45` | **209.7** · `44.9%` · `dl=2.32` · `tpw=2.05` | `none` |
 | UD-IQ4_XS (`MTP v1` · solo) | `mtp` | 3,915 | **179.5** · `68.9%` · `dl=1.48` · `tpw=2.04` | **223.2** · `80.8%` · `dl=2.60` · `tpw=3.07` | **171.0** · `66.9%` · `dl=1.27` · `tpw=1.80` | `none` |
 | UD-IQ4_XS (`MTP v2` · solo) | `mtp` | 4,015 | **194.3** (`+8.2%`) · `61.9%` · `dl=2.60` · `tpw=2.67` | **336.3** (`+50.7%`) · `95.2%` · `dl=6.92` · `tpw=7.57` | **181.4** (`+6.1%`) · `57.3%` · `dl=2.05` · `tpw=2.27` | `none` |
+| UD-Q5_K_XL (`MTP v2` · solo, `--ple-io direct`) | `mtp` | 2,936 | **147.1** · `64.4%` · `dl=2.53` · **`tpw=2.68`** | **270.1** · **`95.6%`** · `dl=6.93` · **`tpw=7.62`** | **140.5** · `58.3%` · `dl=1.83` · `tpw=2.14` | `none` |
+| UD-Q5_K_XL (`DFlash2 Listed` · post-graft, `--ple-io direct`) | `dflash2` | 2,862 | **173.3** (`+17.8%`) · `57.5%` · `dl=2.90` · `tpw=2.66` | **375.9** (`+39.2%`) · `93.7%` · `dl=6.88` · `tpw=7.49` | **163.8** (`+16.6%`) · `47.0%` · `dl=2.38` · `tpw=2.17` | `none` |
 
-> 注：`acc`/`dl` 为 2 次 repetition 均值；`warm tok/s` 与 `tpw`（`tokens_per_window`）取 warm repetition 2。全部 5 组运行中显卡实测频率锁定为 `sm = 2,595 MHz`、`mem = 11,651 MHz`。
+> 注：`acc`/`dl` 为 2 次 repetition 均值；`warm tok/s` 与 `tpw`（`tokens_per_window`）取 warm repetition 2。全部 7 组运行中显卡实测频率锁定为 `sm = 2,595 MHz`、`mem = 11,651 MHz`。`UD-Q5_K_XL` 采用 `--ple-io direct` 以保证全部 `22.5 GiB` Q5 专家 100% 驻留 VRAM（`7.6 GiB`, `3,484` / `3,461` 槽）+ RAM（`14.9 GiB`，`0.0 GiB` SSD 溢出）。
 
 ### `DFlash2` 单流零扰动门禁
 
