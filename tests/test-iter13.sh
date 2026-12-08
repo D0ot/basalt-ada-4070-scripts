@@ -688,11 +688,11 @@ if [[ "$SKIP_BENCH" -eq 0 ]]; then
     if [[ -x "$BASE_BENCH_BIN" ]]; then
       run_bench "gsq_base_v12"     "GSQ-RCO (${BASELINE_VER} 基线 · PLE RAM)"                    "$BASE_BENCH_BIN"         "$GSQ_PACK" "ram"
     fi
-    run_bench "gsq_v13_full"       "GSQ-RCO (v13 默认 · defer=1, launch_s, DTC=29, SUB8_GY=8/16)" "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"
+    run_bench "gsq_v13_full"       "GSQ-RCO (v13 默认 · SH_DTC=0, defer=1, tile<=48K, DTC=63, SUB8_GY=8)" "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"
     run_bench "gsq_v13_nodf2g"     "GSQ-RCO (v13 消融 · BASALT_DFLASH2_GRAPH=0)"                  "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "BASALT_DFLASH2_GRAPH=0"
     run_bench "gsq_v13_nodefer"    "GSQ-RCO (v13 消融 · BASALT_SH_DEFER_GATE=0)"                  "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "BASALT_SH_DEFER_GATE=0"
     run_bench "gsq_v13_nosub8gy"   "GSQ-RCO (v13 消融 · BASALT_SUB8_GY=0)"                        "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "BASALT_SUB8_GY=0"
-    run_bench "gsq_v13_dtct511"    "GSQ-RCO (v13 消融 · BASALT_DTC_TYPES=511 on launch_s)"        "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "BASALT_DTC_TYPES=511"
+    run_bench "gsq_v13_tile99k"    "GSQ-RCO (v13 消融 · BASALT_DTC_TILE=1 全形状整块)"            "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "BASALT_DTC_TILE=1"
     if [[ "$SKIP_DIRECT" -eq 0 ]]; then
       run_bench "gsq_v13_direct"   "GSQ-RCO (v13 默认 · PLE Direct NVMe)"                         "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "direct"
     fi

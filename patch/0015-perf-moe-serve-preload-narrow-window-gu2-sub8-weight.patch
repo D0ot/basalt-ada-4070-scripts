@@ -1,18 +1,18 @@
-From aa0972cd04d8bad96e57a94258561db58a4d395b Mon Sep 17 00:00:00 2001
+From 45fd3ac949bea938c11db8956075a805727fc654 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
-Date: Tue, 8 Dec 2026 03:05:18 +0000
+Date: Tue, 8 Dec 2026 03:58:32 +0000
 Subject: [PATCH 15/15] perf(moe,serve): preload narrow-window gu2/sub8
- weights, scale sub8 CTAs by width, and adapt dual-slot MTP cutoff
+ weights, cap sub8 CTAs, and adapt dual-slot MTP cutoff
 
 - Preload both half-row F::W descriptors (wa0/wb0, wa1/wb1) in gu2::rows2<TY, NC, KC=64> for narrow-window group sizes NC <= 3, doubling per-warp GDDR6X memory-level parallelism on 2048-dim Gate/Up projections with exact IEEE-754 __fmaf_rn ordering.
-- Preload active Split<TY>::W blocks in row_dot_sub8 for KC == 16 (i-quant/Q2_0/Q8_0 n_ff=512 Down) and KC == 32 && NC <= 2 (K-quant/IQ4_NL n_ff=512 Down in UD-IQ4_XS and UD-Q5_K_XL) while preserving the exact __fadd_rn reduction tree, and scale n_ff=512 native_down_sub8_kernel grid.y cap (BASALT_SUB8_GY=auto/0/<int>) to 8 (512 CTAs) for narrow windows (T <= 4, cap <= 32) and 16 (1024 CTAs) for wide windows (T >= 5, cap > 32) to eliminate T=8 strided group tail imbalance.
+- Preload active Split<TY>::W blocks in row_dot_sub8 for KC == 16 (i-quant/Q2_0/Q8_0 n_ff=512 Down) and KC == 32 && NC <= 2 (K-quant/IQ4_NL n_ff=512 Down in UD-IQ4_XS and UD-Q5_K_XL) while preserving the exact __fadd_rn reduction tree, and bound n_ff=512 native_down_sub8_kernel grid.y to BASALT_SUB8_GY (default 8 -> 512 persistent CTAs, saving 0.17-0.32 ms/win across T=2..8).
 - Tighten QfnSlotSession::draft_batch's cumulative MTP cutoff when count >= 2 active slots draft serially (BASALT_DUAL_MTP_TH=auto/0/<float>), bound kept drafts to batch_round's per-slot want share, and mirror eff_th_ in own_window() without affecting single-slot drafting.
 ---
  src/kernels/cuda/gu2.cuh                   | 41 ++++++++--
- src/kernels/cuda/iq_kernels.cu             | 87 ++++++++++++++++++----
+ src/kernels/cuda/iq_kernels.cu             | 88 ++++++++++++++++++----
  src/models/qwen4exp/serve/qfn_state.hpp    |  1 +
  src/models/qwen4exp/serve/slot_session.cpp | 43 ++++++++++-
- 4 files changed, 149 insertions(+), 23 deletions(-)
+ 4 files changed, 150 insertions(+), 23 deletions(-)
 
 diff --git a/src/kernels/cuda/gu2.cuh b/src/kernels/cuda/gu2.cuh
 index b1a016e75..5743cd8a5 100644
@@ -76,7 +76,7 @@ index b1a016e75..5743cd8a5 100644
      if constexpr (KC % 32 != 0) {
          const int k2 = KC - 16 + (lane & 15);
 diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
-index c968cbd03..4d1b31ac7 100644
+index c968cbd03..bfca7fec2 100644
 --- a/src/kernels/cuda/iq_kernels.cu
 +++ b/src/kernels/cuda/iq_kernels.cu
 @@ -24,6 +24,7 @@
@@ -167,7 +167,7 @@ index c968cbd03..4d1b31ac7 100644
          }
      }
  #pragma unroll
-@@ -3334,6 +3380,19 @@ bool down_sub8(const NativeExpertLayout& L) {
+@@ -3334,6 +3380,20 @@ bool down_sub8(const NativeExpertLayout& L) {
      else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
  }
  
@@ -181,13 +181,14 @@ index c968cbd03..4d1b31ac7 100644
 +        return -1;
 +    }();
 +    if (cfg >= 0) return (unsigned) cfg;
-+    return req_gy <= 32u ? 8u : 16u;
++    (void) req_gy;
++    return 8u;
 +}
 +
  template<int TD>
  void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                   const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
-@@ -3341,7 +3400,9 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
+@@ -3341,7 +3401,9 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
      if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
      else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
      else if (!g_grouped_v1 && down_sub8<TD>(L)) {

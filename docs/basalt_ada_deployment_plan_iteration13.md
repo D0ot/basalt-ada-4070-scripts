@@ -28,8 +28,8 @@
 | ----- | ----- | ----- | ----- | ----- | 
 | **`0012`** | **`DFlash2` `B=5 / B=8` 单体多宽度整图捕获**：彻底消除 `width_ok` 在 `n_draft=4` (`B=5`) 切换时的逐层散射回退，按草稿宽度槽位将 5 层因果草稿主干 + 对应宽度 `Listed` Head + `selector` 合并捕获为 **单张完整 CUDA Graph (`1` 次 `cudaGraphLaunch` / 窗)** | `include/basalt/models/qwen4exp/decode/dflash2.hpp`, `src/models/qwen4exp/decode/dflash2.cpp` | **`-0.35 ~ -0.55 ms/win`**（彻底修复动态草稿头回退并削减 6→1 次图启动开销） | `BASALT_DFLASH2_GRAPH=1/0`, `BASALT_DF2_DYN_HEAD=1/0` | 
 | **`0013`** | **40 层共享专家 `sh_defer_gate` 标量门控融合至 `dec_moe_combine` + 可选 `dense_tc` 路由**：将 40 层共享专家每窗 `[T, 2048]` `sigmoid_scale_rows_kernel` 全局读写收敛为 `T<=8` 标量 `sigmoid` 并内联进 `dec_moe_combine` 寄存器乘法（`BASALT_SH_DEFER_GATE=1` 默认开启）；`sm_89` 默认保持 `BASALT_SH_DTC=0` 使旁路流 `sh_hi_` `native_mmvq` 与主流 `dec_moe_glue` 零共享内存争用共驻 | `src/models/qwen4exp/kernels/shared_expert.cu`, `src/models/qwen4exp/decode/verify/record_layer.cpp`, `src/models/qwen4exp/decode/verify/record_moe.cpp`, `tests/models/qwen4exp/kernels/shared_expert_parity.cpp` | **`-0.08 ~ -0.15 ms/win`**（消除 40 次全局 `[T, 2048]` RMW 且零主流 SM 抢占） | `BASALT_SH_DEFER_GATE=1/0`, `BASALT_SH_DTC=0/1` | 
-| **`0014`** | **补齐 `dense_tc` `IQ3_S` / `IQ4_NL` 与 `sm_89` `cp.async` 整块核，并校准 `sm_89` 高占用率默认策略**：补齐 `IQ3_S` (`type 21`) 与 `IQ4_NL` (`type 20`) Tensor Core 核及 `float64` 门禁；基于 RTX 4070 (`46 SM`, `100 KiB/SM`) 实测，默认保持 3 级分块 `launch_s` (`occ=6..10`)、`BASALT_DTC_MASK=29`（旁路 `GDN z` 与 512 行 `QSA k/v` 留在 `native_mmvq`）与 `BASALT_DTC_TYPES=239`（严格保持全窗 `T` 列位不变性并规避窄窗解包损耗） | `src/models/qwen4exp/kernels/dense_tc.cu`, `src/models/qwen4exp/decode/verify/projection.cpp`, `tests/models/qwen4exp/kernels/dense_tc_parity.cpp` | **消除窄窗回退并保住宽窗 Tensor Core 峰值 (`504+ tok/s`)** | `BASALT_DTC_MASK=29/63`, `BASALT_DTC_TYPES=239/511`, `BASALT_DTC_TILE=0/1` | 
-| **`0015`** | **窄窗 MoE `gu2` (`KC=64`) / `sub8` (`KC=16/32`) `pdl_wait()` 前权重预取 + `sub8` CTA `blockIdx.y` 上限收敛 + 双并发自适应 MTP 截断**：在 `pdl_wait()` 等待上游激活前先行发起首块专家权重全局内存加载隐藏尾延迟；将 `native_down_sub8_kernel` 的专家组维度 `grid.y` 按窗口宽度自适应收敛为 `T<=4 -> 8 (512 CTAs)` / `T>=5 -> 16 (1024 CTAs)` (`BASALT_SUB8_GY=auto`) 兼顾窄窗 L2 局部性与宽窗负载均衡；在 `slot_session.cpp` 当双槽同活且近期接受率偏低时自适应收敛单槽 MTP 步长上限 | `src/kernels/cuda/iq_kernels.cu`, `src/models/qwen4exp/kernels/dec_moe.cu`, `src/models/qwen4exp/serve/slot_session.cpp` | **`-0.25 ~ -0.40 ms/win`**（单流窄窗）；双并发满槽高熵吞吐提升 **`+8% ~ +15%`** | `BASALT_SUB8_GY=auto/8/16/0`, `BASALT_DUAL_MTP_TH=auto/0` | 
+| **`0014`** | **补齐 `dense_tc` `IQ3_S` / `IQ4_NL` 与 `sm_89` `cp.async` 整块核，并校准 `sm_89` 高占用率默认策略**：补齐 `IQ3_S` (`type 21`) 与 `IQ4_NL` (`type 20`) Tensor Core 核及 `float64` 门禁；基于 RTX 4070 (`46 SM`, `100 KiB/SM`) 实测，按 `tile_smem <= 48 KiB`（`occ >= 2`）自适应分流：`n_in=2048` (`qkv/z/q/kv`, `92 CTAs` + 寄存器驻留 `x`) 走 `launch_tile`，`n_in>=4096` (`out [4096->2048]`) 自动走 3 级分块 `launch_s` (`128` 单波并发 CTAs 消除 `3 vs 2` 尾波)，同时保留纯净复测胜出的 `BASALT_DTC_MASK=63` 与 `BASALT_DTC_TYPES=511` | `src/models/qwen4exp/kernels/dense_tc.cu`, `src/models/qwen4exp/decode/verify/projection.cpp`, `tests/models/qwen4exp/kernels/dense_tc_parity.cpp` | **消除窄窗回退并保住宽窗 Tensor Core 峰值 (`504+ tok/s`)** | `BASALT_DTC_MASK=29/63`, `BASALT_DTC_TYPES=239/511`, `BASALT_DTC_TILE=0/1` | 
+| **`0015`** | **窄窗 MoE `gu2` (`KC=64`) / `sub8` (`KC=16/32`) `pdl_wait()` 前权重预取 + `sub8` CTA `blockIdx.y` 上限收敛 + 双并发自适应 MTP 截断**：在 `pdl_wait()` 等待上游激活前先行发起首块专家权重全局内存加载隐藏尾延迟；将 `native_down_sub8_kernel` 的专家组维度 `grid.y` 收敛至 `BASALT_SUB8_GY=8` (`512` 常驻 CTAs，纯净复测在 `T=2..8` 全宽度节省 `0.17–0.32 ms/win`)；在 `slot_session.cpp` 当双槽同活且近期接受率偏低时自适应收敛单槽 MTP 步长上限 | `src/kernels/cuda/iq_kernels.cu`, `src/models/qwen4exp/kernels/dec_moe.cu`, `src/models/qwen4exp/serve/slot_session.cpp` | **`-0.25 ~ -0.40 ms/win`**（单流窄窗）；双并发满槽高熵吞吐提升 **`+8% ~ +15%`** | `BASALT_SUB8_GY=auto/8/16/0`, `BASALT_DUAL_MTP_TH=auto/0` | 
 
 ## 3. 内层 `Basalt-Ada` 15 笔正交主题提交栈 (`patch/0001..0015`)
 
@@ -43,9 +43,9 @@
 
 4. **`0013`** (`72dd9319b`)：`perf(shared-expert): fuse verify gate scale into combine and support opt-in dense_tc routing`。
 
-5. **`0014`** (`445c705e3`)：`perf(dense-tc): add IQ3_S and IQ4_NL support, keep sm_89 on high-occupancy launch_s, and tune masks`。
+5. **`0014`** (`6c6996725`)：`perf(dense-tc): add IQ3_S and IQ4_NL support, keep sm_89 on high-occupancy launch_s, and tune masks`。
 
-6. **`0015`** (`aa0972cd0`)：`perf(moe,serve): preload narrow-window gu2/sub8 weights, scale sub8 CTAs by width, and adapt dual-slot MTP cutoff`。
+6. **`0015`** (`45fd3ac94`)：`perf(moe,serve): preload narrow-window gu2/sub8 weights, scale sub8 CTAs by width, and adapt dual-slot MTP cutoff`。
 
 ## 4. 构建脚本测试二进制补齐与全自动验收规程 (`tests/test-iter13.sh`)
 
