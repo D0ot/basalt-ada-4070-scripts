@@ -1,6 +1,6 @@
 # Basalt-Ada Local Workspace (`Qwen4-35B-A3B`)
 
-本目录为本地工作站（**RTX 4070 12 GB + AMD Ryzen 9 9950X + 64 GB DDR5**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（`sm_89` / CUDA 13.2，基于 `KurrynDev13/Basalt-Ada` `620095845` + **Iteration 12 精简 11 主题无损补丁栈** `iter/v12`）启动脚本、确定性测试套件与 **9 套正交场景化预设配置**（默认保持 `"vision": "off"` 与 `relaxed-drafting = 0.0` 100% 严格无损），支持三套本地 `Qwen4-35B-A3B` 单文件 `.basalt` 模型包（均内嵌原生 `Q8_0` MTP 与 5 层 `DFlash2` 块扩散草稿器）：
+本目录为本地工作站（**RTX 4070 12 GB + AMD Ryzen 9 9950X + 64 GB DDR5**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（`sm_89` / CUDA 13.2，基于 `KurrynDev13/Basalt-Ada` `620095845` + **Iteration 12 精简 11 主题无损补丁栈** `iter/v12`）启动脚本、确定性测试套件与 **9 套正交场景化预设配置**（默认保持 `"vision": "off"` 与 `relaxed-drafting = 0.0` 100% 严格无损），支持三套本地 `Qwen4-35B-A3B` 单文件 `.basalt` 模型包（均已原位升级至 BF16 一次量化的 `MTP v2` 与 5 层 `DFlash2` 块扩散草稿器）：
 
 - **`UD-IQ4_XS`**（`31.20 GiB`，API 别名 `qwen4-35b-a3b-ud-iq4_xs`）：高吞吐 Coding Agent 默认主力包，`DFlash2 Listed` 草稿头（`Q6_K` 多行内核）+ **`4,921` 个显存常驻热专家槽**，在 `iter/v11` 无损实测达 `tg struct = 419.8` / `conv = 208.5` / `prose = 189.3 tok/s`，`iter/v12` 进一步解锁 40 层 `dec_moe_glue` + 32 行 `sub8` Down + 自适应 `4/7` 列草稿头。
 - **`UD-Q5_K_XL`**（`41.49 GiB`，API 别名 `qwen4-35b-a3b-ud-q5_k_xl`）：高精度技术调研与深度学习包，`DFlash2 Listed` 草稿头（`q80p_mmvq_rows_multi`）+ **`3,456` 个显存常驻热专家槽**，支持 `256K`、`q5-lowram`（NVMe Direct PLE 省 ~14.3 GiB 内存）、`512K` 与 `parallel=2` 弹性双并发。
@@ -15,6 +15,7 @@
 - Iteration 11 (`iter/v11`) 架构优化、上游审计与 64K–480K 超长上下文交叉评测计划：[docs/basalt_ada_deployment_plan_iteration11.md](./docs/basalt_ada_deployment_plan_iteration11.md)
 - Iteration 10-GSQ (`GSQ-RCO-IQ3_XXS` + `INT8` Engram) 模型打包审计与试验方案：[docs/basalt_ada_deployment_plan_iteration10_gsq.md](./docs/basalt_ada_deployment_plan_iteration10_gsq.md)
 - Iteration 10 架构演进、原子提交映射与 Agent 实施手册：[docs/basalt_ada_deployment_plan_iteration10.md](./docs/basalt_ada_deployment_plan_iteration10.md)
+- MTP v2 原位原子嫁接手册与 `11,901 MHz` A/B 实测报告（MTP v1 vs v2 vs DFlash2）：[计划](./docs/basalt_ada_mtp_v2_graft_plan.md) · [实测报告](./docs/basalt_ada_mtp_v2_eval_report.md)
 - 历轮实测报告归档：[Iter 12](./docs/basalt_ada_implementation_report_iteration12.md) · [Iter 11](./docs/basalt_ada_implementation_report_iteration11.md) · [Iter 10-GSQ](./docs/basalt_ada_implementation_report_iteration10_gsq.md) · [Iter 10](./docs/basalt_ada_implementation_report_iteration10.md) · [Iter 9](./docs/basalt_ada_implementation_report_iteration9.md) · [Iter 8](./docs/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/basalt_ada_implementation_report_iteration7.md)
 
 ## 1. 快速开始
@@ -29,7 +30,7 @@ cd /home/doot/repo/basalt-ada
 ./run-qwen4.sh gsq              # 256K int8 + RAM Q8_0 PLE（独占推理与长上下文最快）
 ./run-qwen4.sh gsq-lowram       # 256K int8 + NVMe Direct PLE（省 ~20.3 GiB RAM，零解码退化）
 ./run-qwen4.sh gsq-512k         # 512K k8v4（原生 1M RoPE，无需 YaRN；480K 深度仍保持高吞吐）
-./run-qwen4.sh gsq-dual         # parallel=2 双并发（聚合 ~104+ tok/s）
+./run-qwen4.sh gsq-dual         # parallel=2 双并发（无损 MTP v2，聚合 ~223–235 tok/s）
 
 # 3. 技术调研与深度学习（UD-Q5_K_XL · 5-bit 高精无损）
 ./run-qwen4.sh q5               # 256K int8 + RAM PLE

@@ -308,18 +308,33 @@ draft_ms_win = None
 windows = None
 
 m_bs = re.findall(
-    r"basalt batch spec:\s*([\d.]+)\s+tokens/window/slot.*?drafts\s+(\d+)\s+accepted\s+of\s+(\d+),\s*draft\s+([\d.]+)\s+ms/window.*?,\s*([\d.]+)\s+tokens/s",
+    r"basalt batch spec:\s*([\d.]+)\s+tokens/window/slot\s*\(([\d.]+)\s+slots/window.*?drafts\s+(\d+)\s+accepted\s+of\s+(\d+),\s*draft\s+([\d.]+)\s+ms/window.*?,\s*([\d.]+)\s+tokens/s",
     eng_delta,
 )
-m_bw = re.findall(r"basalt batch:\s*(\d+)\s+windows,", eng_delta)
+m_bw = re.findall(r"basalt batch:\s*(\d+)\s+windows,.*?over\s+(\d+)\s+ms\s+of\s+wall\s+time", eng_delta)
 if m_bs:
-    tpw_s, acc_s, off_s, dms_s, btps_s = m_bs[-1]
-    mean_dl = round(float(tpw_s), 2)
-    acc_pct = round(100.0 * int(acc_s) / max(int(off_s), 1), 1)
-    draft_ms_win = round(float(dms_s), 2)
-    batch_tps = round(float(btps_s), 1)
-    if m_bw:
-        windows = int(m_bw[-1])
+    if len(m_bw) == len(m_bs):
+        w_list = [int(x[0]) for x in m_bw]
+        ms_list = [int(x[1]) for x in m_bw]
+        tot_w = sum(w_list)
+        tot_ms = sum(ms_list)
+        acc_tot = sum(int(x[2]) for x in m_bs)
+        off_tot = sum(int(x[3]) for x in m_bs)
+        sw_num = sum(float(b[0]) * float(b[1]) * w for b, w in zip(m_bs, w_list))
+        sw_den = sum(float(b[1]) * w for b, w in zip(m_bs, w_list))
+        mean_dl = round(sw_num / max(sw_den, 1e-6), 2)
+        acc_pct = round(100.0 * acc_tot / max(off_tot, 1), 1)
+        draft_ms_win = round(sum(float(b[4]) * w for b, w in zip(m_bs, w_list)) / max(tot_w, 1), 2)
+        batch_tps = round(sum(float(b[5]) * ms for b, ms in zip(m_bs, ms_list)) / max(tot_ms, 1), 1)
+        windows = tot_w
+    else:
+        tpw_s, _, acc_s, off_s, dms_s, btps_s = m_bs[-1]
+        mean_dl = round(float(tpw_s), 2)
+        acc_pct = round(100.0 * int(acc_s) / max(int(off_s), 1), 1)
+        draft_ms_win = round(float(dms_s), 2)
+        batch_tps = round(float(btps_s), 1)
+        if m_bw:
+            windows = sum(int(x[0]) for x in m_bw)
 else:
     m_done = re.findall(r"\[server\]\s+s\d+\s+done.*?acc=(\d+)%\s+dl=([\d.]+)", srv_txt)
     if m_done:
