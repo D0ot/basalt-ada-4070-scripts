@@ -593,6 +593,11 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     [[ -n "$obin" ]] && run_gate "$opt_bin" "$obin"
   done
 
+  DTC_BIN="$(find_test_bin dense_tc_parity)"
+  if [[ -n "$DTC_BIN" ]]; then
+    run_gate "dense_tc_parity (BASALT_DTC_TILE=1 sm_89 cp.async whole-tile)" env BASALT_DTC_TILE=1 "$DTC_BIN"
+  fi
+
   for pair in \
     "dense_tc_parity:" \
     "shared_expert_parity:--selftest" \
@@ -650,18 +655,15 @@ run_bench() {
   local bench_bin="$3"
   local pack="$4"
   local ple_mode="$5"
-  local sh_dtc="$6"
-  local sub8_gy="$7"
-  local dtc_mask="$8"
+  shift 5
+  local env_args=("$@")
   local out_json="$WORK_DIR/${tag}.json"
   local stderr_log="$WORK_DIR/${tag}.stderr.log"
   local log_sub="$WORK_DIR/logs_${tag}"
   mkdir -p "$log_sub"
 
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
-  echo "[Stage 2] basalt-bench: $label (ple=$ple_mode, SH_DTC=$sh_dtc, SUB8_GY=$sub8_gy, DTC_MASK=${dtc_mask:-default}, reps=$REPS)..."
-  local env_args=("BASALT_SH_DTC=$sh_dtc" "BASALT_SUB8_GY=$sub8_gy")
-  [[ -n "$dtc_mask" ]] && env_args+=("BASALT_DTC_MASK=$dtc_mask")
+  echo "[Stage 2] basalt-bench: $label (ple=$ple_mode, env=${env_args[*]:-defaults}, reps=$REPS)..."
 
   env "${env_args[@]}" "$bench_bin" \
     --model "$pack" \
@@ -684,34 +686,35 @@ if [[ "$SKIP_BENCH" -eq 0 ]]; then
 
   if [[ -f "$GSQ_PACK" ]]; then
     if [[ -x "$BASE_BENCH_BIN" ]]; then
-      run_bench "gsq_base_v12"     "GSQ-RCO (${BASELINE_VER} 基线 · PLE RAM)"                    "$BASE_BENCH_BIN"         "$GSQ_PACK" "ram"    "1" "8" ""
+      run_bench "gsq_base_v12"     "GSQ-RCO (${BASELINE_VER} 基线 · PLE RAM)"                    "$BASE_BENCH_BIN"         "$GSQ_PACK" "ram"
     fi
-    run_bench "gsq_v13_full"       "GSQ-RCO (v13 全开默认 · SH_DTC=1, SUB8_GY=8, DTC=63)"       "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "1" "8" ""
-    run_bench "gsq_v13_noshdtc"    "GSQ-RCO (v13 消融 · SH_DTC=0)"                               "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "0" "8" ""
-    run_bench "gsq_v13_nosub8gy"   "GSQ-RCO (v13 消融 · SUB8_GY=0)"                              "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "1" "0" ""
-    run_bench "gsq_v13_dtc29"      "GSQ-RCO (v13 消融 · DTC_MASK=29)"                            "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "1" "8" "29"
+    run_bench "gsq_v13_full"       "GSQ-RCO (v13 默认 · defer=1, launch_s, DTC=29, SUB8_GY=8/16)" "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"
+    run_bench "gsq_v13_nodf2g"     "GSQ-RCO (v13 消融 · BASALT_DFLASH2_GRAPH=0)"                  "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "BASALT_DFLASH2_GRAPH=0"
+    run_bench "gsq_v13_nodefer"    "GSQ-RCO (v13 消融 · BASALT_SH_DEFER_GATE=0)"                  "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "BASALT_SH_DEFER_GATE=0"
+    run_bench "gsq_v13_nosub8gy"   "GSQ-RCO (v13 消融 · BASALT_SUB8_GY=0)"                        "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "BASALT_SUB8_GY=0"
+    run_bench "gsq_v13_dtct511"    "GSQ-RCO (v13 消融 · BASALT_DTC_TYPES=511 on launch_s)"        "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "BASALT_DTC_TYPES=511"
     if [[ "$SKIP_DIRECT" -eq 0 ]]; then
-      run_bench "gsq_v13_direct"   "GSQ-RCO (v13 全开 · PLE Direct NVMe)"                        "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "direct" "1" "8" ""
+      run_bench "gsq_v13_direct"   "GSQ-RCO (v13 默认 · PLE Direct NVMe)"                         "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "direct"
     fi
   fi
 
   if [[ -f "$IQ4_PACK" ]]; then
     if [[ -x "$BASE_BENCH_BIN" ]]; then
-      run_bench "iq4_base_v12"     "UD-IQ4_XS (${BASELINE_VER} 基线 · PLE RAM)"                  "$BASE_BENCH_BIN"         "$IQ4_PACK" "ram"    "1" "8" ""
+      run_bench "iq4_base_v12"     "UD-IQ4_XS (${BASELINE_VER} 基线 · PLE RAM)"                  "$BASE_BENCH_BIN"         "$IQ4_PACK" "ram"
     fi
-    run_bench "iq4_v13_full"       "UD-IQ4_XS (v13 全开默认 · PLE RAM)"                          "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "ram"    "1" "8" ""
+    run_bench "iq4_v13_full"       "UD-IQ4_XS (v13 默认 · PLE RAM)"                               "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "ram"
     if [[ "$SKIP_DIRECT" -eq 0 ]]; then
-      run_bench "iq4_v13_direct"   "UD-IQ4_XS (v13 全开 · PLE Direct NVMe)"                      "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "direct" "1" "8" ""
+      run_bench "iq4_v13_direct"   "UD-IQ4_XS (v13 默认 · PLE Direct NVMe)"                       "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "direct"
     fi
   fi
 
   if [[ "$WITH_Q5" -eq 1 && -f "$Q5_PACK" ]]; then
     if [[ -x "$BASE_BENCH_BIN" ]]; then
-      run_bench "q5_base_v12"      "UD-Q5_K_XL 5-bit (${BASELINE_VER} 基线 · PLE Direct)"        "$BASE_BENCH_BIN"         "$Q5_PACK"  "direct" "1" "8" ""
+      run_bench "q5_base_v12"      "UD-Q5_K_XL 5-bit (${BASELINE_VER} 基线 · PLE Direct)"        "$BASE_BENCH_BIN"         "$Q5_PACK"  "direct"
     fi
-    run_bench "q5_v13_direct"      "UD-Q5_K_XL 5-bit (v13 全开 · PLE Direct NVMe)"               "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "direct" "1" "8" ""
+    run_bench "q5_v13_direct"      "UD-Q5_K_XL 5-bit (v13 默认 · PLE Direct NVMe)"                "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "direct"
     if [[ "$SKIP_DIRECT" -eq 0 ]]; then
-      run_bench "q5_v13_ram"       "UD-Q5_K_XL 5-bit (v13 全开 · PLE RAM)"                       "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "ram"    "1" "8" ""
+      run_bench "q5_v13_ram"       "UD-Q5_K_XL 5-bit (v13 默认 · PLE RAM)"                        "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "ram"
     fi
   fi
 fi
@@ -744,6 +747,31 @@ run_http_mode() {
   ACTIVE_SRV_PID=$!
   wait_http_ready "$TEST_PORT" "$srv_log"
 
+  # Warm up lazy model loading & CUDA graph capture ONCE per server start so subsequent
+  # temperature passes hit the live 12,767-token prefix cache in place without session eviction.
+  "$PY" - "$TEST_PORT" "$expected_alias" <<'PYEOF'
+import json, sys, time, urllib.request
+port, expected_alias = int(sys.argv[1]), sys.argv[2]
+with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as r:
+    model_id = json.loads(r.read().decode("utf-8"))["data"][0]["id"]
+if expected_alias and model_id != expected_alias:
+    raise SystemExit(f"Alias mismatch on /v1/models: got {model_id!r}, expected {expected_alias!r}")
+warm_req = urllib.request.Request(
+    f"http://127.0.0.1:{port}/v1/chat/completions",
+    data=json.dumps({
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Say OK."}],
+        "temperature": 0.0,
+        "max_tokens": 4,
+        "stream": False,
+    }).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(warm_req, timeout=180) as wr:
+    _ = wr.read()
+time.sleep(0.5)
+PYEOF
+
   local temps=("0.6")
   [[ "$QUICK" -eq 0 ]] && temps+=("1.0")
 
@@ -759,23 +787,6 @@ port, temp, seed, srv_log, label, mode, expected_alias = (
 
 with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as r:
     model_id = json.loads(r.read().decode("utf-8"))["data"][0]["id"]
-
-# Warm up lazy weight loading & CUDA graph capture before timing dual-slot concurrency
-warm_req = urllib.request.Request(
-    f"http://127.0.0.1:{port}/v1/chat/completions",
-    data=json.dumps({
-        "model": model_id,
-        "messages": [{"role": "user", "content": "Say OK."}],
-        "temperature": 0.0,
-        "max_tokens": 4,
-        "stream": False,
-    }).encode("utf-8"),
-    headers={"Content-Type": "application/json"},
-)
-with urllib.request.urlopen(warm_req, timeout=180) as wr:
-    _ = wr.read()
-time.sleep(0.5)
-srv_off = os.path.getsize(srv_log) if os.path.exists(srv_log) else 0
 if expected_alias and model_id != expected_alias:
     raise SystemExit(f"Alias mismatch on /v1/models: got {model_id!r}, expected {expected_alias!r}")
 
@@ -817,9 +828,9 @@ eng_log_path = ""
 srv_before = 0
 eng_before = 0
 try:
+    srv_before = os.path.getsize(srv_log)
     with open(srv_log, "r", encoding="utf-8", errors="replace") as sf:
         stxt = sf.read()
-        srv_before = len(stxt.encode("utf-8"))
         m_el = re.search(r"\[server\] engine log:\s*(\S+)", stxt)
         if m_el and os.path.exists(m_el.group(1)):
             eng_log_path = m_el.group(1)

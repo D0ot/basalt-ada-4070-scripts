@@ -1,33 +1,37 @@
-From 21d8860c68bf1f8f754c66ca189e437070619e9b Mon Sep 17 00:00:00 2001
+From 72dd9319b6803c09ceb951cf5aa32ae11fc1d2a7 Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
-Date: Tue, 8 Dec 2026 00:47:41 +0000
-Subject: [PATCH] perf(shared-expert): route verify projections through
- dense_tc and fuse gate scale into combine
+Date: Tue, 8 Dec 2026 03:05:18 +0000
+Subject: [PATCH 13/15] perf(shared-expert): fuse verify gate scale into
+ combine and support opt-in dense_tc routing
 
-- Unify shared_expert_multi and shared_expert_multi_rows on shared_expert_proj_rows, dispatching eligible gate+up ([2048->512]) as a single persistent dense_tc_pair INT8 Tensor Core kernel and down ([512->2048]) through dense_tc (toggleable via BASALT_SH_DTC=0/1 and respecting BASALT_DTC_MASK=0).
-- Keep any forked capture stream2 explicitly joined onto the primary stream when dense_tc_pair runs, preventing unjoined CUDA Graph capture branches under sh_read.
-- Add defer_gate_scale to shared_expert_multi and wire sh_defer_gate in WindowRecorder (record_layer.cpp / record_moe.cpp) so the 40 verify layers convert only g[0..T-1] (<=8 floats) to sigmoid in place and apply the per-token scalar gate inside dec_moe_combine's existing sh_mul register path, eliminating 40 [T, 2048] global read-modify-write passes per verify window with bit-exact IEEE-754 parity.
-- Extend shared_expert_parity with 2048x512 T=1..8 multi-column dense_tc, T-invariance, shared_expert_multi_rows, and defer_gate_scale bitwise equivalence checks.
+- Add defer_gate_scale to shared_expert_multi and wire sh_defer_gate (BASALT_SH_DEFER_GATE, default on) in WindowRecorder (record_layer.cpp / record_moe.cpp) independently of BASALT_SH_DTC so all 40 verify layers convert only g[0..T-1] (<=8 floats) to sigmoid in place and apply the per-token scalar gate inside dec_moe_combine's sh_mul register path, eliminating 40 [T, 2048] global read-modify-write passes per verify window with bit-exact IEEE-754 parity.
+- Unify shared_expert_multi and shared_expert_multi_rows on shared_expert_proj_rows with optional dense_tc_pair / dense_tc routing (BASALT_SH_DTC=1/0), defaulting BASALT_SH_DTC=0 on sm_89 so side-stream sh_hi_ native_mmvq co-resides in leftover warps beside main-stream router + dec_moe_glue without 1-CTA/SM dynamic shared-memory contention.
+- Extend shared_expert_parity with 2048x512 T=1..8 multi-column mmvq+defer and dtc+defer T-invariance, shared_expert_multi_rows, and defer_gate_scale bitwise equivalence checks.
 ---
- .../models/qwen4exp/kernels/shared_expert.hpp |   6 +-
+ .../models/qwen4exp/kernels/shared_expert.hpp |  11 +-
  src/models/qwen4exp/decode/verify/record.hpp  |   1 +
  .../qwen4exp/decode/verify/record_layer.cpp   |   3 +-
  .../qwen4exp/decode/verify/record_moe.cpp     |   2 +-
- src/models/qwen4exp/kernels/shared_expert.cu  | 100 +++++++++++++----
- .../qwen4exp/kernels/shared_expert_parity.cpp | 106 ++++++++++++++++++
- 6 files changed, 192 insertions(+), 26 deletions(-)
+ src/models/qwen4exp/kernels/shared_expert.cu  | 127 ++++++++++++++----
+ .../qwen4exp/kernels/shared_expert_parity.cpp | 112 +++++++++++++++
+ 6 files changed, 230 insertions(+), 26 deletions(-)
 
 diff --git a/include/basalt/models/qwen4exp/kernels/shared_expert.hpp b/include/basalt/models/qwen4exp/kernels/shared_expert.hpp
-index 392ae454e..e49a4bb11 100644
+index 392ae454e..fc9ff4196 100644
 --- a/include/basalt/models/qwen4exp/kernels/shared_expert.hpp
 +++ b/include/basalt/models/qwen4exp/kernels/shared_expert.hpp
-@@ -61,9 +61,13 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
+@@ -61,9 +61,18 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
  /// multi-column MMVQ, so the weights are read once; every token is bitwise `shared_expert` on that token.
  /// `x` (n_tok, n_embd) f32, `gate`/`up`
  /// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold n_tok columns of n_embd.
 +/// Whether shared_expert_multi / shared_expert_multi_rows route eligible projections through dense_tc_pair / dense_tc
-+/// and defer per-token scalar sigmoid gating into dec_moe_combine (env BASALT_SH_DTC=0 disables for ABBA ablation).
++/// (defaults off on sm_89 to avoid side-stream SM shared-memory contention beside dec_moe_glue; env BASALT_SH_DTC=1/0).
 +bool shared_expert_dtc_enabled() noexcept;
++/// Whether WindowRecorder defers per-token scalar sigmoid gating into dec_moe_combine's sh_mul register path
++/// (defaults on; env BASALT_SH_DEFER_GATE=0 disables for ABBA ablation).
++bool shared_expert_defer_gate_enabled() noexcept;
++/// Test-only override for shared_expert_dtc_enabled() (-1 restores default/env policy, 0 forces mmvq, 1 forces dtc).
++void set_shared_expert_dtc_override(int mode) noexcept;
 +
  void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                           const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
@@ -49,14 +53,14 @@ index 54e7fe309..119b11088 100644
  
      bool fuse_head_gr = false;
 diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
-index 59af64834..d293de3ff 100644
+index 59af64834..b01df9bfc 100644
 --- a/src/models/qwen4exp/decode/verify/record_layer.cpp
 +++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
 @@ -258,6 +258,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
      const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
      sh_read = glue_on && dec_hc_ffn && NE == 512 && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
                ((uintptr_t) w_gi->data & 15u) == 0;
-+    sh_defer_gate = !sh_read && dm && shared_expert_dtc_enabled() && v_.sh_g_ != nullptr;
++    sh_defer_gate = !sh_read && dm && shared_expert_defer_gate_enabled() && v_.sh_g_ != nullptr;
      {
          PdlScope ps(pdl);   // after the out projection's kernel
          if (dec_hc_ffn) {
@@ -83,7 +87,7 @@ index 6b5c01b8c..b124c7eb2 100644
      } else if (n > 1) {   // one launch for the window's rows
          try {
 diff --git a/src/models/qwen4exp/kernels/shared_expert.cu b/src/models/qwen4exp/kernels/shared_expert.cu
-index 51dbfb33a..a7ffaa7b3 100644
+index 51dbfb33a..9ba05ef3e 100644
 --- a/src/models/qwen4exp/kernels/shared_expert.cu
 +++ b/src/models/qwen4exp/kernels/shared_expert.cu
 @@ -19,6 +19,7 @@
@@ -94,23 +98,57 @@ index 51dbfb33a..a7ffaa7b3 100644
  #include "basalt/kernels/bf16_gemv.hpp"
  #include "basalt/kernels/bf16_bits.hpp"
  #include "basalt/kernels/f16_bits.hpp"
-@@ -85,6 +86,15 @@ __global__ void moe_combine_kernel(const float* __restrict__ parts, const float*
+@@ -31,6 +32,7 @@
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+ 
++#include <atomic>
+ #include <cmath>
+ #include <climits>
+ #include <cstdio>
+@@ -85,6 +87,41 @@ __global__ void moe_combine_kernel(const float* __restrict__ parts, const float*
  
  }  // namespace
  
++namespace {
++std::atomic<int> g_sh_dtc_override{-1};
++}  // namespace
++
++void set_shared_expert_dtc_override(int mode) noexcept {
++    g_sh_dtc_override.store(mode, std::memory_order_relaxed);
++}
++
 +bool shared_expert_dtc_enabled() noexcept {
++    const int ovr = g_sh_dtc_override.load(std::memory_order_relaxed);
++    if (ovr >= 0) return ovr != 0;
 +    static const int mode = []() {
 +        if (const char* e = std::getenv("BASALT_SH_DTC"); e != nullptr && *e != '\0')
 +            return std::atoi(e) != 0 ? 1 : 0;
 +        return -1;
 +    }();
-+    return mode >= 0 ? (mode != 0) : (dense_tc_mask() != 0);
++    if (mode >= 0) return mode != 0;
++#if BASALT_CUDA_CC >= 90
++    return dense_tc_mask() != 0;
++#else
++    // On sm_89 (46 SMs, 100 KiB/SM), shared_expert runs concurrently on high-priority side stream sh_hi_ beside
++    // main-stream router + dec_moe_glue; native_mmvq co-resides in leftover warps without monopolizing dynamic smem.
++    return false;
++#endif
++}
++
++bool shared_expert_defer_gate_enabled() noexcept {
++    static const bool on = []() {
++        if (const char* e = std::getenv("BASALT_SH_DEFER_GATE"); e != nullptr && *e != '\0')
++            return std::atoi(e) != 0;
++        return true;
++    }();
++    return on;
 +}
 +
  namespace {
  __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
      pdl_launch_dependents();
-@@ -97,29 +107,82 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float*
+@@ -97,29 +134,82 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float*
      }
  }
  
@@ -205,7 +243,7 @@ index 51dbfb33a..a7ffaa7b3 100644
      }
      const cudaError_t e = cudaGetLastError();
      if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
-@@ -128,19 +191,10 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
+@@ -128,19 +218,10 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
  void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
                                int64_t n_embd, int64_t n_ff, void* stream, void* stream2, void* join) {
      if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
@@ -228,7 +266,7 @@ index 51dbfb33a..a7ffaa7b3 100644
      if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + cudaGetErrorString(e));
  }
 diff --git a/tests/models/qwen4exp/kernels/shared_expert_parity.cpp b/tests/models/qwen4exp/kernels/shared_expert_parity.cpp
-index 3da660d7f..27eb71f7b 100644
+index 3da660d7f..b5820e092 100644
 --- a/tests/models/qwen4exp/kernels/shared_expert_parity.cpp
 +++ b/tests/models/qwen4exp/kernels/shared_expert_parity.cpp
 @@ -15,6 +15,7 @@
@@ -239,7 +277,7 @@ index 3da660d7f..27eb71f7b 100644
  #include "basalt/kernels/quantize_act.hpp"
  #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
  #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
-@@ -460,6 +461,111 @@ int main(int argc, char** argv) {
+@@ -460,6 +461,117 @@ int main(int argc, char** argv) {
          cudaFree(d_p); cudaFree(d_w); cudaFree(d_s); cudaFree(d_y);
      }
  
@@ -306,39 +344,45 @@ index 3da660d7f..27eb71f7b 100644
 +        nw3.up_type = 8;   nw3.up_data = dwu3;
 +        nw3.down_type = 8; nw3.down_data = dwd3;
 +
-+        int defer_diff = 0, rows_diff = 0, col_diff = 0;
-+        std::vector<float> col0_t1(N3);
-+        for (int T : {1, 2, 3, 4, 5, 8}) {
-+            nw3.q8_1 = dxq3;
-+            shared_expert_multi(T, dx3, nw3, dwgi3, dga3, dup3, dg_eag, dy_eag, N3, FF3, s3, /*defer_gate_scale=*/false);
-+            shared_expert_multi(T, dx3, nw3, dwgi3, dga3, dup3, dg_def, dy_def, N3, FF3, s3, /*defer_gate_scale=*/true);
-+            native_quantize_q8_1(dx3, dxqr3, N3, T, s3);
-+            check(cudaStreamSynchronize(s3), "sync pre rows");
-+            nw3.q8_1 = dxqr3;
-+            shared_expert_multi_rows(T, nw3, dga3, dup3, dy_rows, N3, FF3, s3, s3b, ev3);
-+            check(cudaStreamSynchronize(s3), "sync post rows");
++        for (int dtc_mode : {0, 1}) {
++            set_shared_expert_dtc_override(dtc_mode);
++            int defer_diff = 0, rows_diff = 0, col_diff = 0;
++            std::vector<float> col0_t1(N3);
++            for (int T : {1, 2, 3, 4, 5, 8}) {
++                nw3.q8_1 = dxq3;
++                shared_expert_multi(T, dx3, nw3, dwgi3, dga3, dup3, dg_eag, dy_eag, N3, FF3, s3, /*defer_gate_scale=*/false);
++                shared_expert_multi(T, dx3, nw3, dwgi3, dga3, dup3, dg_def, dy_def, N3, FF3, s3, /*defer_gate_scale=*/true);
++                native_quantize_q8_1(dx3, dxqr3, N3, T, s3);
++                check(cudaStreamSynchronize(s3), "sync pre rows");
++                nw3.q8_1 = dxqr3;
++                shared_expert_multi_rows(T, nw3, dga3, dup3, dy_rows, N3, FF3, s3, s3b, ev3);
++                check(cudaStreamSynchronize(s3), "sync post rows");
 +
-+            std::vector<float> heag((size_t) T * N3), hdef((size_t) T * N3), hrows((size_t) T * N3), hgsig((size_t) T);
-+            check(cudaMemcpy(heag.data(), dy_eag, heag.size() * 4, cudaMemcpyDeviceToHost), "c heag");
-+            check(cudaMemcpy(hdef.data(), dy_def, hdef.size() * 4, cudaMemcpyDeviceToHost), "c hdef");
-+            check(cudaMemcpy(hrows.data(), dy_rows, hrows.size() * 4, cudaMemcpyDeviceToHost), "c hrows");
-+            check(cudaMemcpy(hgsig.data(), dg_def, hgsig.size() * 4, cudaMemcpyDeviceToHost), "c hgsig");
-+            if (T == 1) col0_t1 = heag;
-+            else if (std::memcmp(col0_t1.data(), heag.data(), (size_t) N3 * 4) != 0) ++col_diff;
-+            for (int t = 0; t < T; ++t) {
-+                for (int i = 0; i < N3; ++i) {
-+                    const size_t idx = (size_t) t * N3 + (size_t) i;
-+                    volatile float p_def = hdef[idx] * hgsig[(size_t) t];
-+                    volatile float p_row = hrows[idx] * hgsig[(size_t) t];
-+                    const float vd = p_def, vr = p_row;
-+                    defer_diff += std::memcmp(&vd, &heag[idx], 4) != 0;
-+                    rows_diff += std::memcmp(&vr, &heag[idx], 4) != 0;
++                std::vector<float> heag((size_t) T * N3), hdef((size_t) T * N3), hrows((size_t) T * N3), hgsig((size_t) T);
++                check(cudaMemcpy(heag.data(), dy_eag, heag.size() * 4, cudaMemcpyDeviceToHost), "c heag");
++                check(cudaMemcpy(hdef.data(), dy_def, hdef.size() * 4, cudaMemcpyDeviceToHost), "c hdef");
++                check(cudaMemcpy(hrows.data(), dy_rows, hrows.size() * 4, cudaMemcpyDeviceToHost), "c hrows");
++                check(cudaMemcpy(hgsig.data(), dg_def, hgsig.size() * 4, cudaMemcpyDeviceToHost), "c hgsig");
++                if (T == 1) col0_t1 = heag;
++                else if (std::memcmp(col0_t1.data(), heag.data(), (size_t) N3 * 4) != 0) ++col_diff;
++                for (int t = 0; t < T; ++t) {
++                    for (int i = 0; i < N3; ++i) {
++                        const size_t idx = (size_t) t * N3 + (size_t) i;
++                        volatile float p_def = hdef[idx] * hgsig[(size_t) t];
++                        volatile float p_row = hrows[idx] * hgsig[(size_t) t];
++                        const float vd = p_def, vr = p_row;
++                        defer_diff += std::memcmp(&vd, &heag[idx], 4) != 0;
++                        rows_diff += std::memcmp(&vr, &heag[idx], 4) != 0;
++                    }
 +                }
 +            }
++            std::printf("  %-42s defer_diff=%d rows_diff=%d col0_T_diff=%d\n",
++                        dtc_mode ? "shared_expert_multi 2048x512 dtc+defer"
++                                 : "shared_expert_multi 2048x512 mmvq+defer",
++                        defer_diff, rows_diff, col_diff);
++            if (defer_diff != 0 || rows_diff != 0 || col_diff != 0) ++bad;
 +        }
-+        std::printf("  %-42s defer_diff=%d rows_diff=%d col0_T_diff=%d\n",
-+                    "shared_expert_multi 2048x512 dtc+defer", defer_diff, rows_diff, col_diff);
-+        if (defer_diff != 0 || rows_diff != 0 || col_diff != 0) ++bad;
++        set_shared_expert_dtc_override(-1);
 +
 +        cudaEventDestroy(ev3);
 +        cudaStreamDestroy(s3b);
