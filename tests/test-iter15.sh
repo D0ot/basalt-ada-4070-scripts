@@ -2,13 +2,13 @@
 # Self-contained, deterministic Iteration 15 (iter/v15) verification, ABBA ablation & 3-tier (GSQ / IQ4 / Q5 5-bit) suite.
 # Covers:
 #   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K, ple-io="direct"+4M cache, 512k kv="nvfp4"+qsa-idx="fp8")
-#            + 18-topic patch audit (0001..0018, 0 .tgz) + Python/C++20 offline self-tests
+#            + 19-topic patch audit (0001..0019, 0 .tgz) + Python/C++20 offline self-tests
 #   Stage 1: 40+ host/AVX-512/MMQ/QSA/NVFP4-KV/FP8-Indexer/snapshot/sm_89 CUDA parity gates
 #            (nvfp4_idx_fp8_host_test, kv_q4_parity, qsa_scores_parity, qsa_dec_attn_parity, qsa_dec_fused_parity [nvfp4+fp8/split/rot],
 #             qsa_prompt_attn_parity, kv_stream_parity, conversation_validation_test, conversation_transfer_test,
 #             conversation_snapshot_test, prompt_split_state_test, dense_tc_parity, shared_expert_parity, dec_moe_parity)
 #   Stage 2: Seeded basalt-bench (--seed 42, rd=0.0) across GSQ-RCO (3.25-bit), UD-IQ4_XS (4.25-bit), and UD-Q5_K_XL (5-bit)
-#            comparing patch/0016 (shared Q8_0 Direct + 4M row cache) and patch/0017 (--kv int8 vs --kv nvfp4 --qsa-idx fp8 vs fp32 vs nvfp4_rot=1)
+#            comparing patch/0016 (shared Q8_0 Direct + 4M row cache) and patch/0018 (--kv int8 vs --kv nvfp4 --qsa-idx fp8 vs fp32 vs nvfp4_rot=1)
 #   Stage 3: Live ~13.8K <think>+C++20 HTTP streaming across GSQ / IQ4 / Q5 (int8 & nvfp4+fp8) + parallel=2 dual-slot checks
 #   Stage 4: Optional --with-rd-eval and --with-longctx (64K->192K 3-needle check on gsq-512k [nvfp4+fp8] vs gsq-512k-k8v4)
 #   Stage 5: Synthesizes docs/basalt_ada_test_results_iteration15.md
@@ -170,7 +170,7 @@ if gates_tsv.exists():
 bench_tsv = src / "bench_list.tsv"
 if bench_tsv.exists() and bench_tsv.read_text(encoding="utf-8").strip():
     lines.extend([
-        "## 2. Stage 2 Seeded `basalt-bench` (`patch/0016` Shared `Q8_0` Direct + `patch/0017` `--kv nvfp4` / `--qsa-idx fp8` ABBA, `seed=42, rd=0.0`)",
+        "## 2. Stage 2 Seeded `basalt-bench` (`patch/0016` Shared `Q8_0` Direct + `patch/0018` `--kv nvfp4` / `--qsa-idx fp8` ABBA, `seed=42, rd=0.0`)",
         "",
         "| Run Label | VRAM Slots | Hit Rate | KV / Indexer | `pp2048` (mean / warm) | `pp16384` (mean / warm) | `tg conv` (cold / warm · acc · dl) | `tg struct` (cold / warm · acc · dl) | `tg prose` (cold / warm · acc · dl) | Draft `ms/win` |",
         "| :--- | :--- | ---: | :---: | ---: | ---: | :--- | :--- | :--- | ---: |",
@@ -483,11 +483,11 @@ stop_active_server() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: Offline Config, 17-Patch Hygiene, Python Unit Tests & Self-Tests
+# Stage 0: Offline Config, 19-Patch Hygiene, Python Unit Tests & Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, direct+4M PLE, 512k nvfp4+fp8), 18-patch archive, and offline self-tests..."
+echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, direct+4M PLE, 512k nvfp4+fp8), 19-patch archive, and offline self-tests..."
 
-run_gate "9-config serve.config + vision=off + rd=0.0 + nvfp4/fp8 + 18-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "9-config serve.config + vision=off + rd=0.0 + nvfp4/fp8 + 19-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, pathlib, sys
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(basalt_dir))
@@ -519,9 +519,9 @@ for p in cfgs:
 
 patches = sorted(glob.glob(str(root / "patch" / "*.patch")))
 tgzs = glob.glob(str(root / "patch" / "*.tgz"))
-assert len(patches) == 18, f"Expected 18 orthogonal topic patches (0001..0018) in patch/, found {len(patches)}"
+assert len(patches) == 19, f"Expected 19 orthogonal topic patches (0001..0019) in patch/, found {len(patches)}"
 assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 18 orthogonal topic patches (0001..0018) verified, 0 .tgz tarballs.")
+print("OK: 19 orthogonal topic patches (0001..0019) verified, 0 .tgz tarballs.")
 PYEOF
 
 run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR:$BASALT_DIR/tools/convert" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end
@@ -546,7 +546,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     exit 1
   fi
 
-  # Phase 2 (patch/0017) NVFP4 KV + FP8 QSA Indexer + Snapshot gates first
+  # Phase 2 (patch/0018) NVFP4 KV + FP8 QSA Indexer + Snapshot gates first
   NVFP4_HOST_BIN="$(find_test_bin nvfp4_idx_fp8_host_test)"
   if [[ -z "$NVFP4_HOST_BIN" ]]; then
     echo "ERROR: nvfp4_idx_fp8_host_test not found in $BUILD_DIR (rebuild with ./build-basalt.sh v15 --testing)" >&2
@@ -645,7 +645,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# Stage 2: Seeded Lossless basalt-bench Suite (patch/0016 + patch/0017 ABBA)
+# Stage 2: Seeded Lossless basalt-bench Suite (patch/0016 + patch/0018 ABBA)
 # ------------------------------------------------------------------------------
 BENCH_LIST="$WORK_DIR/bench_list.tsv"
 : > "$BENCH_LIST"
@@ -1215,4 +1215,4 @@ fi
 # Stage 5: Synthesize Markdown Results Report
 # ------------------------------------------------------------------------------
 synthesize_report "$WORK_DIR" "$OUT_MD" "$RUNNER"
-echo "[Done] Iteration 14 verification complete. Workdir: $WORK_DIR | Report: $OUT_MD"
+echo "[Done] Iteration 15 verification complete. Workdir: $WORK_DIR | Report: $OUT_MD"
