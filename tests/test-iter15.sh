@@ -2,7 +2,7 @@
 # Self-contained, deterministic Iteration 15 (iter/v15) verification, ABBA ablation & 3-tier (GSQ / IQ4 / Q5 5-bit) suite.
 # Covers:
 #   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K, ple-io="direct"+4M cache, 512k kv="nvfp4"+qsa-idx="fp8")
-#            + 19-topic patch audit (0001..0019, 0 .tgz) + Python/C++20 offline self-tests
+#            + 20-topic patch audit (0001..0020, 0 .tgz) + Python/C++20 offline self-tests
 #   Stage 1: 40+ host/AVX-512/MMQ/QSA/NVFP4-KV/FP8-Indexer/snapshot/sm_89 CUDA parity gates
 #            (nvfp4_idx_fp8_host_test, kv_q4_parity, qsa_scores_parity, qsa_dec_attn_parity, qsa_dec_fused_parity [nvfp4+fp8/split/rot],
 #             qsa_prompt_attn_parity, kv_stream_parity, conversation_validation_test, conversation_transfer_test,
@@ -483,11 +483,11 @@ stop_active_server() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: Offline Config, 19-Patch Hygiene, Python Unit Tests & Self-Tests
+# Stage 0: Offline Config, 20-Patch Hygiene, Python Unit Tests & Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, direct+4M PLE, 512k nvfp4+fp8), 19-patch archive, and offline self-tests..."
+echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, direct+4M PLE, 512k nvfp4+fp8), 20-patch archive, and offline self-tests..."
 
-run_gate "9-config serve.config + vision=off + rd=0.0 + nvfp4/fp8 + 19-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "9-config serve.config + vision=off + rd=0.0 + nvfp4/fp8 + 20-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, pathlib, sys
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(basalt_dir))
@@ -519,9 +519,9 @@ for p in cfgs:
 
 patches = sorted(glob.glob(str(root / "patch" / "*.patch")))
 tgzs = glob.glob(str(root / "patch" / "*.tgz"))
-assert len(patches) == 19, f"Expected 19 orthogonal topic patches (0001..0019) in patch/, found {len(patches)}"
+assert len(patches) == 20, f"Expected 20 orthogonal topic patches (0001..0020) in patch/, found {len(patches)}"
 assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 19 orthogonal topic patches (0001..0019) verified, 0 .tgz tarballs.")
+print("OK: 20 orthogonal topic patches (0001..0020) verified, 0 .tgz tarballs.")
 PYEOF
 
 run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR:$BASALT_DIR/tools/convert" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end
@@ -583,8 +583,10 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
 
   run_gate "dec_moe_parity --gsq (27 pairs, gu2 KC=64 + sub8 KC=16/32)" "$DEC_MOE_BIN" --gsq
   run_gate "dec_moe_parity --gsq 0,13,23 --bench" "$DEC_MOE_BIN" --gsq 0,13,23 --bench
-  run_gate "dec_moe_parity --kq (UD-IQ4_XS & UD-Q5_K_XL K-quant pairs)" "$DEC_MOE_BIN" --kq
-  run_gate "dec_moe_parity --nvfp4" "$DEC_MOE_BIN" --nvfp4
+  run_gate "dec_moe_parity --kq --35b (Qwen4-35B-A3B 2048x512 top-8 K-quant pairs)" "$DEC_MOE_BIN" --kq --35b
+  run_gate "dec_moe_parity --nvfp4 --35b (Qwen4-35B-A3B 2048x512 top-8 NVFP4)" "$DEC_MOE_BIN" --nvfp4 --35b
+  run_gate "dec_moe_parity --kq (122B 2560x640 top-10 K-quant pairs)" "$DEC_MOE_BIN" --kq
+  run_gate "dec_moe_parity --nvfp4 (122B 2560x640 top-10 NVFP4)" "$DEC_MOE_BIN" --nvfp4
 
   if [[ -n "$GSQ_GGUF" && -f "$GSQ_GGUF" ]]; then
     run_gate "dec_moe_parity <GSQ_GGUF> 0..39 (all 40 trunk layers)" "$DEC_MOE_BIN" "$GSQ_GGUF" "$(seq -s, 0 39)"
@@ -601,6 +603,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     "kv_stream_parity:" \
     "qsa_scores_parity:20" \
     "qsa_dec_attn_parity:20" \
+    "qsa_seg_parity:20" \
     "conversation_snapshot_test:" \
     "prompt_split_state_test:" \
     "dense_tc_parity:" \

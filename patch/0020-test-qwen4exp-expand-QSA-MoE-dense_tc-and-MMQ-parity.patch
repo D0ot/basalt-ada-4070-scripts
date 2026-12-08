@@ -1,0 +1,787 @@
+From e23286199fa84918b90b9ba785f41bdd2025afd6 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Tue, 8 Dec 2026 18:10:02 +0000
+Subject: [PATCH] test(qwen4exp): expand QSA, MoE, dense_tc, and MMQ parity
+ suites to G=8 (Qwen4-35B-A3B) and G=12
+
+- Add qsa_qwen4_35b_shapes() (n_head=16, n_head_kv=2 -> G=8, idx_n_head=4) alongside qsa_real_shapes() (G=12) in qsa.hpp.
+- Run qsa_prompt_attn_parity, qsa_dec_attn_parity (fixing hardcoded h / 12 -> h / (NH / H) in draft ref), qsa_dec_fused_parity, kv_stream_parity (covering launch_qsa_dec_attn_seg_g<8>), kv_hybrid_parity, qsa_seg_parity, qsa_parity, and qsa_mid_parity across both G=8 (Qwen4-35B-A3B) and G=12 (Flash-Next).
+- Test real IQ=4 Qwen4 sparse indexer alongside IQ=64 in nvfp4_idx_fp8_host_test 128K Top-512 recall gate.
+- Add Qwen4-35B-A3B (2048x512, NE=256, top-8, G=8 attn_q 2048->8192 & out 4096->2048) coverage to dec_moe_parity (--35b / --kq-35b / --nvfp4-35b), dense_tc_parity, native_grouped_parity (--glue), and prefill_mmq_kq_test.
+---
+ .../basalt/models/qwen4exp/kernels/qsa.hpp    |  8 +++
+ .../qwen4exp/kernels/dec_moe_parity.cpp       | 12 +++--
+ .../qwen4exp/kernels/dense_tc_parity.cpp      | 13 +++++
+ .../qwen4exp/kernels/kv_hybrid_parity.cpp     | 21 ++++++--
+ .../qwen4exp/kernels/kv_stream_parity.cpp     | 54 ++++++++++++++++---
+ .../kernels/native_grouped_parity.cpp         | 24 +++++----
+ .../kernels/nvfp4_idx_fp8_host_test.cpp       | 17 +++---
+ .../qwen4exp/kernels/qsa_dec_attn_parity.cpp  | 24 +++++++--
+ .../qwen4exp/kernels/qsa_dec_fused_parity.cpp | 35 +++++++++---
+ .../qwen4exp/kernels/qsa_mid_parity.cpp       | 11 ++--
+ tests/models/qwen4exp/kernels/qsa_parity.cpp  |  3 +-
+ .../kernels/qsa_prompt_attn_parity.cpp        | 32 ++++++-----
+ .../qwen4exp/kernels/qsa_seg_parity.cpp       | 42 ++++++++++++---
+ .../qwen4exp/prefill/prefill_mmq_kq_test.cpp  | 47 +++++++++-------
+ 14 files changed, 252 insertions(+), 91 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/qsa.hpp b/include/basalt/models/qwen4exp/kernels/qsa.hpp
+index 4e66196b9..c497e7415 100644
+--- a/include/basalt/models/qwen4exp/kernels/qsa.hpp
++++ b/include/basalt/models/qwen4exp/kernels/qsa.hpp
+@@ -106,6 +106,14 @@ inline QsaShapes qsa_real_shapes() {
+     return s;
+ }
+ 
++/// Qwen4-35B-A3B QSA geometry: n_head 16, n_head_kv 2 (G = 8), head_dim 256, n_rot 64,
++/// idx_n_head 4, idx_dim 128, idx_block 4, idx_top_k 2048, page_size 4.
++inline QsaShapes qsa_qwen4_35b_shapes() {
++    QsaShapes s = qsa_real_shapes();
++    s.n_head = 16;
++    return s;
++}
++
+ /// The one legal RMSNorm epsilon for this artifact (`attention.layer_norm_rms_epsilon`).
+ inline float qsa_rms_eps() { return 1e-6f; }
+ /// `rope.freq_base`, the DEFAULT frequency base.  The artifact ships no `rope.scaling` keys, so the
+diff --git a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+index cc5d7e2bc..116c56d44 100644
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -565,11 +565,11 @@ int main(int argc, char** argv) {
+     setvbuf(stdout, nullptr, _IONBF, 0);
+     if (argc < 2) {
+         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
+-                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n"
+-                     "       dec_moe_parity --kq [--bench]\n       dec_moe_parity --gsq [layer,layer,...] [--bench]\n");
++                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--35b] [--bench | --stress N]\n"
++                     "       dec_moe_parity --kq [--35b] [--bench]\n       dec_moe_parity --gsq [layer,layer,...] [--bench]\n");
+         return 2;
+     }
+-    bool bench = false;
++    bool bench = false, shape_35b = false;
+     int stress_n = 0;
+     bool stress_dup = false, stress_torn = false;
+     unsigned stress_seed = 4242u;
+@@ -577,6 +577,7 @@ int main(int argc, char** argv) {
+     std::vector<int> layers;
+     for (int i = 2; i < argc; ++i) {
+         if (std::strcmp(argv[i], "--bench") == 0) { bench = true; continue; }
++        if (std::strcmp(argv[i], "--35b") == 0) { shape_35b = true; continue; }
+         if (std::strcmp(argv[i], "--stress") == 0 && i + 1 < argc) { stress_n = std::atoi(argv[++i]); continue; }
+         if (std::strcmp(argv[i], "--stress-dup") == 0) { stress_dup = true; continue; }
+         if (std::strcmp(argv[i], "--stress-torn") == 0) { stress_torn = true; continue; }
+@@ -586,8 +587,11 @@ int main(int argc, char** argv) {
+         std::string t;
+         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
+     }
+-    const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0,
++    const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0 || std::strcmp(argv[1], "--nvfp4-35b") == 0,
++               kq = std::strcmp(argv[1], "--kq") == 0 || std::strcmp(argv[1], "--kq-35b") == 0,
+                gsq = std::strcmp(argv[1], "--gsq") == 0;
++    if (std::strcmp(argv[1], "--nvfp4-35b") == 0 || std::strcmp(argv[1], "--kq-35b") == 0) shape_35b = true;
++    if (shape_35b) { H = 2048; FF = 512; NE = 256; KK = 8; }
+     const bool synth = nvfp4 || kq || gsq;
+     std::unique_ptr<basalt::GgufFile> gguf_p;
+     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
+diff --git a/tests/models/qwen4exp/kernels/dense_tc_parity.cpp b/tests/models/qwen4exp/kernels/dense_tc_parity.cpp
+index 98e2bc66f..9f849e730 100644
+--- a/tests/models/qwen4exp/kernels/dense_tc_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dense_tc_parity.cpp
+@@ -74,6 +74,19 @@ const Case CASES[] = {
+     {"tail IQ4_NL", 20, 1536, 999, 18, {0, -1}},
+     {"z4 IQ3_S", 21, 2048, 4096, 110, {0, -1}},
+     {"out4 IQ3_S", 21, 4096, 2048, 110, {0, -1}},
++    // Qwen4-35B-A3B (n_embd=2048, G=8 -> attn_q 2048x8192, attn_kv 2048x512, attn_out/ssm_out 4096x2048)
++    {"q4 Q4_K", 12, 2048, 8192, 144, {0, 2}},
++    {"q4 Q5_K", 13, 2048, 8192, 176, {0, 2}},
++    {"q4 Q6_K", 14, 2048, 8192, 210, {208, -1}},
++    {"q4 IQ4_XS", 23, 2048, 8192, 136, {0, -1}},
++    {"q4 Q8_0", 8, 2048, 8192, 34, {0, -1}},
++    {"kv4 Q6_K", 14, 2048, 512, 210, {208, -1}},
++    {"kv4 Q8_0", 8, 2048, 512, 34, {0, -1}},
++    {"out4 Q4_K", 12, 4096, 2048, 144, {0, 2}},
++    {"out4 Q5_K", 13, 4096, 2048, 176, {0, 2}},
++    {"out4 Q6_K", 14, 4096, 2048, 210, {208, -1}},
++    {"out4 IQ4_XS", 23, 4096, 2048, 136, {0, -1}},
++    {"out4 Q8_0", 8, 4096, 2048, 34, {0, -1}},
+ };
+ 
+ uint16_t sane_half(std::mt19937& rng) {
+diff --git a/tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp b/tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp
+index bfcb44cd3..5766f2c73 100644
+--- a/tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp
++++ b/tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp
+@@ -74,9 +74,9 @@ void quantize_block_q4_0_host(const float* x, k::block_q4_0& blk) {
+ }
+ }  // namespace
+ 
+-int main() {
+-    std::printf("=== Running kv_hybrid_parity test ===\n");
+-    k::QsaShapes s = k::qsa_real_shapes();
++bool run_for_shapes(k::QsaShapes s) {
++    std::printf("=== Running kv_hybrid_parity test [G=%lld, n_head=%lld] ===\n",
++                (long long) (s.n_head / s.n_head_kv), (long long) s.n_head);
+     s.page_size = 64;
+     const int H = (int) s.n_head_kv, D = (int) s.head_dim, P = (int) s.page_size, G = D / k::KV_Q8_GROUP;
+     const int QH = (int) s.n_head, PER = QH / H;   // query heads per KV head
+@@ -311,6 +311,7 @@ int main() {
+         std::printf("[4/4] mode-3 BATCHED attention (verify's form): %s (vs dequant ref %.2e)\n",
+                     bok ? "PASS" : "FAIL", max_b);
+         if (!bok) g_fail = 1;
++        cudaFree(d_q2); cudaFree(d_ids2); cudaFree(d_steps2); cudaFree(d_scr2); cudaFree(d_at2);
+     }
+ 
+     std::vector<float> ref_deq, ref_true;
+@@ -344,13 +345,23 @@ int main() {
+                         pok ? "PASS" : "FAIL", max_p);
+             if (!pok) g_fail = 1;
+         }
++        cudaFree(d_at4);
+     }
+ 
+     const bool attn_ok = max_deq < 5e-3;   // fp32 kernel math vs fp64-ish host accumulation
+     std::printf("[3/3] mode-3 attention + output fwht: %s (vs dequant ref %.2e, vs true fp32 %.2e)\n",
+                 attn_ok ? "PASS" : "FAIL", max_deq, max_true);
+ 
+-    const bool ok = append_bad == 0 && gather_bad == 0 && attn_ok && g_fail == 0;
+-    std::printf("=== kv_hybrid_parity: %s ===\n", ok ? "ALL PASS" : "FAILED");
++    cudaFree(d_table); cudaFree(d_kq); cudaFree(d_ks); cudaFree(d_v4);
++    cudaFree(d_kcur); cudaFree(d_vcur); cudaFree(d_step); cudaFree(d_ids);
++    cudaFree(d_ksc); cudaFree(d_vsc); cudaFree(d_q); cudaFree(d_scr); cudaFree(d_attn);
++    return append_bad == 0 && gather_bad == 0 && attn_ok && g_fail == 0;
++}
++
++int main() {
++    const bool ok8 = run_for_shapes(k::qsa_qwen4_35b_shapes());
++    const bool ok12 = run_for_shapes(k::qsa_real_shapes());
++    const bool ok = ok8 && ok12 && g_fail == 0;
++    std::printf("=== kv_hybrid_parity (G=8 & G=12): %s ===\n", ok ? "ALL PASS" : "FAILED");
+     return ok ? 0 : 1;
+ }
+diff --git a/tests/models/qwen4exp/kernels/kv_stream_parity.cpp b/tests/models/qwen4exp/kernels/kv_stream_parity.cpp
+index f1eefb96d..8e49a6fd7 100644
+--- a/tests/models/qwen4exp/kernels/kv_stream_parity.cpp
++++ b/tests/models/qwen4exp/kernels/kv_stream_parity.cpp
+@@ -53,9 +53,23 @@ template <typename T> T* halloc(size_t n) {   // pinned, mapped; returns the dev
+     return (T*) d;
+ }
+ 
++void hfree_dev(void* d) {
++    if (!d) return;
++    cudaPointerAttributes a{};
++    ck(cudaPointerGetAttributes(&a, d), "pointer attributes");
++    ck(cudaFreeHost(a.hostPointer), "freehost");
++}
++
+ struct Pools {   // one K/V pool set of `pages` pages
+     k::KvHostPools p;   // reused as a plain pointer bundle
++    bool is_host = false;
++    void free_all() {
++        auto fr = [&](void* ptr) { if (ptr) { if (is_host) hfree_dev(ptr); else cudaFree(ptr); } };
++        fr(p.k_q4); fr(p.v_q4); fr(p.k_q); fr(p.v_q); fr(p.k_scale); fr(p.v_scale); fr(p.k_pool); fr(p.v_pool);
++        p = {};
++    }
+     void alloc(int64_t pages, const k::QsaShapes& s, int fmt, bool host) {
++        is_host = host;
+         const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
+         if (fmt == k::kKvQ4 || fmt == k::kKvNvfp4) {
+             const size_t b = rows * (fmt == k::kKvNvfp4 ? k::kv_nvfp4_bytes_per_head((int) s.head_dim)
+@@ -135,9 +149,14 @@ std::vector<HostArray> host_arrays(const Pools& x, const Pools& y, int fmt, cons
+     return {{host_of(x.p.k_pool), host_of(y.p.k_pool), n}, {host_of(x.p.v_pool), host_of(y.p.v_pool), n}};
+ }
+ 
+-bool run(int fmt) {
++void free_map(k::KvStreamMap& m) {
++    cudaFree(m.page_table); cudaFree(m.slot_block); cudaFree(m.slot_stamp);
++    cudaFree(m.slot_ref); cudaFree(m.miss_block); cudaFree(m.miss_slot); cudaFree(m.ctl);
++    m = {};
++}
++
++bool run(const k::QsaShapes& s, int fmt) {
+     const char* name = fmt == k::kKvNvfp4 ? "nvfp4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
+-    k::QsaShapes s = k::qsa_real_shapes();
+     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
+     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
+     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
+@@ -258,13 +277,19 @@ bool run(int fmt) {
+             same = same && std::memcmp(x + (size_t) b0 * len, y + (size_t) b0 * len, (size_t) (b1 - b0) * len) == 0;
+         std::printf("  %s ring save: %s\n", name, same ? "identical" : "DIFFERS");
+         if (!same) ++bad;
++        back.free_all();
++        ring.free_all();
++        cudaFree(rt);
+     }
++    ref.free_all(); slots.free_all(); host.free_all();
++    free_map(m);
++    cudaFree(ident); cudaFree(kc); cudaFree(vc); cudaFree(step); cudaFree(steps);
++    cudaFree(ids); cudaFree(q); cudaFree(scratch); cudaFree(out_ref); cudaFree(out_str);
+     return bad == 0;
+ }
+ 
+-bool run_segments(bool bench) {
++bool run_segments(const k::QsaShapes& s, bool bench) {
+     const int fmt = k::kKvInt8, NS = 4, RESIDENT = NS - 1;
+-    k::QsaShapes s = k::qsa_real_shapes();
+     const int64_t N = 24000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;
+     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), MAXR = k::kQsaSegMaxRows;
+     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
+@@ -515,16 +540,29 @@ bool run_segments(bool bench) {
+                         cold ? "cold, every block missing" : "steady", NS - 1, (long long) cap, us_seg, mb,
+                         us_seg > 0 ? mb / 1e3 / (us_seg * 1e-6) : 0.0, us_solo);
+         }
++        cudaEventDestroy(e0);
++        cudaEventDestroy(e1);
++    }
++    for (int i = 0; i < NS; ++i) {
++        ref[i].free_all(); pool[i].free_all(); twin[i].free_all(); host[i].free_all();
++        if (i != RESIDENT) { free_map(maps[i]); free_map(tmaps[i]); }
+     }
++    cudaFree(ident); cudaFree(d_str); cudaFree(d_res); cudaFree(d_rows); cudaFree(d_segs);
++    cudaFree(kc); cudaFree(vc); cudaFree(step); cudaFree(steps); cudaFree(ids); cudaFree(q);
++    cudaFree(scratch); cudaFree(out_ref); cudaFree(out_str); cudaFree(out_solo);
+     return bad == 0;
+ }
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+-    std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
+-    const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), e = run(k::kKvNvfp4), d = run_segments(bench);
+-    if (!a || !b || !c || !e || !d) ++g_fail;
+-    std::printf(g_fail ? "FAIL\n" : "PASS\n");
++    for (const k::QsaShapes& s : {k::qsa_qwen4_35b_shapes(), k::qsa_real_shapes()}) {
++        std::printf("kv_stream_parity [G=%lld, n_head=%lld]: streamed vs resident KV, bitwise\n",
++                    (long long) (s.n_head / s.n_head_kv), (long long) s.n_head);
++        const bool a = run(s, k::kKvInt8), b = run(s, k::kKvF16), c = run(s, k::kKvQ4),
++                   e = run(s, k::kKvNvfp4), d = run_segments(s, bench);
++        if (!a || !b || !c || !e || !d) ++g_fail;
++    }
++    std::printf(g_fail ? "FAIL\n" : "PASS (G=8 & G=12)\n");
+     return g_fail ? 1 : 0;
+ }
+diff --git a/tests/models/qwen4exp/kernels/native_grouped_parity.cpp b/tests/models/qwen4exp/kernels/native_grouped_parity.cpp
+index d1841916a..3c745af19 100644
+--- a/tests/models/qwen4exp/kernels/native_grouped_parity.cpp
++++ b/tests/models/qwen4exp/kernels/native_grouped_parity.cpp
+@@ -613,14 +613,13 @@ void bench_wide(cudaStream_t s, std::mt19937& rng, int R, int type, int phase) {
+ // wrote, then times the 48 calls in a graph.  The launches cover n_ff 640 and the down formats IQ4_NL / Q2_0
+ // (dec_moe_formats_ok); any other shape is refused.
+ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T, int pool, int rounds,
+-                bool mess = false, int up = -1) {
+-    const int64_t H = 2560;
++                bool mess = false, int up = -1, int64_t H = 2560, int KK = 10) {
+     if (!k::dec_moe_formats_ok(gu, dt, H, ff, up)) {
+-        std::printf("glue %s/%s ff %d: not a shape the glue launches cover  FAIL\n", name_of(gu), name_of(dt), ff);
++        std::printf("glue %s/%s %lldx%d: not a shape the glue launches cover  FAIL\n", name_of(gu), name_of(dt), (long long) H, ff);
+         ++g_fail;
+         return;
+     }
+-    const int KK = 10, NEXP = 256, NL = 48;
++    const int NEXP = 256, NL = KK == 8 ? 40 : 48;
+     Setup S(gu, dt, H, ff, T, KK, pool, rng, s, up);
+     std::vector<int32_t> ids((size_t) T * KK);
+     {
+@@ -635,7 +634,7 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
+                 r[5] = r[0];
+                 r[6] = NEXP + 3;
+                 r[8] = -1;
+-                if (t % 2) r[9] = r[3];
++                if ((t % 2) && KK > 9) r[9] = r[3];
+                 if (t > 0) r[4] = ids[(size_t) (t - 1) * KK + 4];   // the same id in two tokens
+                 if (t % 3 == 2) r[7] = 2;   // not a blob's id
+             }
+@@ -785,12 +784,15 @@ int main(int argc, char** argv) {
+     if (do_glue) {   // only the engine-shaped glue call: no format sweep
+         if (glue_one) {   // one configuration, as the options give it
+             glue_bench(s, rng, bo.gu, bo.down, bo.ff, glue_t, glue_pool, 60);
+-        } else {   // every format pair the launches cover, every window width
++        } else {   // every format pair the launches cover, across both Qwen4-35B-A3B (2048x512 top-8) and 122B (2560x640 top-10)
+             for (int gu : {16, 17, 18, 21, 22, 42})
+-                for (int dt : {20, 42, 6})
++                for (int dt : {20, 42, 6}) {
++                    for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, gu, dt, 512, T, glue_pool, 20, false, -1, 2048, 8);
+                     for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, gu, dt, 640, T, glue_pool, 20);
++                }
++            for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 21, 20, 512, T, glue_pool, 20, true, -1, 2048, 8);
+             for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 21, 20, 640, T, glue_pool, 20, true);   // odd ids
+-            // a layer of IQ2_S gate with IQ2_XXS up (UD-IQ1_S)
++            // a layer of IQ2_S gate with IQ2_XXS up (122B UD-IQ1_S)
+             for (int T = 1; T <= k::kVerifyMaxT; ++T) glue_bench(s, rng, 22, 42, 640, T, glue_pool, 20, T == 5, 16);
+         }
+         std::printf("native_grouped_parity: %d failures\n", g_fail);
+@@ -803,7 +805,11 @@ int main(int argc, char** argv) {
+     for (int dt : {10, 11, 18, 22, 16, 17, 19}) check(19, dt, 5120, 2304, s, rng);   // 5120 x 2304 experts: IQ1_S gate/up, K-quant / i-quant down
+     for (int gu : {16, 17, 18, 21, 22, 42}) check(gu, 10, 5120, 2304, s, rng);   // the gate/up pair kernel at 5120-value rows
+     check(40, 40, 512, 256, s, rng);                                    // NVFP4: its own pair, with the scale tail
+-    check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
++    check(21, 20, 2048, 512, s, rng);                                   // Qwen4-35B-A3B shapes
++    check(40, 40, 2048, 512, s, rng);
++    check(12, 7, 2048, 512, s, rng);
++    check(13, 8, 2048, 512, s, rng);
++    check(21, 20, 2560, 640, s, rng);                                   // Flash-Next 122B shapes
+     check(40, 40, 2560, 640, s, rng);
+     for (const int ty : {40, 46})   // NVFP4's (down) and MXFP8's own order at Inkling's shape
+         for (const int t : {1, 3, 64}) check_invariant(ty, 2304, 1152, t, s, rng);
+diff --git a/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp b/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp
+index aae982077..2a12b26f6 100644
+--- a/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp
++++ b/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp
+@@ -205,11 +205,12 @@ int main() {
+               "unrotated NVFP4 preserves NVFP4-QAT lattice by >6 dB over FWHT-rotated Q4_0");
+     }
+ 
+-    // 5. 128K-context (32,768 blocks = 131,072 tokens) QSA 64-head ReLU sparse-indexer Top-512 block recall & mass
+-    {
++    // 5. 128K-context (32,768 blocks = 131,072 tokens) QSA ReLU sparse-indexer Top-512 block recall & mass
++    //    for both IQ = 4 (qwen4exp real 4-head indexer: Qwen4-35B-A3B & Flash-Next) and IQ = 64 (wide multi-head).
++    for (const int IQ : {4, 64}) {
+         std::mt19937 rng(42);
+         std::normal_distribution<float> nd(0.0f, 1.0f);
+-        constexpr int N_BLOCKS = 32768, TOP_B = 512, IQ = 64, ID = 128, N_QUERIES = 8;
++        constexpr int N_BLOCKS = 32768, TOP_B = 512, ID = 128, N_QUERIES = 8;
+         float key_std[ID];
+         for (int d = 0; d < ID; ++d) {
+             key_std[d] = d < 64 ? 1.0f : ((d % 8 == 0) ? 9.5f : 0.6f);
+@@ -270,10 +271,12 @@ int main() {
+         const double avg_recall = 100.0 * total_recall / N_QUERIES;
+         const double avg_mass = 100.0 * total_mass_ratio / N_QUERIES;
+         const double mean_rel_err = 100.0 * sum_rel_err / std::max(1L, rel_cnt);
+-        std::printf("   128K QSA Indexer FP8 E4M3 (144 B vs 512 B): Top-512 recall = %.2f%% | FP32 score mass retained = %.4f%% | mean rel err = %.3f%%\n",
+-                    avg_recall, avg_mass, mean_rel_err);
+-        check(avg_recall >= 97.5 && avg_mass >= 99.95 && mean_rel_err < 1.0,
+-              "128K-context QsaIdxFp8Row achieves >=97.5% exact recall, >=99.95% score mass retention, and <1.0% mean score error");
++        const double err_cap = IQ == 4 ? 2.5 : 1.0;
++        std::printf("   128K QSA Indexer FP8 E4M3 (IQ=%2d, 144 B vs 512 B): Top-512 recall = %.2f%% | FP32 score mass retained = %.4f%% | mean rel err = %.3f%%\n",
++                    IQ, avg_recall, avg_mass, mean_rel_err);
++        check(avg_recall >= 97.5 && avg_mass >= 99.95 && mean_rel_err < err_cap,
++              IQ == 4 ? "128K-context QsaIdxFp8Row (IQ=4 Qwen4) achieves >=97.5% exact recall, >=99.95% score mass retention, and <2.5% mean score error"
++                      : "128K-context QsaIdxFp8Row (IQ=64) achieves >=97.5% exact recall, >=99.95% score mass retention, and <1.0% mean score error");
+     }
+ 
+     return g_fail == 0 ? 0 : 1;
+diff --git a/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp b/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp
+index 4ff4f1137..90249c04b 100644
+--- a/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp
+@@ -47,9 +47,9 @@ struct Pools {
+ };
+ }  // namespace
+ 
+-int main(int argc, char** argv) {
+-    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
+-    const k::QsaShapes s = k::qsa_real_shapes();
++void run_for_shapes(const k::QsaShapes& s, int iters) {
++    std::printf("=== qsa_dec_attn_parity: n_head=%lld n_head_kv=%lld (G=%lld) ===\n",
++                (long long) s.n_head, (long long) s.n_head_kv, (long long) (s.n_head / s.n_head_kv));
+     const int H = (int) s.n_head_kv, D = (int) s.head_dim, NH = (int) s.n_head, P = (int) s.page_size;
+     const int max_cells = 40000, pages = max_cells / P, MAXQ = 8;
+     std::mt19937 rng(7);
+@@ -292,6 +292,8 @@ int main(int argc, char** argv) {
+             const double ur = 1e3 * ms_ref / iters, un = 1e3 * ms_new / iters;
+             std::printf("   bench: ref (attn+merge+gate) %7.2f us %6.1f GB/s | new %7.2f us %6.1f GB/s | %.2fx\n", ur,
+                         bytes / ur / 1e3, un, bytes / un / 1e3, ur / un);
++            cudaEventDestroy(e0);
++            cudaEventDestroy(e1);
+         }
+         cudaFree(ids);
+         cudaFree(scr_ref);
+@@ -349,7 +351,7 @@ int main(int argc, char** argv) {
+                 out[1] = down(out_new, (size_t) NH * D);
+                 double max_ref = 0, e_old = 0, e_new = 0, e_vs_old = 0;
+                 for (int h = 0; h < NH; ++h) {
+-                    const int kvh = h / 12;
++                    const int kvh = h / (NH / H);
+                     std::vector<double> sc;
+                     std::vector<int> rowv;
+                     for (int c = 0; c < w; ++c) {
+@@ -405,6 +407,18 @@ int main(int argc, char** argv) {
+         cudaFree(scr);
+         cudaFree(ids);
+     }
+-    std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK (bitwise)");
++    cudaStreamDestroy(st);
++    cudaFree(p.kq); cudaFree(p.vq); cudaFree(p.ks); cudaFree(p.vs); cudaFree(p.kp); cudaFree(p.vp); cudaFree(p.table);
++    cudaFree(q4_pool[0]); cudaFree(q4_pool[1]); cudaFree(nv4_pool[0]); cudaFree(nv4_pool[1]);
++    cudaFree(q); cudaFree(qfull); cudaFree(steps);
++    cudaFree(out_ref); cudaFree(out_new); cudaFree(gated_ref); cudaFree(gated_new);
++    cudaFree(out_fm); cudaFree(gated_fm); cudaFree(xq_ref); cudaFree(xq_fm);
++}
++
++int main(int argc, char** argv) {
++    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
++    run_for_shapes(k::qsa_qwen4_35b_shapes(), iters);
++    run_for_shapes(k::qsa_real_shapes(), iters);
++    std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK (bitwise, G=8 & G=12)");
+     return g_fail ? 1 : 0;
+ }
+diff --git a/tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp b/tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp
+index 357d11112..15b5fe0a8 100644
+--- a/tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp
+@@ -61,16 +61,11 @@ struct State {
+ };
+ }  // namespace
+ 
+-int main(int argc, char** argv) {
+-    const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
+-    const bool split = argc > 2 && std::atoi(argv[2]) != 0;
+-    const int fmt = argc > 3 ? std::atoi(argv[3]) : 0;   // 0=int8, 1=q4_0, 2=nvfp4, 3=nvfp4_rot
+-    const bool idx_fp8 = argc > 4 && std::atoi(argv[4]) != 0;
++void run_for_shapes(const k::QsaShapes& s, int iters, bool split, int fmt, bool idx_fp8) {
+     const bool q4 = fmt == 1;
+     const bool nvfp4 = fmt == 2 || fmt == 3;
+     const bool rot = fmt == 1 || fmt == 3;
+     const bool fp4 = q4 || nvfp4;
+-    const k::QsaShapes s = k::qsa_real_shapes();
+     const int NKV = (int) s.n_head_kv, HD = (int) s.head_dim, NH = (int) s.n_head, IQ = (int) s.idx_n_head,
+               ID = (int) s.idx_dim, P = (int) s.page_size;
+     const int max_cells = 4096, pages = max_cells / P, MT = 8;
+@@ -296,7 +291,8 @@ int main(int argc, char** argv) {
+     }
+     if (bad) ++g_fail;
+     const char* label = fmt == 3 ? "NVFP4(rot)" : fmt == 2 ? "NVFP4" : fmt == 1 ? "Q4_0" : "int8";
+-    std::printf("%s (idx_fp8=%d, split=%d): %d windows, %lld cells: %s\n", label, (int) idx_fp8, (int) split,
++    std::printf("[G=%lld] %s (idx_fp8=%d, split=%d): %d windows, %lld cells: %s\n",
++                (long long) (NH / NKV), label, (int) idx_fp8, (int) split,
+                 windows, (long long) p, bad ? "FAIL" : "bitwise");
+     for (int n : {1, 2, 3, 4, 8}) {
+         float ms[2] = {0, 0};
+@@ -318,7 +314,30 @@ int main(int argc, char** argv) {
+         const double bytes = (double) n * (row_bytes + pool_bytes);
+         std::printf("n %d: separate kernels %7.2f us | fused %6.2f us (%.1f GB/s) | %.2fx\n", n, 1e3 * ms[0] / iters,
+                     1e3 * ms[1] / iters, bytes / (1e6 * ms[1] / iters), ms[0] / ms[1]);
++        cudaEventDestroy(e0);
++        cudaEventDestroy(e1);
++    }
++    cudaStreamDestroy(cs);
++    cudaFree(d_table);
++    for (State& x : st) {
++        cudaFree(x.kq); cudaFree(x.vq); cudaFree(x.hkq); cudaFree(x.hvq);
++        cudaFree(x.k4); cudaFree(x.v4); cudaFree(x.hk4); cudaFree(x.hv4);
++        cudaFree(x.ks); cudaFree(x.vs); cudaFree(x.hks); cudaFree(x.hvs);
++        cudaFree(x.tail); cudaFree(x.dead); cudaFree(x.pooled); cudaFree(x.snap); cudaFree(x.bpos);
+     }
+-    std::printf("%s\n", g_fail ? "qsa_dec_fused_parity: FAIL" : "qsa_dec_fused_parity: OK (bitwise)");
++    cudaFree(kcur0); cudaFree(kcur[0]); cudaFree(kcur[1]); cudaFree(vcur); cudaFree(vrot); cudaFree(raw);
++    cudaFree(knorm); cudaFree(iknorm); cudaFree(qnorm); cudaFree(iqnorm); cudaFree(qfull);
++    cudaFree(qcur[0]); cudaFree(qcur[1]); cudaFree(qidx0); cudaFree(qidx[0]); cudaFree(qidx[1]);
++    cudaFree(steps); cudaFree(pos);
++}
++
++int main(int argc, char** argv) {
++    const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
++    const bool split = argc > 2 && std::atoi(argv[2]) != 0;
++    const int fmt = argc > 3 ? std::atoi(argv[3]) : 0;   // 0=int8, 1=q4_0, 2=nvfp4, 3=nvfp4_rot
++    const bool idx_fp8 = argc > 4 && std::atoi(argv[4]) != 0;
++    run_for_shapes(k::qsa_qwen4_35b_shapes(), iters, split, fmt, idx_fp8);
++    run_for_shapes(k::qsa_real_shapes(), iters, split, fmt, idx_fp8);
++    std::printf("%s\n", g_fail ? "qsa_dec_fused_parity: FAIL" : "qsa_dec_fused_parity: OK (bitwise, G=8 & G=12)");
+     return g_fail ? 1 : 0;
+ }
+diff --git a/tests/models/qwen4exp/kernels/qsa_mid_parity.cpp b/tests/models/qwen4exp/kernels/qsa_mid_parity.cpp
+index 36548f397..c4355bd6a 100644
+--- a/tests/models/qwen4exp/kernels/qsa_mid_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_mid_parity.cpp
+@@ -39,7 +39,7 @@ const Case CASES[] = {
+     {"Q6_K", 14, 210, {208, -1}}, {"Q8_0", 8, 34, {0, -1}},   {"Q4_K", 12, 144, {0, 2}}, {"Q5_K", 13, 176, {0, 2}},
+     {"IQ4_XS", 23, 136, {0, -1}}, {"Q3_K", 11, 110, {108, -1}}, {"Q2_0", 42, 18, {0, -1}},
+ };
+-constexpr int NIN = 2560, NOUT = 24 * 512, TM = 8;
++constexpr int TM = 8;
+ 
+ uint16_t sane_half(std::mt19937& rng) {
+     const uint32_t r = rng();
+@@ -54,7 +54,7 @@ double h2d(uint16_t h) {
+     return (h >> 15) ? -v : v;
+ }
+ 
+-int run_case(const Case& c, cudaStream_t s, bool bench) {
++int run_case(const Case& c, int NIN, int NOUT, cudaStream_t s, bool bench) {
+     int fails = 0;
+     std::mt19937 rng(4242u + (unsigned) c.type * 17u);
+     const std::size_t wbytes = k::native_mmvq_weight_bytes(c.type, NIN, NOUT);
+@@ -219,7 +219,10 @@ int main(int argc, char** argv) {
+     cudaStream_t s;
+     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+     int fails = 0;
+-    for (const Case& c : CASES) fails += run_case(c, s, bench && (c.type == 14 || c.type == 8));
+-    std::printf("qsa_mid_parity: %s\n", fails ? "FAIL" : "OK (bitwise)");
++    for (const auto& [nin, nout] : {std::pair{2048, 16 * 512}, std::pair{2560, 24 * 512}}) {
++        std::printf("=== qsa_mid_parity: NIN=%d NOUT=%d (G=%d) ===\n", nin, nout, (nout / 512) / 2);
++        for (const Case& c : CASES) fails += run_case(c, nin, nout, s, bench && (c.type == 14 || c.type == 8));
++    }
++    std::printf("qsa_mid_parity: %s\n", fails ? "FAIL" : "OK (bitwise, G=8 & G=12)");
+     return fails ? 1 : 0;
+ }
+diff --git a/tests/models/qwen4exp/kernels/qsa_parity.cpp b/tests/models/qwen4exp/kernels/qsa_parity.cpp
+index 3512a0b2c..c676bb833 100644
+--- a/tests/models/qwen4exp/kernels/qsa_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_parity.cpp
+@@ -384,7 +384,7 @@ int main(int argc, char** argv) {
+         }
+     }
+ 
+-    const basalt::kernels::QsaShapes S = basalt::kernels::qsa_real_shapes();
++    for (const basalt::kernels::QsaShapes& S : {basalt::kernels::qsa_qwen4_35b_shapes(), basalt::kernels::qsa_real_shapes()}) {
+     const int64_t NH = S.n_head, NKV = S.n_head_kv, HD = S.head_dim, IDXN = S.idx_n_head, IDXD = S.idx_dim,
+                   R = S.idx_block, TOPK = S.idx_top_k;
+     const int64_t MAXC = basalt::kernels::kTopkMaxCells;
+@@ -1547,6 +1547,7 @@ int main(int argc, char** argv) {
+         }
+         check(cudaStreamDestroy(cs), "csd");
+     }
++    } // end dual-geometry loop (G=8 & G=12)
+ 
+     std::printf("\nqsa: %d failures\n", g_bad);
+     if (g_bad) return 1;
+diff --git a/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp b/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
+index 0065a2574..45e1fb52c 100644
+--- a/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
+@@ -35,18 +35,17 @@ template <typename T> T* up(const std::vector<T>& h) {
+ float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
+ uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
+ 
+-int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0, 3 nvfp4
++int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0, 3 nvfp4
+     if (fmt == 2 || fmt == 3) {
+         int dev = 0, major = 0;
+         ck(cudaGetDevice(&dev), "device");
+         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
+         if (major < 8) {
+-            std::printf("SKIP %s ctx %lld: tensor-core kernel needs compute capability >= 8 (this device: %d)\n",
+-                        fmt == 3 ? "nvfp4" : "q4_0", (long long) ctx, major);
++            std::printf("SKIP G=%lld %s ctx %lld: tensor-core kernel needs compute capability >= 8 (this device: %d)\n",
++                        (long long) (s.n_head / s.n_head_kv), fmt == 3 ? "nvfp4" : "q4_0", (long long) ctx, major);
+             return 0;
+         }
+     }
+-    const k::QsaShapes s = k::qsa_real_shapes();
+     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
+     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
+     std::mt19937 rng(1234 + fmt);
+@@ -249,10 +248,11 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
+     const bool ok1 = fp16_tc ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
+     const bool ok2 = (fp16_tc ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
+     const char* fname = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
+-    std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
++    std::printf("%s [G=%lld] %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
+                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
+-                ok1 && ok2 ? "PASS" : "FAIL", fname, (long long) ctx, (long long) nq, err_old,
++                ok1 && ok2 ? "PASS" : "FAIL", (long long) (NH / NKV), fname, (long long) ctx, (long long) nq, err_old,
+                 err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new);
++    cudaEventDestroy(e0); cudaEventDestroy(e1);
+     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
+     cudaFree(scratch);
+     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
+@@ -272,14 +272,18 @@ int main(int argc, char** argv) {
+     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
+     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
+     int fails = 0;
+-    fails += run(1, ctx, nq, reps);
+-    fails += run(0, ctx, nq, reps);   // FP16 KV
+-    fails += run(2, ctx, nq, reps);   // Q4_0 KV
+-    fails += run(3, ctx, nq, reps);   // Native NVFP4 KV (warp-pipelined Tensor-Core mode 2)
+-    fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
+-    fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);
+-    fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);
+-    fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);
++    for (const k::QsaShapes& s : {k::qsa_qwen4_35b_shapes(), k::qsa_real_shapes()}) {
++        std::printf("=== qsa_prompt_attn_parity: n_head=%lld n_head_kv=%lld (G=%lld) ===\n",
++                    (long long) s.n_head, (long long) s.n_head_kv, (long long) (s.n_head / s.n_head_kv));
++        fails += run(s, 1, ctx, nq, reps);
++        fails += run(s, 0, ctx, nq, reps);   // FP16 KV
++        fails += run(s, 2, ctx, nq, reps);   // Q4_0 KV
++        fails += run(s, 3, ctx, nq, reps);   // Native NVFP4 KV (warp-pipelined Tensor-Core mode 2)
++        fails += run(s, 2, 1500, std::min<int64_t>(nq, 1500), reps);
++        fails += run(s, 3, 1500, std::min<int64_t>(nq, 1500), reps);
++        fails += run(s, 1, 1500, std::min<int64_t>(nq, 1500), reps);
++        fails += run(s, 1, 2100, std::min<int64_t>(nq, 256), reps);
++    }
+     std::printf("FAILURES: %d\n", fails);
+     return fails;
+ }
+diff --git a/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp b/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
+index 7bafb8b17..4d41ccba5 100644
+--- a/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
+@@ -53,9 +53,9 @@ template <typename T> size_t bad(const T* a, const T* b, size_t n) {
+ uint16_t f16(float x) { __half h = __float2half(x); uint16_t b; std::memcpy(&b, &h, 2); return b; }
+ 
+ constexpr int NSLOT = 8, NL = 2, MAXROWS = k::kQsaSegMaxRows, MAX_CELLS = 6144;
+-const k::QsaShapes S_ = k::qsa_real_shapes();
+-const int NKV = (int) S_.n_head_kv, HD = (int) S_.head_dim, NH = (int) S_.n_head, IQ = (int) S_.idx_n_head,
+-          ID = (int) S_.idx_dim, P = (int) S_.page_size, TS = (int) (S_.idx_block - 1) * ID;
++const k::QsaShapes S_BASE = k::qsa_real_shapes();
++const int NKV = (int) S_BASE.n_head_kv, HD = (int) S_BASE.head_dim, IQ = (int) S_BASE.idx_n_head,
++          ID = (int) S_BASE.idx_dim, P = (int) S_BASE.page_size, TS = (int) (S_BASE.idx_block - 1) * ID;
+ const int PAGES = MAX_CELLS / P, MAXB = MAX_CELLS / 4 + 2;
+ const size_t ROWS = (size_t) PAGES * NKV * P;
+ 
+@@ -144,8 +144,16 @@ struct Out {
+ };
+ }  // namespace
+ 
+-int main(int argc, char** argv) {
+-    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
++void free_slot(Slot& x) {
++    cudaFree(x.kq); cudaFree(x.vq); cudaFree(x.hkq); cudaFree(x.hvq);
++    cudaFree(x.ks); cudaFree(x.vs); cudaFree(x.hks); cudaFree(x.hvs);
++    cudaFree(x.kp); cudaFree(x.vp); cudaFree(x.table);
++    cudaFree(x.tail); cudaFree(x.dead); cudaFree(x.pooled); cudaFree(x.snap); cudaFree(x.bpos);
++}
++
++void run_for_shapes(const k::QsaShapes& S_, int iters) {
++    const int NH = (int) S_.n_head;
++    std::printf("=== qsa_seg_parity: n_head=%d n_head_kv=%d (G=%d) ===\n", NH, NKV, NH / NKV);
+     const k::RopeScaling& sc = k::rope_scaling();
+     const int cap = (int) k::qsa_selection_width(k::kTopkMaxCells, S_);
+     const size_t sf = k::qsa_decode_attn_scratch_floats(cap, S_);
+@@ -441,7 +449,29 @@ int main(int argc, char** argv) {
+         std::printf("S %d (%d rows): kv_post %6.1f -> %6.1f us | scores %6.1f -> %6.1f | attn+merge %6.1f -> %6.1f | commit "
+                     "(%d layers) %6.1f -> %6.1f   (per-segment launches -> one segment launch)\n",
+                     nseg, R, kv_s, kv_g, sc_s, sc_g, at_s, at_g, NL, cm_s, cm_g);
++        cudaEventDestroy(e0);
++        cudaEventDestroy(e1);
++    }
++    cudaStreamDestroy(cs);
++    for (int l = 0; l < NL; ++l) {
++        for (Slot& x : A[l]) free_slot(x);
++        for (Slot& x : B[l]) free_slot(x);
++        cudaFree(d_slots[l]);
+     }
+-    std::printf("%s\n", g_fail ? "qsa_seg_parity: FAIL" : "qsa_seg_parity: OK (bitwise)");
++    cudaFree(d_rows); cudaFree(d_segs);
++    cudaFree(kcur0); cudaFree(vcur); cudaFree(raw); cudaFree(qfull); cudaFree(qidx0);
++    cudaFree(knorm); cudaFree(iknorm); cudaFree(qnorm); cudaFree(iqnorm);
++    cudaFree(steps); cudaFree(pos_q); cudaFree(pos_k); cudaFree(pos_i); cudaFree(cpos);
++    for (Out& o : O) {
++        cudaFree(o.kcur); cudaFree(o.qcur); cudaFree(o.qidx); cudaFree(o.scores);
++        cudaFree(o.attn); cudaFree(o.gated); cudaFree(o.scratch); cudaFree(o.ids); cudaFree(o.xq);
++    }
++}
++
++int main(int argc, char** argv) {
++    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
++    run_for_shapes(k::qsa_qwen4_35b_shapes(), iters);
++    run_for_shapes(k::qsa_real_shapes(), iters);
++    std::printf("%s\n", g_fail ? "qsa_seg_parity: FAIL" : "qsa_seg_parity: OK (bitwise, G=8 & G=12)");
+     return g_fail ? 1 : 0;
+ }
+diff --git a/tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp b/tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp
+index 0d45a83b4..de519fb26 100644
+--- a/tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp
++++ b/tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp
+@@ -37,7 +37,8 @@
+ namespace {
+ namespace mmq = basalt::prefill::mmq;
+ 
+-constexpr int N = 2560, FF = 640, K = 10, GROUP = 16;
++int N = 2560, FF = 640, K = 10;
++constexpr int GROUP = 16;
+ 
+ void ck(cudaError_t e, const char* what) {
+     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+@@ -186,16 +187,16 @@ Routing sort_rows(const std::vector<int32_t>& ids, int E) {
+ struct MmqBufs {
+     Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
+     MmqBufs(const Pair& p, int64_t rows, int E)
+-        : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 1280 * 4), h((size_t) rows * FF * 4),
++        : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * (2 * FF) * 4), h((size_t) rows * FF * 4),
+           hq(mmq::q8_bytes(rows, FF)), dm((size_t) rows * N * 4), ident((size_t) rows * 4),
+-          bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::matrix_bytes(p.gu, 1280, N) + 4096),
++          bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::matrix_bytes(p.gu, (2 * FF), N) + 4096),
+           grp_d(GROUP * mmq::matrix_bytes(p.d, N, FF) + 4096) {}
+ };
+ // `direct`: no gathers - the products read the blobs where they are (a fixed stride apart, every expert with rows)
+ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const Routing& r, const float* x_dev,
+              const int32_t* src_dev, const std::vector<const uint8_t*>& blob, int64_t rows, cudaStream_t s,
+              bool direct = false, size_t stride = 0) {
+-    const size_t gub = mmq::matrix_bytes(p.gu, 1280, N), db = mmq::matrix_bytes(p.d, N, FF);
++    const size_t gub = mmq::matrix_bytes(p.gu, (2 * FF), N), db = mmq::matrix_bytes(p.d, N, FF);
+     const int E = (int) r.cnt.size();
+     std::vector<int32_t> order;
+     for (int e = 0; e < E; ++e) if (r.cnt[(size_t) e] > 0) order.push_back(e);
+@@ -227,12 +228,12 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
+         }
+         const uint8_t* b0 = blob[(size_t) order[j0]];
+         mmq::Product gu;
+-        gu.w = direct ? (const void*) b0 : b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = 1280; gu.w_cols = N;
++        gu.w = direct ? (const void*) b0 : b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = (2 * FF); gu.w_cols = N;
+         gu.expert_bytes = direct ? stride : gub;
+         gu.n = ngx; gu.xq = b.xq.p; gu.bounds = b.bounds.as<int32_t>() + j0; gu.ids = b.ident.as<int32_t>();
+-        gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 1280;
++        gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = (2 * FF);
+         ctx.run(gu, s);
+-        mmq::swiglu(b.gu.as<float>() + r0 * 1280, b.h.as<float>() + r0 * FF, nr, FF, false, s);
++        mmq::swiglu(b.gu.as<float>() + r0 * (2 * FF), b.h.as<float>() + r0 * FF, nr, FF, false, s);
+         mmq::quantize(b.h.as<float>() + r0 * FF, nullptr, b.hq.p, (int) p.d, FF, FF, nr, s);
+         mmq::Product dn;
+         dn.w = direct ? (const void*) (b0 + geo.down_off) : b.grp_d.p; dn.type = (int) p.d; dn.w_rows = N; dn.w_cols = FF;
+@@ -249,8 +250,8 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
+ struct F16Bufs {
+     Dev xs, gu, hh, dm, dq_gu, dq_d;
+     explicit F16Bufs(int64_t rows)
+-        : xs((size_t) rows * N * 2), gu((size_t) rows * 1280 * 4), hh((size_t) rows * FF * 2), dm((size_t) rows * N * 4),
+-          dq_gu((size_t) 1280 * N * 2), dq_d((size_t) N * FF * 2) {}
++        : xs((size_t) rows * N * 2), gu((size_t) rows * (2 * FF) * 4), hh((size_t) rows * FF * 2), dm((size_t) rows * N * 4),
++          dq_gu((size_t) (2 * FF) * N * 2), dq_d((size_t) N * FF * 2) {}
+ };
+ void run_f16(const Pair& p, const Geo& geo, basalt::prefill::Gemm& gemm, F16Bufs& b, const Routing& r,
+              const std::vector<const uint8_t*>& blob, cudaStream_t s) {
+@@ -262,8 +263,8 @@ void run_f16(const Pair& p, const Geo& geo, basalt::prefill::Gemm& gemm, F16Bufs
+         basalt::kernels::iq_dequant_gu_f16((int) p.gu, bl, bl + geo.up_off, FF, N, b.dq_gu.as<uint16_t>(), s);
+         basalt::kernels::iq_dequant_f16((int) p.d, bl + geo.down_off, (int64_t) N * FF, b.dq_d.as<uint16_t>(), s);
+         ck(cudaGetLastError(), "dequant");
+-        gemm.f16(b.xs.as<uint16_t>() + o0 * N, b.dq_gu.as<uint16_t>(), b.gu.as<float>() + o0 * 1280, ne, 1280, N);
+-        basalt::prefill::swiglu_interleaved(b.gu.as<float>() + o0 * 1280, b.hh.as<uint16_t>() + o0 * FF, ne, s);
++        gemm.f16(b.xs.as<uint16_t>() + o0 * N, b.dq_gu.as<uint16_t>(), b.gu.as<float>() + o0 * (2 * FF), ne, (2 * FF), N);
++        basalt::prefill::swiglu_interleaved(b.gu.as<float>() + o0 * (2 * FF), b.hh.as<uint16_t>() + o0 * FF, ne, s);
+         ck(cudaGetLastError(), "swiglu");
+         gemm.f16(b.hh.as<uint16_t>() + o0 * FF, b.dq_d.as<uint16_t>(), b.dm.as<float>() + o0 * N, ne, N, FF);
+     }
+@@ -507,8 +508,8 @@ void bench_pair(const Pair& p, cudaStream_t s) {
+     std::string err;
+     if (f16 && !gemm.init(s, 0, err)) throw std::runtime_error(err);
+     mmq::Context ctx;
+-    const double flop_e = 2.0 * (1280.0 * N + (double) N * FF);   // per row
+-    const double wbytes = (double) mmq::matrix_bytes(p.gu, 1280, N) + (double) mmq::matrix_bytes(p.d, N, FF);
++    const double flop_e = 2.0 * ((double) (2 * FF) * N + (double) N * FF);   // per row
++    const double wbytes = (double) mmq::matrix_bytes(p.gu, (2 * FF), N) + (double) mmq::matrix_bytes(p.d, N, FF);
+     std::printf("%s: one group of %d experts (weights %.2f MB each)\n", p.name, E, wbytes / 1e6);
+     std::printf("  %5s  %12s  %12s  %12s  %8s  %10s  %10s\n", "rows", "FP16 us/exp", "MMQ us/exp", "MMQ-k us/exp",
+                 "speedup", "MMQ TFLOP/s", "FP16 TFLOP/s");
+@@ -566,16 +567,22 @@ int main(int argc, char** argv) {
+                               {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, "Q6_K / Q8_0"},
+                               {GGML_TYPE_Q2_K, GGML_TYPE_Q8_0, "Q2_K / Q8_0"},
+                               {GGML_TYPE_Q3_K, GGML_TYPE_Q8_0, "Q3_K / Q8_0"}};
+-        for (const Pair& p : pairs)
+-            if (!mmq::fits((int) p.gu, 1280) || !mmq::fits((int) p.d, N))
+-                throw std::runtime_error(std::string(p.name) + ": MMQ does not take this pair");
+         cudaStream_t s = nullptr;
+         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+-        if (ref)
++        struct Shape { int n, ff, k; const char* tag; };
++        for (const Shape& sh : {Shape{2048, 512, 8, "Qwen4-35B-A3B (2048x512 top-8)"},
++                                Shape{2560, 640, 10, "Flash-Next (2560x640 top-10)"}}) {
++            N = sh.n; FF = sh.ff; K = sh.k;
++            std::printf("=== prefill_mmq_kq_test: %s ===\n", sh.tag);
+             for (const Pair& p : pairs)
+-                for (bool outliers : {false, true}) run_pair(p, outliers, s);
+-        if (bench)
+-            for (const Pair& p : pairs) bench_pair(p, s);
++                if (!mmq::fits((int) p.gu, 2 * FF) || !mmq::fits((int) p.d, N))
++                    throw std::runtime_error(std::string(p.name) + ": MMQ does not take this pair");
++            if (ref)
++                for (const Pair& p : pairs)
++                    for (bool outliers : {false, true}) run_pair(p, outliers, s);
++            if (bench)
++                for (const Pair& p : pairs) bench_pair(p, s);
++        }
+         ck(cudaStreamDestroy(s), "destroy");
+         std::printf("prefill K-quant MMQ parity passed\n");
+         return 0;
+-- 
+2.39.5
+
