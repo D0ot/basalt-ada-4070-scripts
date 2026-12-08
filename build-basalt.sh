@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASALT_DIR="$ROOT/Basalt-Ada"
 BIN_DIR="$BASALT_DIR/bin"
-DEFAULT_BUILD_DIR="Basalt-Ada/build-v13"
+DEFAULT_BUILD_DIR="Basalt-Ada/build-v14"
 SHIPPED_EXES=(basalt basalt-bench basalt-probe basalt-vision)
 
 usage() {

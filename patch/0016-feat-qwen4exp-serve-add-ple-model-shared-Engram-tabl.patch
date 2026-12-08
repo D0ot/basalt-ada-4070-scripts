@@ -1,0 +1,554 @@
+From 78c44c8b5fac63564102b33a02cb99b46468273b Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Tue, 8 Dec 2026 01:56:04 +0000
+Subject: [PATCH] feat(qwen4exp,serve): add --ple-model shared Engram table, 4M
+ row cache, and snapshot isolation
+
+- Add --ple-model FILE to qwen4exp so UD-IQ4_XS and UD-Q5_K_XL trunks can share
+  a high-precision Q8_0 (or BF16) per_layer_token_embd.weight table from another
+  .basalt pack or standalone .gguf without duplicating 20.3 GiB on disk.
+- Register external .basalt --ple-model files into gguf_virtual_registry()
+  concurrently alongside --model, allow section-backed Engram-only .basalt packs
+  without a gguf section, and fix PleTable::open's single-tensor size check on
+  virtual .basalt views plus closed-table gather_rows / head_dim guards.
+- Cross-check PLE head_dim, row count bounds, and qwen4exp.ple.* hash metadata
+  against the active trunk model at startup, and log table format + source path.
+- Raise Qwen4's default --ple-row-cache from 1M to 4M rows (~544 MiB at 136 B
+  Q8_0), covering 128K tokens of asynchronous prefill PLE warm-up (>65K chunk).
+- Fold external --ple-model path and file content sample hash into
+  conversation_identity() only when distinct from --model, isolating new shared
+  Q8_0 snapshots while keeping single-file GSQ snapshot hashes bit-identical.
+---
+ .../basalt/models/qwen4exp/kernels/ngram.hpp  |  3 +
+ include/basalt/models/qwen4exp/options.hpp    |  3 +-
+ src/core/model_file.cpp                       |  7 +-
+ src/models/qwen4exp/flags.cpp                 |  1 +
+ src/models/qwen4exp/kernels/ngram.cpp         | 16 ++++-
+ src/models/qwen4exp/load/ple_io.hpp           | 62 +++++++++++++++-
+ src/models/qwen4exp/load/qfn_run.cpp          | 32 +++++++--
+ src/models/qwen4exp/load/sessions.cpp         |  6 +-
+ src/models/qwen4exp/load/vision.cpp           | 46 +++++++++++-
+ src/models/qwen4exp/serve/conversation.cpp    | 10 ++-
+ src/program/cli/help.cpp                      |  4 +-
+ tests/models/qwen4exp/load/ple_io_test.cpp    | 70 +++++++++++++++++--
+ 12 files changed, 239 insertions(+), 21 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/ngram.hpp b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+index 681f93d73..1b0b9a9bb 100644
+--- a/include/basalt/models/qwen4exp/kernels/ngram.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+@@ -76,6 +76,8 @@ struct PleConsts {
+ PleConsts ple_artifact_consts();
+ /// Read PLE hash constants from a GGUF file (falls back to ple_artifact_consts() when keys are absent).
+ PleConsts ple_consts_from_gguf(const std::string& gguf_path);
++/// True when the GGUF (or registered virtual .basalt GGUF view) defines any qwen4exp.ple.* hash metadata key.
++bool ple_consts_present_in_gguf(const std::string& gguf_path);
+ 
+ /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
+ ///
+@@ -189,6 +191,7 @@ public:
+     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).
+     bool locked() const;
+     uint64_t rows() const;
++    int head_dim() const;
+     /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0" or "BF16".
+     const char* format() const;
+ 
+diff --git a/include/basalt/models/qwen4exp/options.hpp b/include/basalt/models/qwen4exp/options.hpp
+index 24faceadc..9d0c5e54c 100644
+--- a/include/basalt/models/qwen4exp/options.hpp
++++ b/include/basalt/models/qwen4exp/options.hpp
+@@ -8,7 +8,8 @@ namespace basalt::models::qwen4exp {
+ 
+ struct Options : CommonOptions {
+     Options() { ple_io = "auto"; }   // the n-gram table in RAM when it fits after the experts are placed, else direct
+-    int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
++    std::string ple_model;             ///< --ple-model: .basalt or .gguf supplying per_layer_token_embd.weight; empty = --model
++    int64_t ple_row_cache = 4 << 20;   ///< bounded row cache (4M rows: ~544 MiB at 136 B Q8_0, ~360 MiB at 90 B IQ4_NL); 0 disables
+     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
+     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
+     std::string dump_residual;
+diff --git a/src/core/model_file.cpp b/src/core/model_file.cpp
+index fff347648..1e39d9e55 100644
+--- a/src/core/model_file.cpp
++++ b/src/core/model_file.cpp
+@@ -390,9 +390,9 @@ bool ModelFile::register_gguf_view(std::string& err) const {
+         const Json* type_id = t.get("type_id");
+         const Json* shape = t.get("shape");
+         const Json* off = t.get("offset");
+-        if (gg == nullptr || type_id == nullptr || shape == nullptr || !shape->is_array() || off == nullptr ||
++        if (type_id == nullptr || shape == nullptr || !shape->is_array() || off == nullptr ||
+             shape->items.empty() || shape->items.size() > 4 || shape->count != shape->items.size()) {
+-            err = path_ + ": meta.tensors['" + name + "'] is malformed (or there is no gguf section)";
++            err = path_ + ": meta.tensors['" + name + "'] is malformed";
+             return false;
+         }
+         TensorInfo ti;
+@@ -407,6 +407,9 @@ bool ModelFile::register_gguf_view(std::string& err) const {
+                 err = path_ + ": tensor " + name + " names a missing section " + sn->s;
+                 return false;
+             }
++        } else if (sec == nullptr) {
++            err = path_ + ": meta.tensors['" + name + "'] has no section and there is no gguf section";
++            return false;
+         }
+         ti.offset = sec->offset + off->u64();
+         if (const Json* nb = t.get("bytes"))
+diff --git a/src/models/qwen4exp/flags.cpp b/src/models/qwen4exp/flags.cpp
+index 8d4546404..4511fd33e 100644
+--- a/src/models/qwen4exp/flags.cpp
++++ b/src/models/qwen4exp/flags.cpp
+@@ -28,6 +28,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
+     else if (a == "--dump-residual") o.dump_residual = args.next("--dump-residual");
+     else if (a == "--dump-mixed") o.dump_mixed = args.next("--dump-mixed");
+     else if (a == "--dump-routing") o.dump_routing = args.next("--dump-routing");
++    else if (a == "--ple-model") o.ple_model = args.next("--ple-model");
+     else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
+     else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(args.next("--ple-row-cache"));
+     else if (a == "--ple-inflight") o.ple_inflight = std::atoi(args.next("--ple-inflight"));
+diff --git a/src/models/qwen4exp/kernels/ngram.cpp b/src/models/qwen4exp/kernels/ngram.cpp
+index ad6d5aabd..6903ea8c3 100644
+--- a/src/models/qwen4exp/kernels/ngram.cpp
++++ b/src/models/qwen4exp/kernels/ngram.cpp
+@@ -54,6 +54,17 @@ PleConsts ple_consts_from_gguf(const std::string& gguf_path) {
+     return c;
+ }
+ 
++bool ple_consts_present_in_gguf(const std::string& gguf_path) {
++    try {
++        GgufFile f(gguf_path);
++        return f.get("qwen4exp.ple.layer_multipliers") != nullptr ||
++               f.get("qwen4exp.ple.head_vocab_sizes") != nullptr ||
++               f.get("qwen4exp.ple.head_offsets") != nullptr;
++    } catch (...) {
++        return false;
++    }
++}
++
+ PleConsts ple_artifact_consts() {
+     // the GGUF metadata, verbatim.  Written once here rather than derived, because `head_offsets` is
+     // ALSO in the metadata as its own array - and deriving one from the other would hide a mismatch between
+@@ -260,7 +271,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
+     // then fit inside the file at its own offset; alone in its shard (the original's shard 2) it fills it exactly.
+     const uint64_t need = impl_->n_rows * (uint64_t) impl_->rb;
+     const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
+-    const bool alone = impl_->file->tensors().size() == 1;
++    const bool alone = !impl_->file->is_virtual() && impl_->file->tensors().size() == 1;
+     if (alone ? need != have : t->offset + need > have) {
+         char buf[256];
+         std::snprintf(buf, sizeof buf,
+@@ -381,6 +392,7 @@ void PleTable::close() {
+     impl_->data = nullptr;
+     impl_->n_rows = 0;
+     impl_->rb = PLE_ROW_BYTES;
++    impl_->head_dim = ple_head_dim();
+     impl_->fmt = PleFormat::IQ4_NL;
+ }
+ 
+@@ -393,6 +405,7 @@ const char* PleTable::format() const {
+ }
+ PleIo PleTable::mode() const { return impl_->mode; }
+ uint64_t PleTable::rows() const { return impl_->n_rows; }
++int PleTable::head_dim() const { return impl_->head_dim; }
+ uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
+ 
+ bool PleTable::lock_in_ram(std::string& err, const std::string& source) {
+@@ -469,6 +482,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
+ }
+ 
+ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
++    if (!is_open()) { err = "PleTable::gather_rows on a closed table"; return false; }
+     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+     if (impl_->mode == PleIo::Direct) {
+         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
+diff --git a/src/models/qwen4exp/load/ple_io.hpp b/src/models/qwen4exp/load/ple_io.hpp
+index 8635d170f..eac6de6a8 100644
+--- a/src/models/qwen4exp/load/ple_io.hpp
++++ b/src/models/qwen4exp/load/ple_io.hpp
+@@ -1,7 +1,13 @@
+-// models/qwen4exp/load/ple_io.hpp - `--ple-io auto`: whether the n-gram table goes into RAM.
++// models/qwen4exp/load/ple_io.hpp - PLE I/O mode policy and `--ple-model` source/compatibility helpers.
+ #pragma once
+ 
++#include "basalt/models/qwen4exp/kernels/ngram.hpp"
++#include "basalt/models/qwen4exp/options.hpp"
++
+ #include <cstdint>
++#include <filesystem>
++#include <string>
++#include <system_error>
+ 
+ namespace basalt::models::qwen4exp::generate {
+ 
+@@ -13,4 +19,58 @@ inline bool ple_auto_ram(bool experts_whole, bool known, uint64_t available, uin
+     return experts_whole && known && available > reserve && available - reserve >= table_bytes;
+ }
+ 
++/// Active PLE source path: `--ple-model` when set, otherwise `--model`.
++inline const std::string& ple_model_source(const Options& o) {
++    return o.ple_model.empty() ? o.model : o.ple_model;
++}
++
++/// True when two model paths refer to the same underlying file (handling symlinks and relative paths, with a lexical
++/// fallback when files do not exist on disk yet).
++inline bool same_ple_model_path(const std::string& a, const std::string& b) {
++    if (a == b) return true;
++    if (a.empty() || b.empty()) return false;
++    std::error_code ec;
++    const bool ex_a = std::filesystem::exists(a, ec) && !ec;
++    ec.clear();
++    const bool ex_b = std::filesystem::exists(b, ec) && !ec;
++    if (ex_a && ex_b) {
++        ec.clear();
++        const bool eq = std::filesystem::equivalent(a, b, ec);
++        if (!ec) return eq;
++    }
++    ec.clear();
++    const auto ca = std::filesystem::weakly_canonical(a, ec);
++    if (ec) return false;
++    const auto cb = std::filesystem::weakly_canonical(b, ec);
++    if (ec) return false;
++    return ca == cb;
++}
++
++/// Minimum valid row count for `per_layer_token_embd.weight` implied by `head_offsets` + `head_vocab_sizes`.
++inline uint64_t ple_min_rows(const basalt::kernels::PleConsts& c) {
++    uint64_t need = 0;
++    for (int h = 0; h < basalt::kernels::PLE_N_HEADS; ++h) {
++        if (c.vocab[h] == 0 || c.offset[h] > UINT64_MAX - c.vocab[h]) return 0;
++        const uint64_t end = c.offset[h] + c.vocab[h];
++        if (end > need) need = end;
++    }
++    return need;
++}
++
++/// Converter packs may pad `per_layer_token_embd.weight` to a small block boundary (e.g. +90 rows to 128-row align),
++/// while an incompatible family table (e.g. 320M-row Qwen3.8 vs 160M-row Qwen4) differs by tens of millions of rows.
++inline bool ple_rows_compatible(uint64_t table_rows, const basalt::kernels::PleConsts& c, uint64_t max_pad = 4096) {
++    const uint64_t min_rows = ple_min_rows(c);
++    if (min_rows == 0 || table_rows < min_rows) return false;
++    return table_rows - min_rows <= max_pad;
++}
++
++inline bool ple_consts_equal(const basalt::kernels::PleConsts& a, const basalt::kernels::PleConsts& b) {
++    for (int i = 0; i < basalt::kernels::NGRAM_SIZE; ++i)
++        if (a.mult[i] != b.mult[i]) return false;
++    for (int h = 0; h < basalt::kernels::PLE_N_HEADS; ++h)
++        if (a.vocab[h] != b.vocab[h] || a.offset[h] != b.offset[h]) return false;
++    return true;
++}
++
+ }  // namespace basalt::models::qwen4exp::generate
+diff --git a/src/models/qwen4exp/load/qfn_run.cpp b/src/models/qwen4exp/load/qfn_run.cpp
+index df4cc9671..63b096979 100644
+--- a/src/models/qwen4exp/load/qfn_run.cpp
++++ b/src/models/qwen4exp/load/qfn_run.cpp
+@@ -1,6 +1,7 @@
+ // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
+ #include "basalt/core/diag.hpp"
+ #include "basalt/core/device.hpp"
++#include "basalt/core/model_format.hpp"
+ #include "basalt/core/shipped_profiles.hpp"
+ #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+@@ -8,6 +9,7 @@
+ #include "basalt/platform/file.hpp"
+ #include "../meta.hpp"
+ #include "context.hpp"
++#include "ple_io.hpp"
+ #include "../../../program/generate/run.hpp"
+ #include "models/qwen4exp/adapter.hpp"
+ 
+@@ -72,6 +74,25 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
+             return fatal_start_error(o.model + ": " + merr);
+         }
+         basalt::core::hc8_set_table(std::move(table));
++        // optional external PLE table (--ple-model): either another .basalt pack (registered into the virtual GGUF
++        // table alongside --model) or a standalone .gguf file
++        if (!o.ple_model.empty() && !same_ple_model_path(o.ple_model, o.model)) {
++            uint64_t ple_bytes = 0;
++            if (!basalt::platform::file_size(o.ple_model, ple_bytes) || ple_bytes == 0) {
++                return fatal_start_error("--ple-model " + o.ple_model + ": no such file, or it is empty");
++            }
++            uint8_t magic[sizeof(basalt::core::kModelMagic)] = {};
++            std::string perr;
++            if (ple_bytes >= sizeof(basalt::core::FileHeader) &&
++                basalt::core::read_range_at(basalt::core::FileRange(o.ple_model, 0, sizeof(magic)), 0, magic,
++                                            sizeof(magic), perr) &&
++                std::memcmp(magic, basalt::core::kModelMagic, sizeof(magic)) == 0) {
++                basalt::core::ModelFile ple_mf;
++                if (!ple_mf.open(o.ple_model, perr) || !ple_mf.load_meta(perr) || !ple_mf.register_gguf_view(perr)) {
++                    return fatal_start_error("--ple-model: " + perr);
++                }
++            }
++        }
+     }
+     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
+     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);
+@@ -154,15 +175,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
+     const bool no_spec = cli::normalize_speculation_options(o);
+     basalt::core::layer_set_shared_early(true);
+     {
+-        // the source tensors hold the PLE table
++        // the source tensors (or --ple-model when set) hold the PLE table
++        const std::string& ple_src = ple_model_source(o);
+         try {
+-            const basalt::GgufModel model(o.native_shards);
+-            if (model.find("per_layer_token_embd.weight") == nullptr) {
+-                basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", o.model.c_str());
++            const basalt::GgufModel ple_gguf({ple_src});
++            if (ple_gguf.find("per_layer_token_embd.weight") == nullptr) {
++                basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", ple_src.c_str());
+                 return 2;
+             }
+         } catch (const std::exception& e) {
+-            basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), e.what());
++            basalt::log::error("basalt generate", "%s: %s", ple_src.c_str(), e.what());
+             return 2;
+         }
+     }
+diff --git a/src/models/qwen4exp/load/sessions.cpp b/src/models/qwen4exp/load/sessions.cpp
+index 1628bbb1c..2f4b581f5 100644
+--- a/src/models/qwen4exp/load/sessions.cpp
++++ b/src/models/qwen4exp/load/sessions.cpp
+@@ -4,6 +4,7 @@
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "basalt/core/elastic_kv.hpp"
+ #include "context.hpp"
++#include "ple_io.hpp"
+ #include "../cli/kv_batch.hpp"
+ 
+ namespace basalt::models::qwen4exp::generate {
+@@ -213,8 +214,9 @@ int sessions(Context& context) {
+             basalt::log::error("basalt generate", "the PLE run is not ready after construction");
+             return 1;
+         }
+-        basalt::log::info("basalt generate", "PLE on, table %llu rows of %s",
+-                     (unsigned long long) ple_table.rows(), o.model.c_str());
++        const std::string& ple_src = ple_model_source(o);
++        basalt::log::info("basalt generate", "PLE on, table %llu rows (%s) of %s",
++                     (unsigned long long) ple_table.rows(), ple_table.format(), ple_src.c_str());
+     }
+     for (size_t i = 0; i < stages.size(); ++i) {
+         GpuStage& st = *stages[i];
+diff --git a/src/models/qwen4exp/load/vision.cpp b/src/models/qwen4exp/load/vision.cpp
+index 97ff65f6b..6e92f80f8 100644
+--- a/src/models/qwen4exp/load/vision.cpp
++++ b/src/models/qwen4exp/load/vision.cpp
+@@ -1,5 +1,6 @@
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "context.hpp"
++#include "ple_io.hpp"
+ 
+ namespace basalt::models::qwen4exp::generate {
+ 
+@@ -37,18 +38,20 @@ int vision(Context& context) {
+             pio.keepalive_window_s = 60.0;
+             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
+         }
+-        if (!ple_table.open(o.model, err, pio)) {
++        const std::string& ple_src = ple_model_source(o);
++        const bool external_ple = !same_ple_model_path(ple_src, o.model);
++        if (!ple_table.open(ple_src, err, pio)) {
+             return fatal_start_error(err);
+         }
+         if (pio.mode == basalt::kernels::PleIo::Direct) {
+             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
+             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
+             std::string dev;
+-            if (basalt::platform::disk_rotational(o.model, dev) == 1)
++            if (basalt::platform::disk_rotational(ple_src, dev) == 1)
+                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
+                                      "--ple-io direct reads it at random and can stall a prompt for minutes. "
+                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
+-                                     "recommended", o.model.c_str(), dev.c_str());
++                                     "recommended", ple_src.c_str(), dev.c_str());
+         }
+         if (pio.lock)
+             basalt::log::info("basalt generate", "PLE table %s (--ple-io ram) in %.1f s",
+@@ -107,6 +110,43 @@ int vision(Context& context) {
+         }
+         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
+         ss.ple.consts = basalt::kernels::ple_consts_from_gguf(o.native_shards.front());
++        if (ple_table.head_dim() != basalt::kernels::ple_head_dim()) {
++            basalt::log::error("basalt generate",
++                               "PLE table %s has head_dim %d, expected %d for %s",
++                               ple_src.c_str(), ple_table.head_dim(), basalt::kernels::ple_head_dim(), o.model.c_str());
++            return 2;
++        }
++        const bool trunk_has_consts = basalt::kernels::ple_consts_present_in_gguf(o.native_shards.front());
++        if (trunk_has_consts && !ple_rows_compatible(ple_table.rows(), ss.ple.consts)) {
++            basalt::log::error("basalt generate",
++                               "PLE table %s has %llu rows, incompatible with %s (expected >= %llu rows)",
++                               ple_src.c_str(), (unsigned long long) ple_table.rows(), o.model.c_str(),
++                               (unsigned long long) ple_min_rows(ss.ple.consts));
++            return 2;
++        }
++        if (external_ple) {
++            if (!trunk_has_consts) {
++                try {
++                    basalt::GgufFile trunk_gguf(o.native_shards.front());
++                    if (const auto* tt = trunk_gguf.find("per_layer_token_embd.weight");
++                        tt != nullptr && tt->shape.size() == 2 && tt->shape[1] != ple_table.rows()) {
++                        basalt::log::error("basalt generate",
++                                           "--ple-model %s has %llu rows, expected %llu rows to match %s",
++                                           ple_src.c_str(), (unsigned long long) ple_table.rows(),
++                                           (unsigned long long) tt->shape[1], o.model.c_str());
++                        return 2;
++                    }
++                } catch (...) {
++                }
++            }
++            if (basalt::kernels::ple_consts_present_in_gguf(ple_src) &&
++                !ple_consts_equal(ss.ple.consts, basalt::kernels::ple_consts_from_gguf(ple_src))) {
++                basalt::log::error("basalt generate",
++                                   "--ple-model %s has qwen4exp.ple.* hash constants that do not match %s",
++                                   ple_src.c_str(), o.model.c_str());
++                return 2;
++            }
++        }
+         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
+         ss.ple.table = &ple_table;
+         ss.ple.token = &ss.ple_token;
+diff --git a/src/models/qwen4exp/serve/conversation.cpp b/src/models/qwen4exp/serve/conversation.cpp
+index e7a93e9f0..9c54e7fc1 100644
+--- a/src/models/qwen4exp/serve/conversation.cpp
++++ b/src/models/qwen4exp/serve/conversation.cpp
+@@ -2,6 +2,7 @@
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "basalt/protocol.hpp"
+ #include "qfn_state.hpp"
++#include "../load/ple_io.hpp"
+ #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+ 
+ namespace basalt::models::qwen4exp::serve {
+@@ -47,7 +48,14 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
+     const int64_t geo[] = {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_v_heads, g.n_head_kv,
+                            g.head_dim, g.idx_key_dim, g.n_expert, g.n_ff};
+     h = conversation_store_hash(geo, sizeof geo, h);
+-    return basalt::core::conversation_store_hash_file(o.model, h);
++    h = basalt::core::conversation_store_hash_file(o.model, h);
++    const std::string& ple_src = generate::ple_model_source(o);
++    if (!generate::same_ple_model_path(ple_src, o.model)) {
++        static constexpr char kPleTag[] = " ple_model ";
++        h = conversation_store_hash(kPleTag, sizeof(kPleTag) - 1, h);
++        h = basalt::core::conversation_store_hash_file(ple_src, h);
++    }
++    return h;
+ }
+ 
+ // Save only on a switch/rewind, not on each continuing request. No graph
+diff --git a/src/program/cli/help.cpp b/src/program/cli/help.cpp
+index e780927ee..05e6db791 100644
+--- a/src/program/cli/help.cpp
++++ b/src/program/cli/help.cpp
+@@ -22,10 +22,12 @@ void usage() {
+                  "                       instead of the engine's own for the model\n"
+                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
+                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
++                 "  --ple-model FILE     read per_layer_token_embd.weight from another .basalt pack or standalone .gguf\n"
++                 "                       instead of --model (e.g. share a Q8_0 Engram table across trunk quantizations)\n"
+                  "  --ple-io direct|ram|auto  n-gram table reads. direct (default): 4 KiB SSD\n"
+                  "                       reads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start;\n"
+                  "                       auto (Qwen4's default): ram once the experts are placed, when the RAM left holds the table above the reserve, else direct\n"
+-                 "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
++                 "  --ple-row-cache N    bounded cache of fetched rows (default 4194304 on Qwen4, ~544 MiB for Q8_0; 0 = off)\n"
+                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
+                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
+                  "  --kv fp16|int8       KV storage: int8 codes + fp16 scale per 64 values, half the\n"
+diff --git a/tests/models/qwen4exp/load/ple_io_test.cpp b/tests/models/qwen4exp/load/ple_io_test.cpp
+index 950653e84..5b6faf117 100644
+--- a/tests/models/qwen4exp/load/ple_io_test.cpp
++++ b/tests/models/qwen4exp/load/ple_io_test.cpp
+@@ -1,9 +1,11 @@
+-// tests/models/qwen4exp/load/ple_io_test.cpp - --ple-io auto: when the n-gram table goes into RAM (host only)
++// tests/models/qwen4exp/load/ple_io_test.cpp - --ple-io auto & --ple-model source/compatibility helpers (host only)
+ #include "basalt/models/qwen4exp/options.hpp"
+ #include "models/qwen4exp/load/ple_io.hpp"
+ 
+ #include <cstdint>
+ #include <cstdio>
++#include <filesystem>
++#include <fstream>
+ 
+ static int failures = 0;
+ static void check(bool ok, const char* what) {
+@@ -12,12 +14,72 @@ static void check(bool ok, const char* what) {
+ }
+ 
+ int main() {
+-    using basalt::models::qwen4exp::generate::ple_auto_ram;
++    using namespace basalt::models::qwen4exp::generate;
+     constexpr uint64_t GiB = 1ull << 30;
+-    const uint64_t table = 21760487424ull;   // 160003584 rows x 136 B
++    const uint64_t table = 21760487424ull;   // 160003584 rows x 136 B (Qwen4-35B-A3B Q8_0)
+     const uint64_t reserve = 4 * GiB;
+ 
+-    check(basalt::models::qwen4exp::Options().ple_io == "auto", "Qwen4's default is auto");
++    basalt::models::qwen4exp::Options opt;
++    check(opt.ple_io == "auto", "Qwen4's default is auto");
++    check(opt.ple_row_cache == (4LL << 20), "Qwen4's default ple_row_cache is 4M rows");
++    check(opt.ple_model.empty(), "ple_model defaults to empty (use --model)");
++    opt.model = "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt";
++    check(ple_model_source(opt) == opt.model, "ple_model_source falls back to --model");
++    opt.ple_model = "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt";
++    check(ple_model_source(opt) == opt.ple_model, "ple_model_source prefers --ple-model when set");
++    check(!same_ple_model_path(opt.ple_model, opt.model), "distinct model and ple_model paths are not treated as same");
++    check(same_ple_model_path(opt.model, opt.model), "identical path matches itself");
++
++    // Verify filesystem equivalence across relative / symlinked paths
++    {
++        const auto tmp = std::filesystem::temp_directory_path() / "basalt_ple_io_test_dir";
++        std::error_code ec;
++        std::filesystem::remove_all(tmp, ec);
++        std::filesystem::create_directories(tmp / "sub", ec);
++        const auto f1 = tmp / "a.basalt";
++        const auto f2 = tmp / "b.basalt";
++        {
++            std::ofstream(f1) << "pack-a";
++            std::ofstream(f2) << "pack-b";
++        }
++        const auto rel_f1 = tmp / "sub" / ".." / "a.basalt";
++        check(same_ple_model_path(f1.string(), rel_f1.string()), "dot-dot relative path matches canonical file");
++        check(!same_ple_model_path(f1.string(), f2.string()), "two distinct files on disk do not match");
++        const auto sym = tmp / "a_link.basalt";
++        std::filesystem::create_symlink(f1, sym, ec);
++        if (!ec) {
++            check(same_ple_model_path(f1.string(), sym.string()), "symlink to same pack matches canonical file");
++        }
++        std::filesystem::remove_all(tmp, ec);
++    }
++
++    // Row bounds & hash constant equality checks
++    {
++        basalt::kernels::PleConsts c{};
++        c.mult[0] = 23703573157769ull;
++        c.mult[1] = 20109073645365ull;
++        c.mult[2] = 8052911324071ull;
++        uint64_t off = 0;
++        for (int h = 0; h < basalt::kernels::PLE_N_HEADS; ++h) {
++            c.offset[h] = off;
++            c.vocab[h] = 10000220ull + (uint64_t) h;
++            off += c.vocab[h];
++        }
++        check(ple_min_rows(c) == off, "ple_min_rows sums 16 head vocab spans");
++        check(ple_rows_compatible(off, c), "exact row count is compatible");
++        check(ple_rows_compatible(off + 90, c), "128-row alignment padding (+90 rows) is compatible");
++        check(!ple_rows_compatible(off - 1, c), "truncated table (1 row short) is rejected");
++        check(!ple_rows_compatible(off + 1000000ull, c), "wrong-family table (+1M rows) is rejected");
++
++        basalt::kernels::PleConsts c2 = c;
++        check(ple_consts_equal(c, c2), "identical PleConsts compare equal");
++        c2.vocab[15] += 2;
++        check(!ple_consts_equal(c, c2), "modified head_vocab_sizes is detected");
++        c2 = c;
++        c2.mult[1] ^= 1ull;
++        check(!ple_consts_equal(c, c2), "modified layer_multipliers is detected");
++    }
++
+     check(ple_auto_ram(true, true, 30 * GiB, reserve, table), "the RAM left holds the table and the reserve: RAM");
+     check(!ple_auto_ram(true, true, 20 * GiB, reserve, table), "it does not: direct");
+     check(ple_auto_ram(true, true, reserve + table, reserve, table), "exactly the table above the reserve: RAM");
+-- 
+2.39.5
+

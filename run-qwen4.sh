@@ -9,69 +9,71 @@ PY="$BASALT_DIR/.venv/bin/python"
 
 usage() {
   cat <<'EOF'
-Usage: ./run-qwen4.sh [--build <v12|v11|v10-gsq|v10|bin>] [MODE] [extra basalt serve args...]
+Usage: ./run-qwen4.sh [--build <v14|v13|v12|v11|bin>] [MODE] [extra basalt serve args...]
 
-Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs):
+Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs, all defaulting to
+`--ple-io direct` + `--ple-row-cache 4194304` [~544 MiB] + shared Q8_0 Engram table):
 
-  1. Coding Agent (UD-IQ4_XS · alias: qwen4-35b-a3b-ud-iq4_xs):
-     iq4 | code               [DEFAULT] 256K int8 KV + DFlash2 Listed + spec=8 + 4,941 VRAM slots (qwen4-iq4-256k.json)
-     iq4-512k | 512k          512K k8v4 KV (native 1M RoPE) + DFlash2 Listed + spec=8 for full-repo audits (qwen4-iq4-512k.json)
+  1. Coding Agent (UD-IQ4_XS · alias: qwen4-35b-a3b-ud-iq4_xs · shared Q8_0 Engram):
+     iq4 | code               [DEFAULT] 256K int8 KV + DFlash2 Listed + Direct Q8_0 PLE (4M cache, qwen4-iq4-256k.json)
+     iq4-512k | 512k          512K k8v4 KV (native 1M RoPE) + DFlash2 Listed + Direct Q8_0 PLE (qwen4-iq4-512k.json)
 
-  2. Technical Research & Deep Learning (UD-Q5_K_XL · alias: qwen4-35b-a3b-ud-q5_k_xl):
-     q5 | research            256K int8 KV + DFlash2 Listed + spec=8 + RAM PLE (qwen4-q5-256k.json)
-     q5-lowram | q5-direct    Same as q5 + `--ple-io direct` (saves ~14.3 GiB RAM alongside IDE/containers)
-     q5-auto                  Same as q5 + `--ple-io auto` (locks PLE in RAM only if room stays above reserve)
-     q5-512k                  512K k8v4 KV (native 1M RoPE) + DFlash2 Listed + NVMe Direct PLE (qwen4-q5-512k.json)
+  2. Technical Research & Deep Learning (UD-Q5_K_XL · alias: qwen4-35b-a3b-ud-q5_k_xl · shared Q8_0 Engram):
+     q5 | research            256K int8 KV + DFlash2 Listed + Direct Q8_0 PLE (saves ~13.8-19.7 GiB RAM, qwen4-q5-256k.json)
+     q5-512k                  512K k8v4 KV (native 1M RoPE) + DFlash2 Listed + Direct Q8_0 PLE (qwen4-q5-512k.json)
 
-  3. Daily Multi-Task Agent / Hermes Agent (parallel=2 · kv-pool=true):
-     iq4-dual | hermes | dual 2 concurrent slots up to 256K int8 KV + lossless MTP spec=8 (qwen4-iq4-dual.json)
-     q5-dual | q5-hermes      2 concurrent slots up to 256K int8 KV + lossless MTP + Direct PLE (qwen4-q5-dual.json)
+  3. Daily Multi-Task Agent / Hermes Agent (parallel=2 · kv-pool=true · shared Q8_0 Engram):
+     iq4-dual | hermes | dual 2 concurrent slots up to 256K int8 KV + lossless MTP v2 + Direct Q8_0 PLE (qwen4-iq4-dual.json)
+     q5-dual | q5-hermes      2 concurrent slots up to 256K int8 KV + lossless MTP v2 + Direct Q8_0 PLE (qwen4-q5-dual.json)
 
   4. High-Residency 3.25-bpw RCO + INT8 Engram (GSQ-RCO-IQ3_XXS · alias: qwen4-35b-a3b-gsq-rco-iq3_xxs):
-     gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + spec=8 + RAM Q8_0 PLE (7,333 VRAM slots, qwen4-gsq-256k.json)
-     gsq-lowram | gsq-direct  Same as gsq + `--ple-io direct` (saves ~20.3 GiB RAM via NVMe Direct PLE)
-     gsq-auto                 Same as gsq + `--ple-io auto` (locks Q8_0 PLE in RAM only if room stays above reserve)
+     gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + Direct Q8_0 PLE (7,333 VRAM slots, qwen4-gsq-256k.json)
      gsq-512k                 512K k8v4 KV (native 1M RoPE) + DFlash2 Listed + Direct Q8_0 PLE (qwen4-gsq-512k.json)
      gsq-dual | gsq-hermes    2 concurrent slots up to 256K int8 KV + Direct Q8_0 PLE (qwen4-gsq-dual.json)
 
   5. Zero-file CLI diagnostic overlays:
-     iq4-lowram               UD-IQ4_XS 256K + `--ple-io direct`
-     iq4-mtp | gsq-mtp        256K + `--drafter mtp` (lossless MTP comparison)
-     iq4-nomtp | gsq-nomtp    256K + `--spec 0 --suffix-draft 0` (pure AR baseline)
+     iq4-ram | q5-ram | gsq-ram       256K + `--ple-io ram` (lock full 20.3 GiB Q8_0 PLE in RAM for A/B comparison)
+     iq4-auto | q5-auto | gsq-auto    256K + `--ple-io auto` (lock PLE in RAM only if room stays above reserve)
+     iq4-lowram | q5-lowram | gsq-lowram  Compatibility aliases for default `--ple-io direct`
+     iq4-mtp | q5-mtp | gsq-mtp       256K + `--drafter mtp` (lossless MTP v2 comparison)
+     iq4-nomtp | q5-nomtp | gsq-nomtp 256K + `--spec 0 --suffix-draft 0` (pure AR baseline)
 
 Wrapper flags:
-  --build <v12|v11|v10-gsq|v10|bin>   Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
+  --build <v14|v13|v12|bin>     Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
 
 Common CLI override flags (passed directly to `basalt serve`, overriding JSON values):
   --port 8081                   Bind alternate port
   --host 0.0.0.0 --api-key K    Listen on LAN (requires --api-key or --api-key-file)
   --drafter auto|dflash2|mtp    Override speculative drafter
   --reasoning-effort high       Default effort: none|low|medium|high|xhigh|max
-  --ple-io direct|ram           Override Engram/PLE table I/O mode
+  --ple-io direct|ram|auto      Override Engram/PLE table I/O mode
+  --ple-row-cache 4194304       Override bounded PLE row cache capacity (rows; 0 = off)
+  --ple-model /path/to.basalt   Override external Engram/PLE source file
   --temperature 0.6             Override default temperature when client omits it
   --idle-sleep 1800             Seconds before releasing VRAM while keeping RAM experts (0=off)
   --request-lines               Print one summary line per request to stdout
   --debug                       Verbose request and raw output logging
 
 Environment variables:
-  BASALT_BUILD=v12              Same as --build v12
+  BASALT_BUILD=v14              Same as --build v14
   PORT=8081                     Shortcut for --port 8081
   HOST=127.0.0.1                Shortcut for --host 127.0.0.1
-  BASALT_MODEL=/path/to.basalt  Run the chosen preset with a different .basalt model file
+  BASALT_MODEL=/path/to.basalt  Run the chosen preset with a different .basalt trunk file
+  BASALT_PLE_MODEL=/path|self   Override `ple-model` (`self` removes `ple-model` to use trunk's built-in table)
   LOG_FILE=/path/to.log         Tee stdout/stderr to a log file
 
 Examples:
   ./run-qwen4.sh
   ./run-qwen4.sh q5
-  ./run-qwen4.sh q5-lowram --request-lines
+  ./run-qwen4.sh gsq --request-lines
+  ./run-qwen4.sh BASALT_PLE_MODEL=self iq4   # diagnostic A/B using IQ4's built-in IQ4_NL table
   ./run-qwen4.sh hermes --port 8081
-  ./run-qwen4.sh --build v9 iq4 --port 8081
 EOF
 }
 
 BUILD_SEL="${BASALT_BUILD:-}"
 if [[ "${1:-}" == "--build" ]]; then
-  BUILD_SEL="${2:?--build requires a version or directory (e.g. v10, v9, bin)}"
+  BUILD_SEL="${2:?--build requires a version or directory (e.g. v14, v13, bin)}"
   shift 2
 elif [[ "${1:-}" == --build=* ]]; then
   BUILD_SEL="${1#--build=}"
@@ -104,6 +106,10 @@ resolve_bin_dir() {
   br="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
   if [[ "$br" =~ ^iter/(v[0-9A-Za-z._-]+)$ ]] && [[ -x "$BASALT_DIR/build-${BASH_REMATCH[1]}/basalt" ]]; then
     echo "$BASALT_DIR/build-${BASH_REMATCH[1]}"
+  elif [[ -x "$BASALT_DIR/build-v14/basalt" ]]; then
+    echo "$BASALT_DIR/build-v14"
+  elif [[ -x "$BASALT_DIR/build-v13/basalt" ]]; then
+    echo "$BASALT_DIR/build-v13"
   elif [[ -x "$BASALT_DIR/build-v12/basalt" ]]; then
     echo "$BASALT_DIR/build-v12"
   else
@@ -115,7 +121,7 @@ BIN_DIR="$(resolve_bin_dir "$BUILD_SEL")"
 BIN="$BIN_DIR/basalt"
 if [[ ! -x "$BIN" ]]; then
   echo "ERROR: Engine binary not found or not executable: $BIN" >&2
-  echo "       Run './build-basalt.sh ${BUILD_SEL:-v12}' first or check './build-basalt.sh --list'." >&2
+  echo "       Run './build-basalt.sh ${BUILD_SEL:-v14}' first or check './build-basalt.sh --list'." >&2
   exit 1
 fi
 
@@ -137,12 +143,36 @@ case "$MODE" in
   iq4-dual|hermes|dual)
     CFG="$CFG_DIR/qwen4-iq4-dual.json"
     ;;
+  iq4-lowram|iq4-direct)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"
+    MODE_OVERRIDES+=(--ple-io direct)
+    ;;
+  iq4-ram)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"
+    MODE_OVERRIDES+=(--ple-io ram)
+    ;;
+  iq4-auto)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"
+    MODE_OVERRIDES+=(--ple-io auto)
+    ;;
+  iq4-mtp)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"
+    MODE_OVERRIDES+=(--drafter mtp)
+    ;;
+  iq4-nomtp)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"
+    MODE_OVERRIDES+=(--spec 0 --suffix-draft 0)
+    ;;
   q5|research|q5-256k)
     CFG="$CFG_DIR/qwen4-q5-256k.json"
     ;;
   q5-lowram|q5-direct)
     CFG="$CFG_DIR/qwen4-q5-256k.json"
     MODE_OVERRIDES+=(--ple-io direct)
+    ;;
+  q5-ram)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"
+    MODE_OVERRIDES+=(--ple-io ram)
     ;;
   q5-auto)
     CFG="$CFG_DIR/qwen4-q5-256k.json"
@@ -154,16 +184,12 @@ case "$MODE" in
   q5-dual|q5-hermes)
     CFG="$CFG_DIR/qwen4-q5-dual.json"
     ;;
-  iq4-lowram|iq4-direct)
-    CFG="$CFG_DIR/qwen4-iq4-256k.json"
-    MODE_OVERRIDES+=(--ple-io direct)
-    ;;
-  iq4-mtp)
-    CFG="$CFG_DIR/qwen4-iq4-256k.json"
+  q5-mtp)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"
     MODE_OVERRIDES+=(--drafter mtp)
     ;;
-  iq4-nomtp)
-    CFG="$CFG_DIR/qwen4-iq4-256k.json"
+  q5-nomtp)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"
     MODE_OVERRIDES+=(--spec 0 --suffix-draft 0)
     ;;
   gsq|iq3|gsq-256k)
@@ -172,6 +198,10 @@ case "$MODE" in
   gsq-lowram|gsq-direct|iq3-lowram)
     CFG="$CFG_DIR/qwen4-gsq-256k.json"
     MODE_OVERRIDES+=(--ple-io direct)
+    ;;
+  gsq-ram|iq3-ram)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"
+    MODE_OVERRIDES+=(--ple-io ram)
     ;;
   gsq-auto|iq3-auto)
     CFG="$CFG_DIR/qwen4-gsq-256k.json"
@@ -215,21 +245,38 @@ cleanup() {
   [[ -n "$TMP_CFG" && -f "$TMP_CFG" ]] && rm -f "$TMP_CFG"
 }
 
-if [[ -n "${BASALT_MODEL:-}" ]]; then
-  if [[ ! -f "$BASALT_MODEL" ]]; then
+if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
+  if [[ -n "${BASALT_MODEL:-}" && ! -f "$BASALT_MODEL" ]]; then
     echo "BASALT_MODEL not found: $BASALT_MODEL" >&2
+    exit 1
+  fi
+  if [[ -n "${BASALT_PLE_MODEL:-}" && "${BASALT_PLE_MODEL}" != "self" && ! -f "$BASALT_PLE_MODEL" ]]; then
+    echo "BASALT_PLE_MODEL not found: $BASALT_PLE_MODEL" >&2
     exit 1
   fi
   TMP_CFG="$(mktemp /tmp/basalt-config-XXXXXX.json)"
   trap cleanup EXIT INT TERM
-  "$PY" - "$CFG" "$TMP_CFG" "$BASALT_MODEL" <<'PYEOF'
-import json, sys
-src, dst, model = sys.argv[1], sys.argv[2], sys.argv[3]
+  "$PY" - "$CFG" "$TMP_CFG" "${BASALT_MODEL:-}" "${BASALT_PLE_MODEL:-}" <<'PYEOF'
+import json, os, pathlib, sys
+src, dst, model, ple_model = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with open(src, "r", encoding="utf-8") as f:
     data = json.load(f)
-data["models"][0]["model"] = model
-if "expert-profile-save" in data["models"][0]:
-    data["models"][0]["expert-profile-save"] = model + ".prof"
+m = data["models"][0]
+if model:
+    m["model"] = os.path.abspath(model)
+    if "expert-profile-save" in m:
+        m["expert-profile-save"] = m["model"] + ".prof"
+    # If default shared ple-model is missing on an alternate host, check sibling GSQ pack or fall back to trunk
+    if not ple_model and "ple-model" in m and not os.path.isfile(m["ple-model"]):
+        sib = pathlib.Path(m["model"]).parent / os.path.basename(m["ple-model"])
+        if sib.is_file():
+            m["ple-model"] = str(sib)
+        else:
+            m.pop("ple-model", None)
+if ple_model == "self":
+    m.pop("ple-model", None)
+elif ple_model:
+    m["ple-model"] = os.path.abspath(ple_model)
 with open(dst, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2, ensure_ascii=False)
 PYEOF

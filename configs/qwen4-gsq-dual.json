@@ -18,6 +18,7 @@
       "answer-room": "auto",
       "thinking-loop-tokens": 256,
       "ple-io": "direct",
+      "ple-row-cache": 4194304,
       "prefill-cpu-share": 0.5,
       "fit-max-tokens": true,
       "idle-sleep": 1800,
