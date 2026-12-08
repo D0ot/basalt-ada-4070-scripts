@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# Self-contained, deterministic Iteration 13 (iter/v13) verification, ABBA ablation & 3-tier (GSQ / IQ4 / Q5 5-bit) suite.
+# Self-contained, deterministic Iteration 14 (iter/v14) verification, ABBA ablation & 3-tier (GSQ / IQ4 / Q5 5-bit) suite.
 # Covers:
-#   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K) + 15-topic patch audit + unit/self-tests
-#   Stage 1: 30+ unit/AVX-512/MMQ/QSA/KV/sm_89 CUDA parity gates (dense_tc_parity, shared_expert_parity, hc_fused_parity, 40-layer dec_moe_parity)
-#   Stage 2: Seeded basalt-bench (--seed 42, rd=0.0) across GSQ-RCO (3.25-bit), UD-IQ4_XS (4.25-bit), and UD-Q5_K_XL (5-bit, ON by default)
-#            with ABBA ablations for patch/0012 (DFlash2 B=5/8 single-graph), patch/0013 (BASALT_SH_DTC), patch/0014 (BASALT_DTC_MASK),
-#            and patch/0015 (BASALT_SUB8_GY) + RAM vs Direct NVMe PLE comparisons
+#   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K, ple-io=direct, ple-row-cache=4M, shared Q8_0 ple-model) + 17-patch audit + unit/self-tests
+#   Stage 1: 30+ unit/AVX-512/MMQ/QSA/KV/sm_89 CUDA parity gates (including qwen4exp_ple_io_test, ple_reader_test, kv_q4_parity, qsa_dec_attn_parity)
+#   Stage 2: Seeded basalt-bench (--seed 42, rd=0.0) across GSQ-RCO, UD-IQ4_XS, and UD-Q5_K_XL comparing v13 baseline vs v14 shared Q8_0 Direct+4M vs self Direct+4M vs RAM
 #   Stage 3: Live ~13.8K <think>+C++20 HTTP streaming across GSQ / IQ4 / Q5 + parallel=2 dual-slot BASALT_DUAL_MTP_TH=0 vs auto ABBA
 #   Stage 4: Optional --with-rd-eval and --with-longctx (64K->192K 3-needle check)
 #   Stage 5: Synthesizes docs/basalt_ada_test_results_iteration14.md
@@ -18,14 +16,15 @@ else
   ROOT="$SCRIPT_DIR"
 fi
 BASALT_DIR="$ROOT/Basalt-Ada"
-BUILD_DIR="${BUILD_DIR:-$BASALT_DIR/build-v13}"
-BASELINE_VER="${BASELINE_VER:-v12}"
+BUILD_DIR="${BUILD_DIR:-$BASALT_DIR/build-v14}"
+BASELINE_VER="${BASELINE_VER:-v13}"
 PY="$BASALT_DIR/.venv/bin/python"
 [[ -x "$PY" ]] || PY="python3"
 
 IQ4_PACK="${IQ4_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt}"
 GSQ_PACK="${GSQ_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt}"
 Q5_PACK="${Q5_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-Q5_K_XL.basalt}"
+PLE_Q8_GGUF="${PLE_Q8_GGUF:-/mnt/storage/doot/models/ista-lab-qwen4/Qwen4-35B-A3B-ngram-Q8_0.gguf}"
 GSQ_GGUF="${GSQ_GGUF:-/mnt/storage/doot/models/ista-lab-qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
 
 REPS=2
@@ -50,16 +49,15 @@ WORK_DIR="/tmp/basalt-iter14-results-$STAMP"
 
 usage() {
   cat <<'EOF'
-Usage: ./tests/test-iter13.sh [options]
+Usage: ./tests/test-iter14.sh [options]
 
-Self-contained Iteration 13 (iter/v13) bitwise parity, ABBA ablation (DFlash2 monolithic B=5/8 graph,
-BASALT_SH_DTC, BASALT_DTC_MASK=63, BASALT_SUB8_GY=8, BASALT_DUAL_MTP_TH), and 3-tier (GSQ-RCO /
-UD-IQ4_XS / 5-bit UD-Q5_K_XL) benchmark suite.
+Self-contained Iteration 14 (iter/v14) bitwise parity, shared Q8_0 Engram (`--ple-model`), `direct + 4M` row cache,
+and 3-tier (GSQ-RCO / UD-IQ4_XS / 5-bit UD-Q5_K_XL) benchmark suite.
 All standard stages strictly enforce `relaxed-drafting = 0.0`, `"vision": "off"`, and `--seed 42`.
 
 Options:
-  --build                   Run `./build-basalt.sh v14 --testing` automatically if build-v13 is missing
-  --baseline-build <VER>    Baseline build version for side-by-side comparison (default: v12)
+  --build                   Run `./build-basalt.sh v14 --testing` automatically if build-v14 is missing
+  --baseline-build <VER>    Baseline build version for side-by-side comparison (default: v13)
   --workdir <DIR>           Reuse/write into a specific work directory
   --gguf <FILE.gguf>        Raw GSQ-RCO shard-1 GGUF for 40-layer real-weight `dec_moe_parity` & sub8 micro-bench
   --with-q5                 Include 5-bit UD-Q5_K_XL across Stage 2 & Stage 3 (enabled by default)
@@ -136,7 +134,7 @@ lines = [
     f"- **Timestamp**: `{meta.get('timestamp', 'unknown')}` · **Runner**: `{runner}` · **Seed**: `{meta.get('seed', 42)}`",
     f"- **Basalt-Ada**: `{meta.get('engine_branch', '?')}@{meta.get('engine_sha', '?')}` · **Scripts**: `{meta.get('scripts_branch', '?')}@{meta.get('scripts_sha', '?')}`",
     f"- **GPU / System**: `{meta.get('gpu_csv', 'unknown')}` · Free VRAM `{meta.get('free_mib', '?')} MiB` · `{meta.get('uname', '')}` · `ulimit -l = {meta.get('ulimit_l', '?')}`",
-    f"- **Build Dir**: `{meta.get('build_dir', 'build-v13')}` · **Work Dir**: `{src}` · **Production Defaults**: `relaxed-drafting = 0.0` (strictly lossless), `vision = \"off\"`",
+    f"- **Build Dir**: `{meta.get('build_dir', 'build-v14')}` · **Work Dir**: `{src}` · **Production Defaults**: `relaxed-drafting = 0.0` (strictly lossless), `vision = \"off\"`",
     "",
 ]
 
@@ -375,10 +373,10 @@ if dual_jl.exists() and dual_jl.read_text(encoding="utf-8").strip():
     lines.append("")
 
 # Long-context smoke check results
-longctx_jl = src / "longctx_v13.jsonl"
+longctx_jl = src / "longctx_v14.jsonl"
 if longctx_jl.exists() and longctx_jl.read_text(encoding="utf-8").strip():
     lines.extend([
-        "## 5. Long-Context (`64K -> 192K`) 3-Needle Regression Check (`build-v13`)",
+        "## 5. Long-Context (`64K -> 192K`) 3-Needle Regression Check (`build-v14`)",
         "",
         "| Mode | Prompt Tokens | Reused / Read | Live Slots (`init -> live`) | Prefill (`tok/s`) | TTFT (s) | Engine Decode (`tok/s`) | `acc% / dl` | Hit% | 3-Needle | Free RAM (GiB) |",
         "| :--- | ---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: | :---: | ---: |",
@@ -423,7 +421,7 @@ trap cleanup EXIT INT TERM
 
 if [[ ! -x "$BUILD_DIR/basalt" ]]; then
   if [[ "$BUILD_IF_MISSING" -eq 1 ]]; then
-    "$ROOT/build-basalt.sh" v13 --testing
+    "$ROOT/build-basalt.sh" v14 --testing
   else
     echo "ERROR: $BUILD_DIR/basalt not found. Run './build-basalt.sh v14 --testing' or pass --build." >&2
     exit 1
@@ -527,9 +525,9 @@ stop_active_server() {
 # ------------------------------------------------------------------------------
 # Stage 0: Offline Config, 16-Patch Hygiene, Python Unit Tests & Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, no-YaRN<=512K), 16-patch archive, and offline self-tests..."
+echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, no-YaRN<=512K), 17-patch archive, and offline self-tests..."
 
-run_gate "9-config serve.config + vision=off + rd=0.0 + 16-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "9-config serve.config + vision=off + rd=0.0 + 17-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, pathlib, sys
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(basalt_dir))
@@ -548,15 +546,17 @@ for p in cfgs:
     raw_m = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))["models"][0]
     assert raw_m.get("ple-io") == "direct", f"{p}: expected ple-io=direct, got {raw_m.get('ple-io')!r}"
     assert raw_m.get("ple-row-cache") == 4194304, f"{p}: expected ple-row-cache=4194304, got {raw_m.get('ple-row-cache')!r}"
-    if "-iq4-" in p or "-q5-" in p:
-        assert "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt" in raw_m.get("ple-model", ""), f"{p}: expected shared Q8_0 ple-model"
+    ple_m = raw_m.get("ple-model", "")
+    assert "Qwen4-35B-A3B-ngram-Q8_0.gguf" in ple_m or "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt" in ple_m, (
+        f"{p}: expected shared Q8_0 ple-model, got {ple_m!r}"
+    )
     print("OK:", pathlib.Path(p).name, "alias=", a.alias, "vision=off")
 
 patches = sorted(glob.glob(str(root / "patch" / "*.patch")))
 tgzs = glob.glob(str(root / "patch" / "*.tgz"))
-assert len(patches) == 16, f"Expected 16 orthogonal topic patches (0001..0016) in patch/, found {len(patches)}"
+assert len(patches) == 17, f"Expected 17 orthogonal topic patches (0001..0017) in patch/, found {len(patches)}"
 assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 16 orthogonal topic patches verified, 0 .tgz tarballs.")
+print("OK: 17 orthogonal topic patches verified, 0 .tgz tarballs.")
 PYEOF
 
 run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end
@@ -649,7 +649,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# Stage 2: Seeded Lossless basalt-bench Suite + iter/v13 ABBA + GSQ / IQ4 / Q5
+# Stage 2: Seeded Lossless basalt-bench Suite + iter/v14 Shared Q8_0 PLE & Direct+4M A/B + GSQ / IQ4 / Q5
 # ------------------------------------------------------------------------------
 BENCH_LIST="$WORK_DIR/bench_list.tsv"
 : > "$BENCH_LIST"
@@ -690,35 +690,55 @@ run_bench() {
   printf "%s\t%s\t%s\t%s\n" "$tag" "$label" "$out_json" "$log_sub" >> "$BENCH_LIST"
 }
 
+pack_has_ple() {
+  local pack="$1"
+  [[ -f "$pack" ]] || return 1
+  "$PY" - "$BASALT_DIR" "$pack" <<'PYEOF'
+import json, sys
+sys.path.insert(0, sys.argv[1] + "/tools")
+from model_file import ModelFile
+meta = json.loads(ModelFile(sys.argv[2]).read("meta"))
+sys.exit(0 if "per_layer_token_embd.weight" in (meta.get("tensors") or {}) else 1)
+PYEOF
+}
+
 if [[ "$SKIP_BENCH" -eq 0 ]]; then
   BASE_BENCH_BIN="$BASALT_DIR/build-${BASELINE_VER#iter/}/basalt-bench"
+  SHARED_PLE="$PLE_Q8_GGUF"
+  [[ -f "$SHARED_PLE" ]] || SHARED_PLE="$GSQ_PACK"
 
   if [[ -f "$GSQ_PACK" ]]; then
-    if [[ -x "$BASE_BENCH_BIN" ]]; then
-      run_bench "gsq_base_v13"     "GSQ-RCO (${BASELINE_VER} 基线 · Q8_0 Direct 1M)"              "$BASE_BENCH_BIN"         "$GSQ_PACK" "direct" ""          ""
+    if [[ -x "$BASE_BENCH_BIN" ]] && pack_has_ple "$GSQ_PACK"; then
+      run_bench "gsq_base_v13"     "GSQ-RCO (${BASELINE_VER} 基线 · Q8_0 Direct 1M)"              "$BASE_BENCH_BIN"         "$GSQ_PACK" "direct" ""            ""
     fi
-    run_bench "gsq_v14_direct"     "GSQ-RCO (v14 默认 · Q8_0 Direct + 4M cache)"                   "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "direct" ""          "4194304"
-    run_bench "gsq_v14_ram"        "GSQ-RCO (v14 对照 · Q8_0 PLE RAM)"                             "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    ""          ""
+    run_bench "gsq_v14_direct"     "GSQ-RCO (v14 默认 · 共享 Q8_0 Direct + 4M cache)"              "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "direct" "$SHARED_PLE" "4194304"
+    if [[ "$SKIP_DIRECT" -eq 0 ]]; then
+      run_bench "gsq_v14_ram"      "GSQ-RCO (v14 对照 · 共享 Q8_0 PLE RAM)"                        "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "ram"    "$SHARED_PLE" ""
+    fi
   fi
 
   if [[ -f "$IQ4_PACK" ]]; then
-    if [[ -x "$BASE_BENCH_BIN" ]]; then
-      run_bench "iq4_base_v13"     "UD-IQ4_XS (${BASELINE_VER} 基线 · 自带 IQ4_NL RAM)"           "$BASE_BENCH_BIN"         "$IQ4_PACK" "ram"    ""          ""
+    if [[ -x "$BASE_BENCH_BIN" ]] && pack_has_ple "$IQ4_PACK"; then
+      run_bench "iq4_base_v13"     "UD-IQ4_XS (${BASELINE_VER} 基线 · 自带 IQ4_NL RAM)"           "$BASE_BENCH_BIN"         "$IQ4_PACK" "ram"    ""            ""
     fi
-    if [[ -f "$GSQ_PACK" ]]; then
-      run_bench "iq4_v14_q8direct" "UD-IQ4_XS (v14 默认 · 共享 GSQ Q8_0 Direct + 4M)"              "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "direct" "$GSQ_PACK" "4194304"
+    if [[ -f "$SHARED_PLE" ]]; then
+      run_bench "iq4_v14_q8direct" "UD-IQ4_XS (v14 默认 · 共享 Q8_0 Direct + 4M)"                  "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "direct" "$SHARED_PLE" "4194304"
     fi
-    run_bench "iq4_v14_selfdirect" "UD-IQ4_XS (v14 消融 · 自带 IQ4_NL Direct + 4M)"                "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "direct" ""          "4194304"
+    if [[ "$SKIP_DIRECT" -eq 0 ]] && pack_has_ple "$IQ4_PACK"; then
+      run_bench "iq4_v14_selfdirect" "UD-IQ4_XS (v14 消融 · 自带 IQ4_NL Direct + 4M)"              "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "direct" ""            "4194304"
+    fi
   fi
 
   if [[ "$WITH_Q5" -eq 1 && -f "$Q5_PACK" ]]; then
-    if [[ -x "$BASE_BENCH_BIN" ]]; then
-      run_bench "q5_base_v13"      "UD-Q5_K_XL 5-bit (${BASELINE_VER} 基线 · 自带 Q5_1 Direct)"   "$BASE_BENCH_BIN"         "$Q5_PACK"  "direct" ""          ""
+    if [[ -x "$BASE_BENCH_BIN" ]] && pack_has_ple "$Q5_PACK"; then
+      run_bench "q5_base_v13"      "UD-Q5_K_XL 5-bit (${BASELINE_VER} 基线 · 自带 Q5_1 Direct)"   "$BASE_BENCH_BIN"         "$Q5_PACK"  "direct" ""            ""
     fi
-    if [[ -f "$GSQ_PACK" ]]; then
-      run_bench "q5_v14_q8direct"  "UD-Q5_K_XL 5-bit (v14 默认 · 共享 GSQ Q8_0 Direct + 4M)"      "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "direct" "$GSQ_PACK" "4194304"
+    if [[ -f "$SHARED_PLE" ]]; then
+      run_bench "q5_v14_q8direct"  "UD-Q5_K_XL 5-bit (v14 默认 · 共享 Q8_0 Direct + 4M)"          "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "direct" "$SHARED_PLE" "4194304"
     fi
-    run_bench "q5_v14_selfdirect"  "UD-Q5_K_XL 5-bit (v14 消融 · 自带 Q5_1 Direct + 4M)"          "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "direct" ""          "4194304"
+    if [[ "$SKIP_DIRECT" -eq 0 ]] && pack_has_ple "$Q5_PACK"; then
+      run_bench "q5_v14_selfdirect"  "UD-Q5_K_XL 5-bit (v14 消融 · 自带 Q5_1 Direct + 4M)"        "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "direct" ""            "4194304"
+    fi
   fi
 fi
 
@@ -742,8 +762,10 @@ run_http_mode() {
 
   [[ -f "$pack" ]] || return 0
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
+  local extra_env=()
+  [[ "$build_ver" != "v14" ]] && extra_env+=(BASALT_PLE_MODEL=self)
   echo "[Stage 3] Starting server: build=$build_ver mode=$mode port=$TEST_PORT..."
-  setsid env BASALT_MODEL="$pack" \
+  setsid env BASALT_MODEL="$pack" "${extra_env[@]}" \
     "$ROOT/run-qwen4.sh" --build "$build_ver" "$mode" \
     --port "$TEST_PORT" --request-lines --idle-sleep 0 --conversation-cache-disk-mib 0 \
     > "$srv_log" 2>&1 &
@@ -1005,7 +1027,7 @@ run_dual_mode() {
   [[ -f "$pack" ]] || return 0
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
   echo "[Stage 3] Dual-slot concurrency check: mode=$mode BASALT_DUAL_MTP_TH=$dual_th port=$TEST_PORT..."
-  setsid env BASALT_MODEL="$pack" BASALT_DUAL_MTP_TH="$dual_th" "$ROOT/run-qwen4.sh" --build v13 "$mode" \
+  setsid env BASALT_MODEL="$pack" BASALT_DUAL_MTP_TH="$dual_th" "$ROOT/run-qwen4.sh" --build v14 "$mode" \
     --port "$TEST_PORT" --request-lines --idle-sleep 0 --conversation-cache-disk-mib 0 \
     > "$srv_log" 2>&1 &
   ACTIVE_SRV_PID=$!
@@ -1122,32 +1144,32 @@ PYEOF
 
 if [[ "$SKIP_HTTP" -eq 0 ]]; then
   if [[ -f "$GSQ_PACK" ]]; then
-    if [[ -x "$BASALT_DIR/build-${BASELINE_VER#iter/}/basalt" ]]; then
-      run_http_mode "$BASELINE_VER" "gsq"        "GSQ-RCO (${BASELINE_VER} 基线)"   "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
+    if [[ -x "$BASALT_DIR/build-${BASELINE_VER#iter/}/basalt" ]] && pack_has_ple "$GSQ_PACK"; then
+      run_http_mode "$BASELINE_VER" "gsq"     "GSQ-RCO (${BASELINE_VER} 基线 · Direct)"      "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
     fi
-    run_http_mode "v13"             "gsq"        "GSQ-RCO (v13 全开 · PLE RAM)"     "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
+    run_http_mode "v14"             "gsq"     "GSQ-RCO (v14 默认 · 共享 Q8_0 Direct+4M)"     "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
     if [[ "$SKIP_DIRECT" -eq 0 ]]; then
-      run_http_mode "v13"           "gsq-lowram" "GSQ-RCO (v13 全开 · PLE Direct)"  "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
+      run_http_mode "v14"           "gsq-ram" "GSQ-RCO (v14 对照 · 共享 Q8_0 PLE RAM)"       "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
     fi
   fi
 
   if [[ -f "$IQ4_PACK" ]]; then
-    if [[ -x "$BASALT_DIR/build-${BASELINE_VER#iter/}/basalt" ]]; then
-      run_http_mode "$BASELINE_VER" "iq4"        "UD-IQ4_XS (${BASELINE_VER} 基线)" "qwen4-35b-a3b-ud-iq4_xs"       "$IQ4_PACK"
+    if [[ -x "$BASALT_DIR/build-${BASELINE_VER#iter/}/basalt" ]] && pack_has_ple "$IQ4_PACK"; then
+      run_http_mode "$BASELINE_VER" "iq4-ram" "UD-IQ4_XS (${BASELINE_VER} 基线 · IQ4_NL RAM)" "qwen4-35b-a3b-ud-iq4_xs"       "$IQ4_PACK"
     fi
-    run_http_mode "v13"             "iq4"        "UD-IQ4_XS (v13 全开 · PLE RAM)"   "qwen4-35b-a3b-ud-iq4_xs"       "$IQ4_PACK"
+    run_http_mode "v14"             "iq4"     "UD-IQ4_XS (v14 默认 · 共享 Q8_0 Direct+4M)"    "qwen4-35b-a3b-ud-iq4_xs"       "$IQ4_PACK"
     if [[ "$SKIP_DIRECT" -eq 0 ]]; then
-      run_http_mode "v13"           "iq4-lowram" "UD-IQ4_XS (v13 全开 · PLE Direct)" "qwen4-35b-a3b-ud-iq4_xs"      "$IQ4_PACK"
+      run_http_mode "v14"           "iq4-ram" "UD-IQ4_XS (v14 对照 · 共享 Q8_0 PLE RAM)"      "qwen4-35b-a3b-ud-iq4_xs"       "$IQ4_PACK"
     fi
   fi
 
   if [[ "$WITH_Q5" -eq 1 && -f "$Q5_PACK" ]]; then
-    if [[ -x "$BASALT_DIR/build-${BASELINE_VER#iter/}/basalt" ]]; then
-      run_http_mode "$BASELINE_VER" "q5-lowram"  "UD-Q5_K_XL 5-bit (${BASELINE_VER} 基线 · Direct)" "qwen4-35b-a3b-ud-q5_k_xl" "$Q5_PACK"
+    if [[ -x "$BASALT_DIR/build-${BASELINE_VER#iter/}/basalt" ]] && pack_has_ple "$Q5_PACK"; then
+      run_http_mode "$BASELINE_VER" "q5"      "UD-Q5_K_XL 5-bit (${BASELINE_VER} 基线 · Q5_1 Direct)" "qwen4-35b-a3b-ud-q5_k_xl" "$Q5_PACK"
     fi
-    run_http_mode "v13"             "q5-lowram"  "UD-Q5_K_XL 5-bit (v13 全开 · PLE Direct)"         "qwen4-35b-a3b-ud-q5_k_xl" "$Q5_PACK"
+    run_http_mode "v14"             "q5"      "UD-Q5_K_XL 5-bit (v14 默认 · 共享 Q8_0 Direct+4M)"     "qwen4-35b-a3b-ud-q5_k_xl" "$Q5_PACK"
     if [[ "$SKIP_DIRECT" -eq 0 ]]; then
-      run_http_mode "v13"           "q5"         "UD-Q5_K_XL 5-bit (v13 全开 · PLE RAM)"            "qwen4-35b-a3b-ud-q5_k_xl" "$Q5_PACK"
+      run_http_mode "v14"           "q5-ram"  "UD-Q5_K_XL 5-bit (v14 对照 · 共享 Q8_0 PLE RAM)"       "qwen4-35b-a3b-ud-q5_k_xl" "$Q5_PACK"
     fi
   fi
 
@@ -1172,14 +1194,14 @@ fi
 # ------------------------------------------------------------------------------
 if [[ "$WITH_RD_EVAL" -eq 1 ]]; then
   echo "[Stage 4] Running eval-relaxed-drafting.py accuracy vs throughput evaluation..."
-  RD_ARGS=(--mode gsq --build v13 --port "$TEST_PORT")
+  RD_ARGS=(--mode gsq --build v14 --port "$TEST_PORT")
   [[ "$QUICK" -eq 1 ]] && RD_ARGS+=(--quick)
   "$PY" "$ROOT/tests/eval-relaxed-drafting.py" "${RD_ARGS[@]}"
 fi
 
 if [[ "$WITH_LONGCTX" -eq 1 && -f "$GSQ_PACK" ]]; then
-  echo "[Stage 4] Running 64K->192K long-context 3-needle regression check on build-v13..."
-  setsid env BASALT_MODEL="$GSQ_PACK" "$ROOT/run-qwen4.sh" --build v13 gsq \
+  echo "[Stage 4] Running 64K->192K long-context 3-needle regression check on build-v14..."
+  setsid env BASALT_MODEL="$GSQ_PACK" "$ROOT/run-qwen4.sh" --build v14 gsq \
     --port "$TEST_PORT" --request-lines --idle-sleep 0 --conversation-cache-disk-mib 0 \
     > "$WORK_DIR/longctx_srv.log" 2>&1 &
   ACTIVE_SRV_PID=$!
@@ -1187,14 +1209,14 @@ if [[ "$WITH_LONGCTX" -eq 1 && -f "$GSQ_PACK" ]]; then
   "$PY" "$ROOT/tests/bench-longctx.py" \
     --port "$TEST_PORT" \
     --srv-log "$WORK_DIR/longctx_srv.log" \
-    --phase "v13" \
+    --phase "v14" \
     --mode "gsq" \
-    --label "GSQ-RCO-IQ3_XXS (v13 256K int8)" \
+    --label "GSQ-RCO-IQ3_XXS (v14 256K int8)" \
     --expected-alias "qwen4-35b-a3b-gsq-rco-iq3_xxs" \
     --depths "65536,196608" \
     --seed "$SEED" \
     --max-tokens 384 \
-    --out-jsonl "$WORK_DIR/longctx_v13.jsonl"
+    --out-jsonl "$WORK_DIR/longctx_v14.jsonl"
   stop_active_server
 fi
 
@@ -1202,4 +1224,4 @@ fi
 # Stage 5: Synthesize Markdown Results Report
 # ------------------------------------------------------------------------------
 synthesize_report "$WORK_DIR" "$OUT_MD" "$RUNNER"
-echo "[Done] Iteration 13 verification complete. Workdir: $WORK_DIR | Report: $OUT_MD"
+echo "[Done] Iteration 14 verification complete. Workdir: $WORK_DIR | Report: $OUT_MD"

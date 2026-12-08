@@ -1,0 +1,388 @@
+From 2afc12bc070267972e7d6a33536d9ffb8fd0e664 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Tue, 8 Dec 2026 17:08:20 +0800
+Subject: [PATCH] fix(qwen4exp,serve,convert): support shard-2 --ple-model
+ GGUF, canonicalize self-aliases, and add --no-ple
+
+- Open --ple-model via single-file GgufFile in qfn_run.cpp instead of GgufModel so standalone shard-2 Engram GGUFs (e.g. Qwen4-35B-A3B-ngram-Q8_0.gguf with split.no=1, split.count=2) load directly without multi-shard rejection.
+- Canonicalize ple_model_source() back to --model when --ple-model is a symlink or non-canonical relative path pointing to the same file, preventing virtual GGUF registry misses, and add unit coverage in qwen4exp_ple_io_test.
+- Resolve relative "ple-model" paths in serve/config.py against the config file directory.
+- Add --no-ple to tools/convert/convert.py (with single shard-1 split validation in model_sections.py, automatic meta.ple.embedded=False verification in verify_pack.py, and unit tests in test_convert.py) so qwen4exp trunks can be packed cleanly without redundant embedded Engram tables.
+---
+ serve/config.py                            | 17 +++++--
+ src/models/qwen4exp/load/ple_io.hpp        | 11 +++--
+ src/models/qwen4exp/load/qfn_run.cpp       |  5 +-
+ tests/models/qwen4exp/load/ple_io_test.cpp | 15 ++++++
+ tools/convert/convert.py                   | 25 ++++++++--
+ tools/convert/model_sections.py            | 16 +++++--
+ tools/convert/test_convert.py              | 55 ++++++++++++++++++++++
+ tools/convert/verify_pack.py               | 24 ++++++++--
+ 8 files changed, 145 insertions(+), 23 deletions(-)
+
+diff --git a/serve/config.py b/serve/config.py
+index 5b29aa3894cf..4e1cba5fa6ff 100644
+--- a/serve/config.py
++++ b/serve/config.py
+@@ -70,7 +70,11 @@ def split_engine_extras(extras: list[str]) -> list[str]:
+ ENGINE_VALUE_FORMS = {"control-vector-layer-range": ["start", "end"]}
+ 
+ 
+-def engine_words(key: str, value) -> list[str]:
++# engine flags whose string value is a filesystem path resolved relative to the config file
++ENGINE_CONFIG_PATHS = frozenset({"ple-model"})
++
++
++def engine_words(key: str, value, here: Path | None = None) -> list[str]:
+     """The engine words for one config entry: a switch is true (the flag) or false (nothing), a string or number is
+     one value, and a flag that takes several values (`ENGINE_VALUE_FORMS`) is a list of exactly that many. ValueError
+     otherwise."""
+@@ -85,10 +89,15 @@ def engine_words(key: str, value) -> list[str]:
+     elif isinstance(value, list):
+         raise ValueError(f"{name} takes one value, got {json.dumps(value)}")
+     items = value if isinstance(value, list) else [value]
++    out_items: list[str] = []
+     for item in items:
+         if isinstance(item, bool) or not isinstance(item, (str, int, float)) or str(item).strip() == "":
+             raise ValueError(f"engine.{key}: expected a string or number, or true/false for a switch, not {value!r}")
+-    return [flag, *(str(item) for item in items)]
++        s = str(item)
++        if here is not None and name in ENGINE_CONFIG_PATHS:
++            s = str(here / os.path.expanduser(s))
++        out_items.append(s)
++    return [flag, *out_items]
+ 
+ 
+ @dataclass
+@@ -215,7 +224,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
+         elif name in known:
+             raise ValueError(f'engine.{key}: a server option, set it under "server"')
+         else:
+-            shared_engine[name] = engine_words(key, value)
++            shared_engine[name] = engine_words(key, value, here)
+     models: list[ModelEntry] = []
+     for i, entry in enumerate(entries):
+         where = f"models[{i}]"
+@@ -230,7 +239,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
+             elif name in known:
+                 raise ValueError(f'{where}.{key}: a server option, set it under "server"')
+             else:
+-                entry_engine[name] = engine_words(key, value)
++                entry_engine[name] = engine_words(key, value, here)
+         argv = [w for k, words in shared_model.items() if k not in entry_model for w in words]
+         argv += [w for words in entry_model.values() for w in words]
+         s_words = [w for k, words in shared_engine.items() if k not in entry_engine for w in words]
+diff --git a/src/models/qwen4exp/load/ple_io.hpp b/src/models/qwen4exp/load/ple_io.hpp
+index eac6de6a8c62..7639bbebbe75 100644
+--- a/src/models/qwen4exp/load/ple_io.hpp
++++ b/src/models/qwen4exp/load/ple_io.hpp
+@@ -19,11 +19,6 @@ inline bool ple_auto_ram(bool experts_whole, bool known, uint64_t available, uin
+     return experts_whole && known && available > reserve && available - reserve >= table_bytes;
+ }
+ 
+-/// Active PLE source path: `--ple-model` when set, otherwise `--model`.
+-inline const std::string& ple_model_source(const Options& o) {
+-    return o.ple_model.empty() ? o.model : o.ple_model;
+-}
+-
+ /// True when two model paths refer to the same underlying file (handling symlinks and relative paths, with a lexical
+ /// fallback when files do not exist on disk yet).
+ inline bool same_ple_model_path(const std::string& a, const std::string& b) {
+@@ -46,6 +41,12 @@ inline bool same_ple_model_path(const std::string& a, const std::string& b) {
+     return ca == cb;
+ }
+ 
++/// Active PLE source path: `--ple-model` when set and distinct from `--model`, otherwise `--model`
++/// (ensuring symlink or relative aliases pointing to `--model` reuse its registered virtual GGUF view).
++inline const std::string& ple_model_source(const Options& o) {
++    return (o.ple_model.empty() || same_ple_model_path(o.ple_model, o.model)) ? o.model : o.ple_model;
++}
++
+ /// Minimum valid row count for `per_layer_token_embd.weight` implied by `head_offsets` + `head_vocab_sizes`.
+ inline uint64_t ple_min_rows(const basalt::kernels::PleConsts& c) {
+     uint64_t need = 0;
+diff --git a/src/models/qwen4exp/load/qfn_run.cpp b/src/models/qwen4exp/load/qfn_run.cpp
+index 63b0969797c9..4567a4bdb55e 100644
+--- a/src/models/qwen4exp/load/qfn_run.cpp
++++ b/src/models/qwen4exp/load/qfn_run.cpp
+@@ -175,10 +175,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
+     const bool no_spec = cli::normalize_speculation_options(o);
+     basalt::core::layer_set_shared_early(true);
+     {
+-        // the source tensors (or --ple-model when set) hold the PLE table
++        // the source tensors (or --ple-model when set) hold the PLE table; open as a single GgufFile so
++        // standalone shard-2 GGUFs (e.g. split.no=1, split.count=2) and virtual .basalt views both work
+         const std::string& ple_src = ple_model_source(o);
+         try {
+-            const basalt::GgufModel ple_gguf({ple_src});
++            const basalt::GgufFile ple_gguf(ple_src);
+             if (ple_gguf.find("per_layer_token_embd.weight") == nullptr) {
+                 basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", ple_src.c_str());
+                 return 2;
+diff --git a/tests/models/qwen4exp/load/ple_io_test.cpp b/tests/models/qwen4exp/load/ple_io_test.cpp
+index 5b6faf117e9c..bcb0946c35a5 100644
+--- a/tests/models/qwen4exp/load/ple_io_test.cpp
++++ b/tests/models/qwen4exp/load/ple_io_test.cpp
+@@ -45,10 +45,25 @@ int main() {
+         const auto rel_f1 = tmp / "sub" / ".." / "a.basalt";
+         check(same_ple_model_path(f1.string(), rel_f1.string()), "dot-dot relative path matches canonical file");
+         check(!same_ple_model_path(f1.string(), f2.string()), "two distinct files on disk do not match");
++        {
++            basalt::models::qwen4exp::Options opt_alias;
++            opt_alias.model = f1.string();
++            opt_alias.ple_model = rel_f1.string();
++            check(ple_model_source(opt_alias) == opt_alias.model,
++                  "ple_model_source canonicalizes dot-dot alias back to --model");
++            opt_alias.ple_model = f2.string();
++            check(ple_model_source(opt_alias) == f2.string(),
++                  "ple_model_source keeps distinct external file path");
++        }
+         const auto sym = tmp / "a_link.basalt";
+         std::filesystem::create_symlink(f1, sym, ec);
+         if (!ec) {
+             check(same_ple_model_path(f1.string(), sym.string()), "symlink to same pack matches canonical file");
++            basalt::models::qwen4exp::Options opt_sym;
++            opt_sym.model = f1.string();
++            opt_sym.ple_model = sym.string();
++            check(ple_model_source(opt_sym) == opt_sym.model,
++                  "ple_model_source canonicalizes symlink alias back to --model");
+         }
+         std::filesystem::remove_all(tmp, ec);
+     }
+diff --git a/tools/convert/convert.py b/tools/convert/convert.py
+index 9b9437a7c8e7..16c91a6a6dc6 100644
+--- a/tools/convert/convert.py
++++ b/tools/convert/convert.py
+@@ -447,12 +447,20 @@ class Job:
+         self._report("hc8", len(data), time.time() - t)
+ 
+ 
+-def source_paths(given) -> list[Path]:
++def source_paths(given, no_ple: bool = False) -> list[Path]:
+     paths = [Path(p) for p in given]
+     for p in paths:
+         if not p.is_file():
+             die(f"missing input: {p}")
+-    return S.expand_shards(paths[0]) if len(paths) == 1 else paths
++    if len(paths) == 1:
++        if no_ple:
++            from gguf_reader import GGUFFile
++            md = GGUFFile(paths[0]).metadata
++            if md.get("general.architecture") == "qwen4exp" and int(md.get("split.count", 1)) == 2 \
++                    and int(md.get("split.no", 0)) == 0:
++                return [paths[0]]
++        return S.expand_shards(paths[0])
++    return paths
+ 
+ 
+ def convert(a) -> None:
+@@ -462,11 +470,14 @@ def convert(a) -> None:
+         die(f"{out} exists (use --force to overwrite)")
+     base = None
+     dry = getattr(a, "dry_run", False)
++    no_ple = bool(getattr(a, "no_ple", False))
+     try:
+-        paths = source_paths(a.gguf)
++        paths = source_paths(a.gguf, no_ple=no_ple)
+     except S.ConvertError as e:
+         die(str(e))
+     arch = A.for_architecture(source_architecture(paths[0]))
++    if no_ple and arch.name != "qwen4exp":
++        die(f"--no-ple is only supported for qwen4exp packs (got {arch.name})")
+     if not arch.side_sections:
+         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
+                                 ("--draft-vocab", a.draft_vocab))
+@@ -510,8 +521,11 @@ def convert(a) -> None:
+     try:
+         print("reading the source GGUFs ...", flush=True)
+         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
+-                              size_of=lambda name, t: arch.own_section_bytes(name, t))
++                              size_of=lambda name, t: arch.own_section_bytes(name, t),
++                              allow_missing_ple=no_ple)
+         kv, tensors = source_tensors(model, arch.own_sections)
++        if no_ple:
++            tensors = [x for x in tensors if x[0] != "per_layer_token_embd.weight"]
+         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
+         if not arch.side_sections:
+             arch.check(kv, own)
+@@ -692,6 +706,7 @@ def convert(a) -> None:
+                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
+                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
+                 **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
++                **({"ple": {"embedded": False}} if no_ple else {}),
+             }
+             if mtp_gguf is not None:
+                 mtp_secs = ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"]
+@@ -1019,6 +1034,8 @@ def main():
+     ap.add_argument("--compat-bf16", action="store_true",
+                     help="convert small projections stored in another form to BF16 (rounds)")
+     ap.add_argument("--no-vision", action="store_true")
++    ap.add_argument("--no-ple", action="store_true",
++                    help="qwen4exp: omit per_layer_token_embd.weight from the pack (requires --ple-model at runtime)")
+     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
+                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
+     ap.add_argument("--checkpoint", metavar="DIR",
+diff --git a/tools/convert/model_sections.py b/tools/convert/model_sections.py
+index cc63d7db7eeb..a82064c1f178 100644
+--- a/tools/convert/model_sections.py
++++ b/tools/convert/model_sections.py
+@@ -58,12 +58,20 @@ def expand_shards(first: pathlib.Path) -> list[pathlib.Path]:
+     return paths
+ 
+ 
+-def check_split(files) -> None:
++def check_split(files, allow_missing_ple: bool = False) -> None:
+     """The split keys as the engine checks them: shard 1 carries the metadata and every shard declares split.count / split.no consistently."""
+     n = len(files)
+     meta0 = files[0].metadata
+     if n == 1:
+-        if int(meta0.get("split.count", 1)) > 1:
++        sc0 = int(meta0.get("split.count", 1))
++        if sc0 > 1:
++            if allow_missing_ple and meta0.get("general.architecture") == "qwen4exp" \
++                    and sc0 == 2 and int(meta0.get("split.no", 0)) == 0:
++                total = meta0.get("split.tensors.count")
++                if total is not None and len(files[0].tensors) + 1 != total:
++                    raise ConvertError(f"{files[0].path.name} holds {len(files[0].tensors)} tensors, expected "
++                                       f"{total - 1} (all except the omitted PLE shard) for split.tensors.count={total}")
++                return
+             raise ConvertError(f"{files[0].path.name} is shard 1 of {meta0['split.count']}, but its name has no "
+                                "-00001-of-0000N.gguf to find the others by")
+         return
+@@ -94,14 +102,14 @@ def check_split(files) -> None:
+ class SourceModel:
+     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
+ 
+-    def __init__(self, paths, described=frozenset(), size_of=None):
++    def __init__(self, paths, described=frozenset(), size_of=None, allow_missing_ple: bool = False):
+         """`described`: tensors whose shard may stop after its header; their names land in `short`.
+             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
+             Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
+         self.paths = [pathlib.Path(p) for p in paths]
+         self.files = [GGUFFile(p) for p in self.paths]
+         self.sizes = [p.stat().st_size for p in self.paths]
+-        check_split(self.files)
++        check_split(self.files, allow_missing_ple=allow_missing_ple)
+         self.size_of = size_of or (lambda name, t: t.expected_bytes())
+         self._maps: dict[pathlib.Path, np.ndarray] = {}
+         self.where: dict[str, tuple] = {}
+diff --git a/tools/convert/test_convert.py b/tools/convert/test_convert.py
+index 91df5072eeeb..88dfa997253d 100644
+--- a/tools/convert/test_convert.py
++++ b/tools/convert/test_convert.py
+@@ -538,6 +538,61 @@ class ConvertTest(unittest.TestCase):
+         with self.assertRaises(S.ConvertError):
+             S.SourceModel([bad_trunk, ple_path])
+ 
++    def test_no_ple_omits_engram_and_verifies(self):
++        """--no-ple builds a trunk-only qwen4exp .basalt from shard 1 alone without embedding per_layer_token_embd.weight."""
++        import verify_pack
++        self.tok["vocab.json"] = json.dumps({tok: i for i, tok in enumerate(TOKENS)}).encode()
++        g_trunk = GGUFWriter()
++        g_trunk.add("general.architecture", "qwen4exp")
++        g_trunk.add("general.name", "Qwen4-35B-A3B")
++        g_trunk.add("general.license", "apache-2.0")
++        g_trunk.add("qwen4exp.block_count", 2, "u32")
++        g_trunk.add("qwen4exp.nextn_predict_layers", 1, "u32")
++        g_trunk.add("tokenizer.ggml.tokens", TOKENS)
++        g_trunk.add("tokenizer.chat_template", "{{ x }}")
++        g_trunk.add("split.no", 0, "u32")
++        g_trunk.add("split.count", 2, "u32")
++        g_trunk.add_f32("token_embd.weight", self.embd)
++        g_trunk.add_f32("blk.0.ffn_gate_inp.weight", self.router)
++        for role in ("gate", "up", "down"):
++            g_trunk.add_f32(f"blk.0.ffn_{role}_exps.weight", self.experts[(0, role)])
++        g_trunk.add_f32("blk.1.ffn_gate_inp.weight", self.router)
++        g_trunk.add("split.tensors.count", len(g_trunk.tensors) + 1, "u32")
++        trunk_path = g_trunk.write(self.t / "Qwen4-35B-A3B-NoPle-00001-of-00002.gguf")
++
++        out_pack = self.t / "no_ple.basalt"
++        a = self.args(gguf=[str(trunk_path)], out=str(out_pack), mmproj=None, no_vision=True, compat_bf16=True)
++        a.no_ple = True
++        convert.convert(a)
++        m = ModelFile(str(out_pack))
++        meta = json.loads(m.read("meta"))
++        self.assertEqual(meta.get("ple"), {"embedded": False})
++        self.assertNotIn("per_layer_token_embd.weight", meta["tensors"])
++        self.assertTrue(verify_pack.verify(str(out_pack), [str(trunk_path)], workers=1))
++
++        # Also verify --no-ple strips per_layer_token_embd.weight even when present in a single-shard GGUF
++        g_full = GGUFWriter()
++        g_full.add("general.architecture", "qwen4exp")
++        g_full.add("general.name", "Qwen4-35B-A3B")
++        g_full.add("general.license", "apache-2.0")
++        g_full.add("qwen4exp.block_count", 1, "u32")
++        g_full.add("tokenizer.ggml.tokens", TOKENS)
++        g_full.add("tokenizer.chat_template", "{{ x }}")
++        g_full.add_f32("token_embd.weight", self.embd)
++        g_full.add_f32("per_layer_token_embd.weight", self.ple)
++        g_full.add_f32("blk.0.ffn_gate_inp.weight", self.router)
++        for role in ("gate", "up", "down"):
++            g_full.add_f32(f"blk.0.ffn_{role}_exps.weight", self.experts[(0, role)])
++        full_gguf = g_full.write(self.t / "full_single.gguf")
++        out_pack2 = self.t / "no_ple_from_full.basalt"
++        a2 = self.args(gguf=[str(full_gguf)], out=str(out_pack2), mmproj=None, no_vision=True, compat_bf16=True)
++        a2.no_ple = True
++        convert.convert(a2)
++        meta2 = json.loads(ModelFile(str(out_pack2)).read("meta"))
++        self.assertEqual(meta2.get("ple"), {"embedded": False})
++        self.assertNotIn("per_layer_token_embd.weight", meta2["tensors"])
++        self.assertTrue(verify_pack.verify(str(out_pack2), [str(full_gguf)], workers=1))
++
+     def test_checkpoint_path_takes_mtp_dense_only(self):
+         run = lambda *x: subprocess.run([sys.executable, str(Path(convert.__file__)), "--sections-from", str(self.t / "b"),
+                                          "--checkpoint", str(self.t), "--out", str(self.t / "o"), *x],
+diff --git a/tools/convert/verify_pack.py b/tools/convert/verify_pack.py
+index 1a393fc8a235..1a39d4972616 100644
+--- a/tools/convert/verify_pack.py
++++ b/tools/convert/verify_pack.py
+@@ -78,11 +78,23 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+ 
+     m = ModelFile(pack)
+     meta = json.loads(m.read("meta"))
++    no_ple = (meta.get("ple") or {}).get("embedded") is False
+     if isinstance(first_gguf, (str, Path)):
+-        paths = S.expand_shards(Path(first_gguf))
++        ggufs = [Path(first_gguf)]
+     else:
+         ggufs = [Path(p) for p in first_gguf]
+-        paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
++    if len(ggufs) == 1:
++        if no_ple:
++            md0 = S.GGUFFile(ggufs[0]).metadata
++            if md0.get("general.architecture") == "qwen4exp" and int(md0.get("split.count", 1)) == 2 \
++                    and int(md0.get("split.no", 0)) == 0:
++                paths = [ggufs[0]]
++            else:
++                paths = S.expand_shards(ggufs[0])
++        else:
++            paths = S.expand_shards(ggufs[0])
++    else:
++        paths = ggufs
+     # The arch read from the first shard's own metadata ahead of the SourceModel: the own-section row geometry below
+     # sizes its tensors, so this cannot wait for src.
+     arch = A.for_architecture(S.GGUFFile(paths[0]).metadata.get("general.architecture"))
+@@ -92,7 +104,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+     # own section is truncation.
+     copied = frozenset(meta.get("sections_from", {}).get("copied", ()))
+     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
+-    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
++    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t),
++                        allow_missing_ple=no_ple)
+     conv = meta.get("conversions") or {}
+     compat_bf16 = bool(conv.get("compat_bf16", False))
+     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
+@@ -186,7 +199,10 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
+     for name, e in meta["tensors"].items():
+         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
+-    missing = [n for n in src.where if n not in where]
++    if no_ple and "per_layer_token_embd.weight" in meta["tensors"]:
++        bad("meta.ple.embedded is False, yet per_layer_token_embd.weight is present in meta.tensors")
++    omitted = {"per_layer_token_embd.weight"} if no_ple else set()
++    missing = [n for n in src.where if n not in where and n not in omitted]
+     if missing:
+         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")
+ 
+-- 
+2.56.1
+

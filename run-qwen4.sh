@@ -26,7 +26,7 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs, 
      iq4-dual | hermes | dual 2 concurrent slots up to 256K int8 KV + lossless MTP v2 + Direct Q8_0 PLE (qwen4-iq4-dual.json)
      q5-dual | q5-hermes      2 concurrent slots up to 256K int8 KV + lossless MTP v2 + Direct Q8_0 PLE (qwen4-q5-dual.json)
 
-  4. High-Residency 3.25-bpw RCO + INT8 Engram (GSQ-RCO-IQ3_XXS · alias: qwen4-35b-a3b-gsq-rco-iq3_xxs):
+  4. High-Residency 3.25-bpw RCO + INT8 Engram (GSQ-RCO-IQ3_XXS · alias: qwen4-35b-a3b-gsq-rco-iq3_xxs · shared Q8_0 Engram):
      gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + Direct Q8_0 PLE (7,333 VRAM slots, qwen4-gsq-256k.json)
      gsq-512k                 512K k8v4 KV (native 1M RoPE) + DFlash2 Listed + Direct Q8_0 PLE (qwen4-gsq-512k.json)
      gsq-dual | gsq-hermes    2 concurrent slots up to 256K int8 KV + Direct Q8_0 PLE (qwen4-gsq-dual.json)
@@ -66,7 +66,8 @@ Examples:
   ./run-qwen4.sh
   ./run-qwen4.sh q5
   ./run-qwen4.sh gsq --request-lines
-  ./run-qwen4.sh BASALT_PLE_MODEL=self iq4   # diagnostic A/B using IQ4's built-in IQ4_NL table
+  BASALT_PLE_MODEL=/path/to/ngram-Q8_0.gguf ./run-qwen4.sh iq4   # override external PLE table
+  BASALT_PLE_MODEL=self ./run-qwen4.sh iq4                       # use trunk's built-in table (only for packs with embedded PLE)
   ./run-qwen4.sh hermes --port 8081
 EOF
 }

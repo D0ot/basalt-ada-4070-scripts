@@ -17,7 +17,7 @@
       "top-k": 20,
       "answer-room": "auto",
       "thinking-loop-tokens": 256,
-      "ple-model": "/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt",
+      "ple-model": "/mnt/storage/doot/models/ista-lab-qwen4/Qwen4-35B-A3B-ngram-Q8_0.gguf",
       "ple-io": "direct",
       "ple-row-cache": 4194304,
       "prefill-cpu-share": 0.5,
