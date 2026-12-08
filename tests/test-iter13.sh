@@ -154,7 +154,7 @@ if gates_tsv.exists():
     for r in rows:
         name, st, dur, note = (r + ["", "", "", ""])[:4]
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name)
-        log_f = src / f"gate_{safe}.log"
+        log_f = next((p for p in (src / f"gate_{safe}.log", src / f"gate_{safe}_.log", src / f"gate_{safe.strip('_')}.log") if p.exists()), src / f"gate_{safe}.log")
         if st == "PASS" and log_f.exists():
             tail_lines = [ln.strip() for ln in log_f.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
             if tail_lines:
@@ -253,15 +253,37 @@ if bench_tsv.exists() and bench_tsv.read_text(encoding="utf-8").strip():
         m_hits = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", log_blob)
         m_df2 = sorted(set(re.findall(r"captured draft graph B=(\d+)", log_blob)), key=int)
         m_dr_ms = re.findall(r"dflash2:\s+\d+\s+rounds.*?([\d.]+)\s*ms/round", log_blob)
-        if not m_dr_ms:
-            for tname in ("tg conv",):
-                reps = res_by_test.get(tname, [])
-                if reps and reps[-1].get("draft_ms_per_window"):
-                    m_dr_ms = [f"{reps[-1]['draft_ms_per_window']:.2f}"]
+        drms_s = "—"
+        if m_dr_ms:
+            drms_s = f"`{float(m_dr_ms[-1]):.2f} ms`"
+        elif ldir and (pathlib.Path(ldir) / "draft.log").exists():
+            d4, d7 = [], []
+            for dln in (pathlib.Path(ldir) / "draft.log").read_text(encoding="utf-8", errors="replace").splitlines():
+                if not dln.startswith("W "):
+                    continue
+                dps = dln.split()
+                if len(dps) >= 7:
+                    td, dm = int(dps[1]), float(dps[6])
+                    if dm <= 5.0:
+                        if td == 4:
+                            d4.append(dm)
+                        elif td == 7:
+                            d7.append(dm)
+            if d4 or d7:
+                import statistics
+                parts_d = []
+                if d4:
+                    parts_d.append(f"d4={statistics.median(d4):.2f}")
+                if d7:
+                    parts_d.append(f"d7={statistics.median(d7):.2f}")
+                drms_s = "`" + " / ".join(parts_d) + " ms`"
+        if drms_s == "—":
+            reps = res_by_test.get("tg conv", [])
+            if reps and reps[-1].get("ms_per_window") and reps[-1].get("mix_verify_ms"):
+                drms_s = f"`{reps[-1]['ms_per_window'] - reps[-1]['mix_verify_ms']:.2f} ms`"
         slots_s = f"`{m_slots.group(1)}` ({m_slots.group(2)})" if m_slots else "—"
         hit_s = f"{float(m_hits[-1]):.1f}%" if m_hits else "—"
         df2_s = f"`B={','.join(m_df2)}`" if m_df2 else "—"
-        drms_s = f"`{float(m_dr_ms[-1]):.2f} ms`" if m_dr_ms else "—"
 
         lines.append(
             f"| {label} | {slots_s} | {hit_s} | {df2_s} | {fmt_pp('pp2048')} | {fmt_pp('pp16384')} | "
@@ -334,8 +356,18 @@ if dual_jl.exists() and dual_jl.read_text(encoding="utf-8").strip():
             continue
         r = json.loads(raw)
         hit_s = f"{r['hit_pct']:.1f}%" if r.get("hit_pct") is not None else "—"
-        acc_s = f"{r['acc_pct']:.1f}% (`{r.get('acc_tot', 0)}/{r.get('off_tot', 0)}`)" if r.get("acc_pct") is not None else "—"
-        tpw_s = f"{r['tpw_slot']:.2f} (`{r.get('win_tot', 0)}`)" if r.get("tpw_slot") else "—"
+        if r.get("acc_pct") is not None:
+            acc_s = f"{r['acc_pct']:.1f}% (`{r.get('acc_tot', 0)}/{r.get('off_tot', 0)}`)"
+        elif r.get("srv_acc_pcts"):
+            acc_s = " / ".join(f"{x}%" for x in r["srv_acc_pcts"])
+        else:
+            acc_s = "—"
+        if r.get("tpw_slot"):
+            tpw_s = f"{r['tpw_slot']:.2f} (`{r.get('win_tot', 0)}`)"
+        elif r.get("srv_dls"):
+            tpw_s = " / ".join(f"{x:.1f}" for x in r["srv_dls"])
+        else:
+            tpw_s = "—"
         lines.append(
             f"| `{r['mode']}` | `{r.get('dual_th', 'auto')}` | `{r.get('init_slots', '—')}` | {r.get('wall_s', 0.0):.2f} | "
             f"**{r['agg_tps']:.1f}** | {r['slot0_tps']:.1f} / {r['slot1_tps']:.1f} | {acc_s} | {tpw_s} | {hit_s} |"
@@ -554,7 +586,9 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     run_gate "dec_moe_parity <GSQ_GGUF> --bench (gu2/sub8 preload + SUB8_GY=8)" "$DEC_MOE_BIN" "$GSQ_GGUF" --bench
   fi
 
-  for opt_bin in "dflash2_parity"; do
+  # Optional parity binaries (hc_fused_parity & mid_chain_parity are 2560-dim-only and omit
+  # model_qwen4exp_engine in upstream CMakeLists.txt, failing to link under Linux GNU ld).
+  for opt_bin in "dflash2_parity" "hc_fused_parity" "mid_chain_parity"; do
     obin="$(find_test_bin "$opt_bin")"
     [[ -n "$obin" ]] && run_gate "$opt_bin" "$obin"
   done
@@ -562,7 +596,6 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   for pair in \
     "dense_tc_parity:" \
     "shared_expert_parity:--selftest" \
-    "hc_fused_parity:" \
     "hc8_parity:--bench" \
     "route_window_parity:" \
     "native_grouped_parity:--glue" \
@@ -570,20 +603,26 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     "qsa_scores_parity:20" \
     "kv_q8_parity:" \
     "kv_hybrid_parity:" \
+    "kv_q4_parity:" \
     "gdn_seg_split_parity:" \
     "dense_ops_parity:" \
     "dec_gdn_parity:--bench" \
     "q6k_head_parity:" \
     "q80_vhead_parity:" \
     "qsa_dec_attn_parity:" \
+    "ple_reader_test:--selftest" \
     "ple_q5_1_parity:" \
+    "ple_bf16_parity:" \
     "iq_avx512_test:" \
     "iq1_avx2_test:" \
     "prefill_mmq_kq_test:" \
     "prefill_mmq_iq1s_test:" \
+    "model_file_test:" \
     "conversation_cache_test:" \
+    "conversation_store_test:" \
     "qwen4exp_ple_io_test:" \
-    "qwen4exp_pin_plan_test:"; do
+    "qwen4exp_pin_plan_test:" \
+    "qwen4exp_kv_batch_test:"; do
     tname="${pair%%:*}"
     targ="${pair#*:}"
     tbin="$(find_test_bin "$tname")"
@@ -720,6 +759,23 @@ port, temp, seed, srv_log, label, mode, expected_alias = (
 
 with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as r:
     model_id = json.loads(r.read().decode("utf-8"))["data"][0]["id"]
+
+# Warm up lazy weight loading & CUDA graph capture before timing dual-slot concurrency
+warm_req = urllib.request.Request(
+    f"http://127.0.0.1:{port}/v1/chat/completions",
+    data=json.dumps({
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Say OK."}],
+        "temperature": 0.0,
+        "max_tokens": 4,
+        "stream": False,
+    }).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(warm_req, timeout=180) as wr:
+    _ = wr.read()
+time.sleep(0.5)
+srv_off = os.path.getsize(srv_log) if os.path.exists(srv_log) else 0
 if expected_alias and model_id != expected_alias:
     raise SystemExit(f"Alias mismatch on /v1/models: got {model_id!r}, expected {expected_alias!r}")
 
@@ -948,6 +1004,23 @@ port, seed, mode, dual_th, srv_log = int(sys.argv[1]), int(sys.argv[2]), sys.arg
 with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10) as r:
     model_id = json.loads(r.read().decode("utf-8"))["data"][0]["id"]
 
+# Warm up lazy weight loading & CUDA graph capture before timing dual-slot concurrency
+warm_req = urllib.request.Request(
+    f"http://127.0.0.1:{port}/v1/chat/completions",
+    data=json.dumps({
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Say OK."}],
+        "temperature": 0.0,
+        "max_tokens": 4,
+        "stream": False,
+    }).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(warm_req, timeout=180) as wr:
+    _ = wr.read()
+time.sleep(0.5)
+srv_off = os.path.getsize(srv_log) if os.path.exists(srv_log) else 0
+
 prompts = [
     "Implement a C++20 lock-free MPSC intrusive queue with ABA-safe tagged pointers and explain memory orderings.",
     "Derive the roofline arithmetic intensity crossover for 4-bit MoE grouped GEMV on a 571.2 GB/s Ada GPU.",
@@ -982,8 +1055,12 @@ dt_all = max(1e-6, time.perf_counter() - t_all)
 time.sleep(0.5)
 
 blob = ""
+delta_srv = ""
 if os.path.exists(srv_log):
-    txt = open(srv_log, "r", encoding="utf-8", errors="replace").read()
+    with open(srv_log, "rb") as sf:
+        raw_srv = sf.read()
+    txt = raw_srv.decode("utf-8", errors="replace")
+    delta_srv = raw_srv[srv_off:].decode("utf-8", errors="replace")
     blob += txt + "\n"
     m_el = re.search(r"\[server\] engine log:\s*(\S+)", txt)
     if m_el and os.path.exists(m_el.group(1)):
@@ -991,8 +1068,13 @@ if os.path.exists(srv_log):
 m_slots = re.search(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", blob)
 m_hits = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", blob)
 m_bdone = re.findall(r"BDONE\s+\d+\s+(\d+)\s+\S+\s+([\d.]+)\s+(\d+)\s+(\d+)\s+(\d+)", blob)
+m_sdone = re.findall(
+    r"\[server\]\s+s\d+\s+done\s+pp=\d+/\d+c\s+[\d.]+s\s+tg=(\d+)\s+([\d.]+)t/s\s+acc=(\d+)%\s+dl=([\d.]+)(?:.*?hit=([\d.]+)%)?",
+    delta_srv,
+)
 init_slots = f"{m_slots.group(1)} ({m_slots.group(2)})" if m_slots else "—"
-hit_pct = float(m_hits[-1]) if m_hits else None
+sdone_hits = [float(x[4]) for x in m_sdone if x[4]]
+hit_pct = sdone_hits[-1] if sdone_hits else (float(m_hits[-1]) if m_hits else None)
 
 acc_tot = sum(int(x[2]) for x in m_bdone)
 off_tot = sum(int(x[3]) for x in m_bdone)
@@ -1015,6 +1097,8 @@ print(json.dumps({
     "off_tot": off_tot,
     "win_tot": win_tot,
     "tpw_slot": tpw_slot,
+    "srv_acc_pcts": [int(x[2]) for x in m_sdone],
+    "srv_dls": [float(x[3]) for x in m_sdone],
     "hit_pct": hit_pct,
 }))
 PYEOF

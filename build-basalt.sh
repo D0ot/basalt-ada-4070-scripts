@@ -280,9 +280,10 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   -DBUILD_TESTING="$TESTING_FLAG" \
   "-DBASALT_MODELS=${MODELS}"
 
-# When BUILD_TESTING=ON, upstream CMakeLists.txt omits model_qwen4exp_engine on two 2560-dim-only
-# prefill_fused_*_test targets under Linux GNU ld (unresolved active_geometry()). Build shipped
-# binaries + Qwen4-35B-A3B's complete unit, PLE/Direct-IO, MMQ prefill, and CUDA decode parity suite explicitly.
+# When BUILD_TESTING=ON, upstream CMakeLists.txt omits model_qwen4exp_engine on 2560-dim-only
+# targets (prefill_fused_*_test, hc_fused_parity, mid_chain_parity) under Linux GNU ld
+# (unresolved basalt::core::active_geometry()). Build shipped binaries + Qwen4-35B-A3B's complete
+# linkable unit, PLE/Direct-IO, MMQ prefill, and CUDA decode parity suite explicitly.
 BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
 if [[ "$TESTING_FLAG" == "ON" ]]; then
   BUILD_TARGETS+=(
@@ -294,7 +295,6 @@ if [[ "$TESTING_FLAG" == "ON" ]]; then
     prefill_mmq_kq_test prefill_mmq_iq1s_test
     qsa_parity qsa_scores_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
     gdn_seg_split_parity dense_ops_parity dense_tc_parity shared_expert_parity
-    hc_fused_parity mid_chain_parity
     route_window_parity dec_gdn_parity hc8_parity q6k_head_parity q80_vhead_parity
     native_grouped_parity qsa_dec_attn_parity dec_moe_parity
   )
