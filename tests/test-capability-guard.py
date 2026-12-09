@@ -1498,7 +1498,7 @@ def main() -> int:
     # Stage 2: Pinned-Slot Full-Vocabulary PPL & Exact KL-Divergence Matrix
     # --------------------------------------------------------------------------
     if not args.skip_stage2:
-        t_s2 = time.monotonic()
+        dt_hist_score = 0.0
         bands = [
             ("mid_4k", 4096, score_rows),
             ("deep_14k", 14336, score_rows),
@@ -1527,7 +1527,8 @@ def main() -> int:
                     work_dir=work_dir,
                     arm_tag=hist_ref_tag,
                 )
-                print(f"     done in {time.monotonic() - t_hr:.1f}s (loaded VRAM slots={arm_slots[hist_ref_tag]})")
+                dt_hist_score = time.monotonic() - t_hr
+                print(f"     done in {dt_hist_score:.1f}s (loaded VRAM slots={arm_slots[hist_ref_tag]})")
 
             arms: List[Tuple[str, List[str], Optional[Dict[str, str]], float, float, float, float, float]] = [
                 ("int8_fp32", ["--kv", "int8", "--qsa-idx", "fp32"], None, 0.010, 0.001, 0.010, 0.180, 97.0),
@@ -1576,6 +1577,7 @@ def main() -> int:
                     ),
                 ])
 
+            t_cand = time.monotonic()
             for arm_tag, flags, env_ov, _, _, _, _, _ in arms:
                 t_arm = time.monotonic()
                 print(f"  -> Scoring candidate arm `{arm_tag}` ({' '.join(flags)}" + (f", env={env_ov}" if env_ov else "") + ")...")
@@ -1593,6 +1595,7 @@ def main() -> int:
                     arm_tag=arm_tag,
                 )
                 print(f"     done in {time.monotonic() - t_arm:.1f}s (loaded VRAM slots={arm_slots[arm_tag]})")
+            dt_cand_score = time.monotonic() - t_cand
 
             unique_slots = {k: v for k, v in arm_slots.items() if v > 0}
             if len(set(unique_slots.values())) > 1:
@@ -1604,6 +1607,7 @@ def main() -> int:
             # 2A: If historical anchor was provided, audit candidate int8_ieee_mmvq, int8_fp32 (patches 0001..0017),
             # production default nvfp4_fp32, and (when enabled) nvfp4_fp8 (patches 0001..0021) directly against the historical anchor!
             if hist_ref_tag:
+                t_hist_cmp = time.monotonic()
                 hist_bins = arm_bins[hist_ref_tag]
                 hist_checks = [
                     (
@@ -1665,7 +1669,7 @@ def main() -> int:
                         f"{d.arm}@{d.band_label}: med/mean KLD={d.kld_fwd_median:.5f}/{d.kld_fwd_mean:.5f}, top1={d.top1_agree_pct:.1f}%"
                         for d in hist_diffs
                     ),
-                    duration_s=time.monotonic() - t_s2,
+                    duration_s=dt_hist_score + (time.monotonic() - t_hist_cmp),
                 ))
 
             t_s2_intra = time.monotonic()
@@ -1719,7 +1723,7 @@ def main() -> int:
                 name="Pinned-slot full-vocab teacher-forced PPL & exact KLD differential (4K & 14K sparse bands)",
                 passed=all(b.passed for b in enforced),
                 detail=nv_summary + rot_note + (f"; {failed_notes}" if failed_notes else ""),
-                duration_s=time.monotonic() - t_s2_intra,
+                duration_s=dt_cand_score + (time.monotonic() - t_s2_intra),
             ))
         finally:
             for d in arm_bins.values():
