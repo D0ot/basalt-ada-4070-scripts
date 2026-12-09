@@ -365,8 +365,8 @@ def main() -> int:
     ap.add_argument("--out-jsonl", type=str, required=False, default="", help="Append JSONL records to this path")
     ap.add_argument("--followup-turn", action="store_true",
                     help="After the deepest step, issue a short 2nd-turn follow-up on the same prefix to measure follow-up TTFT & KV streaming PCIe MiB delta")
-    ap.add_argument("--followup-max-tokens", type=int, default=192,
-                    help="Max completion tokens for --followup-turn (default: 192)")
+    ap.add_argument("--followup-max-tokens", type=int, default=512,
+                    help="Max completion tokens for --followup-turn (default: 512)")
     args = ap.parse_args()
 
     if args.self_test:
@@ -389,7 +389,7 @@ def main() -> int:
     session_draft_head: str = ""
     prev_kv_ram_mib: float = 0.0
     prev_kv_lookups: int = 0
-    last_turn_ctx: tuple[int, str, str, list[tuple[int, int, str]]] | None = None
+    last_turn_ctx: tuple[int, str, str, str, list[tuple[int, int, str]]] | None = None
 
     for target_d in depths:
         prefix, needles = corpus.build_prefix_for_tokens(target_d)
@@ -444,6 +444,8 @@ def main() -> int:
         t_start = time.perf_counter()
         t_first = None
         pieces: list[str] = []
+        reasoning_pieces: list[str] = []
+        content_pieces: list[str] = []
         usage: dict = {}
 
         with urllib.request.urlopen(req, timeout=args.timeout) as resp:
@@ -466,8 +468,10 @@ def main() -> int:
                         t_first = time.perf_counter()
                     if rc:
                         pieces.append(rc)
+                        reasoning_pieces.append(rc)
                     if cc:
                         pieces.append(cc)
+                        content_pieces.append(cc)
 
         t_end = time.perf_counter()
         time.sleep(0.5)
@@ -527,13 +531,19 @@ def main() -> int:
 
         cur_kv_mib = eng.get("kv_stream_ram_mib")
         cur_kv_look = eng.get("kv_stream_lookups")
-        delta_kv_mib = round(max(0.0, cur_kv_mib - prev_kv_ram_mib), 2) if cur_kv_mib is not None else None
-        delta_kv_look = max(0, cur_kv_look - prev_kv_lookups) if cur_kv_look is not None else None
+        delta_kv_mib = (
+            round(cur_kv_mib - prev_kv_ram_mib, 2) if cur_kv_mib >= prev_kv_ram_mib else round(cur_kv_mib, 2)
+        ) if cur_kv_mib is not None else None
+        delta_kv_look = (
+            (cur_kv_look - prev_kv_lookups) if cur_kv_look >= prev_kv_lookups else cur_kv_look
+        ) if cur_kv_look is not None else None
         if cur_kv_mib is not None:
             prev_kv_ram_mib = cur_kv_mib
         if cur_kv_look is not None:
             prev_kv_lookups = cur_kv_look
-        last_turn_ctx = (target_d, prompt, combined_out, needles)
+        assistant_reasoning = "".join(reasoning_pieces)
+        assistant_reply = "".join(content_pieces).strip() or combined_out
+        last_turn_ctx = (target_d, prompt, assistant_reasoning, assistant_reply, needles)
 
         wall_dec_s = (t_end - t_first) if (t_first and t_end > t_first) else max(t_end - t_start, 1e-6)
         rec = {
@@ -563,13 +573,13 @@ def main() -> int:
                 outf.write(js + "\n")
 
     if args.followup_turn and last_turn_ctx is not None:
-        target_d, base_prompt, base_reply, needles = last_turn_ctx
+        target_d, base_prompt, base_reasoning, base_reply, needles = last_turn_ctx
         b0, _, c0 = needles[0]
         b2, _, c2 = needles[2]
         followup_user = (
-            f"Follow-up audit on the exact repository above: re-confirm `SENTINEL_TOKEN[{b0:03d}]` and "
-            f"`SENTINEL_TOKEN[{b2:03d}]` verbatim, and compute `(MODULE_BUDGET_NS[{b0:03d}] + "
-            f"MODULE_BUDGET_NS[{b2:03d}])` as a single integer."
+            f"Follow-up audit on the exact repository above (be brief, under 60 words, no code): "
+            f"re-confirm `SENTINEL_TOKEN[{b0:03d}]` and `SENTINEL_TOKEN[{b2:03d}]` verbatim, and "
+            f"output `(MODULE_BUDGET_NS[{b0:03d}] + MODULE_BUDGET_NS[{b2:03d}])` as a single integer."
         )
         eng_log_path = ""
         srv_before = 0
@@ -585,11 +595,14 @@ def main() -> int:
                         eng_before = os.path.getsize(eng_log_path)
             except OSError:
                 pass
+        asst_msg: dict = {"role": "assistant", "content": base_reply}
+        if base_reasoning.strip():
+            asst_msg["reasoning_content"] = base_reasoning
         f_payload = json.dumps({
             "model": model_id,
             "messages": [
                 {"role": "user", "content": base_prompt},
-                {"role": "assistant", "content": base_reply},
+                asst_msg,
                 {"role": "user", "content": followup_user},
             ],
             "temperature": args.temperature,
@@ -598,7 +611,7 @@ def main() -> int:
             "max_tokens": args.followup_max_tokens,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "chat_template_kwargs": {"enable_thinking": False},
+            "chat_template_kwargs": {"enable_thinking": True},
         }).encode("utf-8")
         f_req = urllib.request.Request(
             f"http://127.0.0.1:{args.port}/v1/chat/completions",
@@ -658,8 +671,12 @@ def main() -> int:
         )
         cur_kv_mib = f_eng.get("kv_stream_ram_mib")
         cur_kv_look = f_eng.get("kv_stream_lookups")
-        delta_kv_mib = round(max(0.0, cur_kv_mib - prev_kv_ram_mib), 2) if cur_kv_mib is not None else None
-        delta_kv_look = max(0, cur_kv_look - prev_kv_lookups) if cur_kv_look is not None else None
+        delta_kv_mib = (
+            round(cur_kv_mib - prev_kv_ram_mib, 2) if cur_kv_mib >= prev_kv_ram_mib else round(cur_kv_mib, 2)
+        ) if cur_kv_mib is not None else None
+        delta_kv_look = (
+            (cur_kv_look - prev_kv_lookups) if cur_kv_look >= prev_kv_lookups else cur_kv_look
+        ) if cur_kv_look is not None else None
         comp_toks = f_usage.get("completion_tokens") or f_eng.get("gen_tokens") or 0
         prompt_toks = f_usage.get("prompt_tokens") or f_eng.get("prompt_tokens") or target_d
         wall_dec_s = (t_end - t_first) if (t_first and t_end > t_first) else max(t_end - t_start, 1e-6)

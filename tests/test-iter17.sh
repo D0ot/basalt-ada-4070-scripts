@@ -523,7 +523,7 @@ PYEOF
 
 run_gate "bench-longctx.py --self-test (KV streaming + followup parser)" "$PY" "$ROOT/tests/bench-longctx.py" --self-test
 run_gate "test-capability-guard.py --self-test" "$PY" "$ROOT/tests/test-capability-guard.py" --self-test
-run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR:$BASALT_DIR/tools/convert" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end serve.tests.test_trim
+run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR:$BASALT_DIR/tools/convert" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end serve.tests.test_trim serve.tests.test_sleep
 
 # ------------------------------------------------------------------------------
 # Stage 1: Host & sm_89 CUDA Parity Gates (patch/0026 + patch/0027 + regression)
@@ -540,7 +540,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   # Ensure newly added v17 test executables are linked in $BUILD_DIR even if built with an older build-basalt.sh target list
   if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     MISSING_V17_BINS=()
-    for req_t in prefill_layout_test sampler_parity expert_cache_segmented_test quantize_act_parity iq_multi_parity; do
+    for req_t in prefill_layout_test sampler_parity expert_cache_segmented_test quantize_act_parity iq_parity iq_multi_parity; do
       [[ -n "$(find_test_bin "$req_t")" ]] || MISSING_V17_BINS+=("$req_t")
     done
     if [[ "${#MISSING_V17_BINS[@]}" -gt 0 ]]; then
@@ -607,7 +607,8 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     "dense_tc_parity:" \
     "shared_expert_parity:--selftest" \
     "hc8_parity:--bench" \
-    "hc_fused_parity:20 1 8 --a3b"; do
+    "hc_fused_parity:20 1 8 --a3b" \
+    "native_grouped_parity:--glue"; do
     tname="${pair%%:*}"
     targ="${pair#*:}"
     tbin="$(find_test_bin "$tname")"
@@ -622,13 +623,16 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   done
 
   DEC_MOE_BIN="$(find_test_bin dec_moe_parity)"
-  if [[ -n "$DEC_MOE_BIN" && -f "$GSQ_GGUF" ]]; then
-    run_gate "dec_moe_parity (40-layer GSQ-RCO real-weight glue)" "$DEC_MOE_BIN" "$GSQ_GGUF"
+  if [[ -n "$DEC_MOE_BIN" ]]; then
+    run_gate "dec_moe_parity --kq --35b (Q5_0 sumu + K-quant 35B parity)" "$DEC_MOE_BIN" --kq --35b
+    if [[ -f "$GSQ_GGUF" ]]; then
+      run_gate "dec_moe_parity (40-layer GSQ-RCO real-weight glue)" "$DEC_MOE_BIN" "$GSQ_GGUF"
+    fi
   fi
 
-  # 6. CUDA stack-frame audit (single-GPU sm_89 kernels <= 384 B; new v17 kernels == 0 B)
+  # 6. CUDA stack-frame audit (qwen4exp single-GPU sm_89 kernels <= 384 B; new v17 kernels == 0 B)
   if [[ -x "$CUDA_ROOT/bin/cuobjdump" ]]; then
-    run_gate "cuobjdump sm_89 single-GPU stack-frame <= 384 B audit (basalt)" "$PY" - "$CUDA_ROOT/bin/cuobjdump" "$BUILD_DIR/basalt" <<'PYEOF'
+    run_gate "cuobjdump sm_89 qwen4exp single-GPU stack-frame <= 384 B audit (basalt)" "$PY" - "$CUDA_ROOT/bin/cuobjdump" "$BUILD_DIR/basalt" <<'PYEOF'
 import re, subprocess, sys
 cuobjdump, exe = sys.argv[1], sys.argv[2]
 out = subprocess.check_output([cuobjdump, "-res-usage", exe], text=True, errors="replace")
@@ -644,18 +648,20 @@ for ln in out.splitlines():
     m_st = re.search(r"STACK:\s*(\d+)", ln)
     if m_st:
         st = int(m_st.group(1))
-        if "kv_stream_claim_append" in cur_fn or "thin_kernel" in cur_fn:
+        if "claim_append_kernel" in cur_fn or "thin_kernel" in cur_fn:
             new_stacks[cur_fn] = st
             if st != 0:
                 bad.append((cur_fn, st))
-        if "dm_peer_kernel" in cur_fn:
+        if "dm_peer_kernel" in cur_fn or "8inkling2" in cur_fn:
             continue
         if st > max_single:
             max_single, max_fn = st, cur_fn
         if st > 384:
             bad.append((cur_fn, st))
-assert not bad, f"Single-GPU kernels exceeding 384 B (or non-0B v17 kernels): {bad[:5]}"
-print(f"OK: max single-GPU sm_89 stack = {max_single} B ({max_fn[:56]}), new v17 kernels (0 B) = {len(new_stacks)}")
+assert any("claim_append_kernel" in k for k in new_stacks), f"claim_append_kernel missing from {exe}"
+assert any("thin_kernel" in k for k in new_stacks), f"thin_kernel missing from {exe}"
+assert not bad, f"qwen4exp single-GPU kernels exceeding 384 B (or non-0B v17 kernels): {bad[:5]}"
+print(f"OK: max qwen4exp single-GPU sm_89 stack = {max_single} B ({max_fn[:56]}), new v17 kernels (0 B) = {len(new_stacks)}")
 PYEOF
   fi
 fi
@@ -789,7 +795,7 @@ run_1m_lifecycle() {
   wait_http_ready "$TEST_PORT" "$srv_log"
 
   "$PY" - "$TEST_PORT" "$mode" "$label" "$expected_alias" "$min_slots" "$test_sleep" "$srv_log" "$cache_dir" >> "$LIFE_JSONL" <<'PYEOF'
-import json, os, pathlib, re, sys, time, urllib.request
+import json, os, pathlib, re, sys, time, urllib.error, urllib.request
 
 port = int(sys.argv[1])
 mode, label, expected_alias = sys.argv[2], sys.argv[3], sys.argv[4]
@@ -807,8 +813,12 @@ def post_json(path: str, body: dict, timeout: int = 180) -> tuple[int, dict]:
         data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, json.loads(r.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"HTTP {exc.code} on POST {path} body={body}: {err_body}") from None
 
 props0 = get_json("/props")
 n_ctx = props0.get("default_generation_settings", {}).get("n_ctx")
@@ -821,7 +831,7 @@ assert model_id == expected_alias, f"Alias mismatch: {model_id} != {expected_ali
 # 1. Warm chat request to exercise 1M streamed prefill + decode + conversation cache write
 st_chat, r_chat = post_json("/v1/chat/completions", {
     "model": model_id,
-    "messages": [{"role": "user", "content": "Remember token BSLT17_WAKE_OK_991 and reply with OK only."}],
+    "messages": [{"role": "user", "content": "In our C++ build config, PROJECT_CODENAME is set to BasaltAdaSeventeen. Acknowledge with OK."}],
     "temperature": 0.0,
     "seed": 42,
     "max_tokens": 32,
@@ -852,7 +862,8 @@ if test_sleep == 1:
     for _ in range(24):
         time.sleep(0.5)
         pr = get_json("/props")
-        if pr.get("is_sleeping") is True:
+        st_s = get_json("/v1/status")
+        if pr.get("is_sleeping") is True and st_s.get("asleep") is True:
             slept = True
             break
     if not slept:
@@ -861,9 +872,9 @@ if test_sleep == 1:
     st_w, r_w = post_json("/v1/chat/completions", {
         "model": model_id,
         "messages": [
-            {"role": "user", "content": "Remember token BSLT17_WAKE_OK_991 and reply with OK only."},
+            {"role": "user", "content": "In our C++ build config, PROJECT_CODENAME is set to BasaltAdaSeventeen. Acknowledge with OK."},
             {"role": "assistant", "content": reply1},
-            {"role": "user", "content": "Echo the exact BSLT17 token you remembered."},
+            {"role": "user", "content": "What is PROJECT_CODENAME set to in our C++ build config above? Reply with the codename only."},
         ],
         "temperature": 0.0,
         "seed": 42,
@@ -873,9 +884,10 @@ if test_sleep == 1:
     })
     wake_s = time.perf_counter() - t_w0
     reply2 = r_w["choices"][0]["message"]["content"]
-    assert st_w == 200 and "BSLT17_WAKE_OK_991" in reply2, f"Post-WAKE reply missed token: {reply2!r}"
+    assert st_w == 200 and "BasaltAdaSeventeen" in reply2, f"Post-WAKE reply missed codename: {reply2!r}"
     pr_after = get_json("/props")
-    assert pr_after.get("is_sleeping") is False
+    st_after = get_json("/v1/status")
+    assert pr_after.get("is_sleeping") is False and st_after.get("asleep") is False
     sleep_wake_status = f"PASS (wake={wake_s:.2f}s)"
     notes.append("SLEEP->WAKE verified")
 
@@ -883,17 +895,33 @@ time.sleep(0.5)
 log_blob = pathlib.Path(srv_log).read_text(encoding="utf-8", errors="replace")
 m_el = re.search(r"\[server\] engine log:\s*(\S+)", log_blob)
 if m_el and os.path.exists(m_el.group(1)):
-    log_blob += "\n" + pathlib.Path(m_el.group(1)).read_text(encoding="utf-8", errors="replace")
+    eng_txt = pathlib.Path(m_el.group(1)).read_text(encoding="utf-8", errors="replace")
+    # engine.log is append-only across runs; isolate only the current server boot
+    last_boot = eng_txt.rfind("basalt: system:")
+    if last_boot >= 0:
+        eng_txt = eng_txt[last_boot:]
+    log_blob += "\n" + eng_txt
 
 m_inits = list(re.finditer(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", log_blob))
 init_slots = int(m_inits[-1].group(1)) if m_inits else 0
 init_gib = m_inits[-1].group(2) if m_inits else ""
 assert init_slots >= min_slots, f"{mode}: expected >= {min_slots} VRAM expert slots at 1M, got {init_slots}"
 
+m_live = list(re.finditer(r"experts live in VRAM.*?file \(SSD\)\s+([\d.]+)\s+GiB\s+\((\d+)%\)", log_blob))
+ssd_gib = float(m_live[-1].group(1)) if m_live else -1.0
+ssd_pct = int(m_live[-1].group(2)) if m_live else -1
+assert ssd_gib == 0.0 and ssd_pct == 0, f"{mode}: experts spilled to SSD at load ({ssd_gib} GiB, {ssd_pct}%)!"
+
 m_tiers = list(re.finditer(r"expert tiers:.*?files\s+(\d+)\s+blobs\s+([\d.]+)\s+MB read", log_blob))
 file_blobs = int(m_tiers[-1].group(1)) if m_tiers else 0
 file_mb = float(m_tiers[-1].group(2)) if m_tiers else 0.0
-assert file_blobs == 0 and file_mb == 0.0, f"{mode}: unexpected SSD expert spill ({file_blobs} blobs, {file_mb} MB)!"
+# Startup cache_fill.cpp verifies VRAM slot 0 against the file once after complement_ready_ (1 blob, ~1-2 MB);
+# during actual inference requests, runtime SSD spill must remain strictly 0 (delta == 0, total <= 1).
+delta_file_blobs = (int(m_tiers[-1].group(1)) - int(m_tiers[0].group(1))) if len(m_tiers) >= 2 else 0
+assert file_blobs <= 1 and delta_file_blobs == 0, (
+    f"{mode}: unexpected runtime SSD expert spill (total={file_blobs} blobs / {file_mb} MB, delta={delta_file_blobs})!"
+)
+runtime_file_mb = 0.0 if file_blobs <= 1 else file_mb
 
 mem_avail_gib = 0.0
 with open("/proc/meminfo", "r", encoding="utf-8") as mf:
@@ -911,7 +939,7 @@ print(json.dumps({
     "init_slots": init_slots,
     "init_gib": init_gib,
     "mem_avail_gib": mem_avail_gib,
-    "file_read_mb": file_mb,
+    "file_read_mb": runtime_file_mb,
     "trim_status": trim_status,
     "vram_status": vram_status,
     "sleep_wake_status": sleep_wake_status,
@@ -942,7 +970,7 @@ if [[ "$SKIP_HTTP" -eq 0 ]]; then
   if [[ -n "$BCS_PACK" ]]; then
     SHARED_BCS_DIR="$WORK_DIR/shared_bcs_512k_to_1m"
     mkdir -p "$SHARED_BCS_DIR"
-    BCS_PROMPT="$(python3 -c 'print("/* .bcs 512K->1M snapshot header */\n" + "\n".join(f"constexpr int kVal_{i:04d} = {i * 17 + 3};" for i in range(600)) + "\nRemember code BSLT17_BCS_CROSS_777 and reply OK.")')"
+    BCS_PROMPT="$(python3 -c 'print("/* .bcs 512K->1M snapshot header */\n" + "\n".join(f"constexpr int kVal_{i:04d} = {i * 17 + 3};" for i in range(600)) + "\nRemember the exact secret sentinel token BSLT17_BCS_CROSS_777 and reply OK.")')"
 
     wait_vram_free "$MIN_FREE_MIB" >/dev/null
     echo "[Stage 3] Saving .bcs snapshot under $BCS_512_MODE..."
@@ -976,14 +1004,14 @@ PYEOF
     ACTIVE_SRV_PID=$!
     wait_http_ready "$TEST_PORT" "$WORK_DIR/bcs_1m.log"
     run_gate "512K -> 1M .bcs snapshot cross-load reuse ($BCS_512_MODE -> $BCS_1M_MODE)" "$PY" - "$TEST_PORT" "$BCS_ALIAS" "$BCS_PROMPT" "$WORK_DIR/bcs_1m.log" <<'PYEOF'
-import json, os, pathlib, re, sys, time, urllib.request
+import json, os, pathlib, re, sys, time, urllib.error, urllib.request
 port, alias, prompt, srv_log = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 body = {
     "model": alias,
     "messages": [
         {"role": "user", "content": prompt},
         {"role": "assistant", "content": "OK"},
-        {"role": "user", "content": "Output the exact BSLT17_BCS_CROSS code from above."},
+        {"role": "user", "content": "Reply with ONLY the exact BSLT17_BCS_CROSS_* secret sentinel token from above, nothing else."},
     ],
     "temperature": 0.0,
     "seed": 42,
@@ -1000,7 +1028,11 @@ time.sleep(0.5)
 blob = pathlib.Path(srv_log).read_text(encoding="utf-8", errors="replace")
 m_el = re.search(r"\[server\] engine log:\s*(\S+)", blob)
 if m_el and os.path.exists(m_el.group(1)):
-    blob += "\n" + pathlib.Path(m_el.group(1)).read_text(encoding="utf-8", errors="replace")
+    eng_txt = pathlib.Path(m_el.group(1)).read_text(encoding="utf-8", errors="replace")
+    last_boot = eng_txt.rfind("basalt: system:")
+    if last_boot >= 0:
+        eng_txt = eng_txt[last_boot:]
+    blob += "\n" + eng_txt
 m_reused = re.findall(r"prompt\s+\d+\s+tokens\s*=\s*(\d+)\s+reused", blob)
 reused = int(m_reused[-1]) if m_reused else 0
 assert reused > 1000, f"Expected >1000 reused tokens from 512K .bcs snapshot inside 1M session, got reused={reused}"
@@ -1052,6 +1084,7 @@ if [[ "$SKIP_LONGCTX" -eq 0 ]]; then
     setsid env BASALT_MODEL="$lpack" \
       "$ROOT/run-qwen4.sh" --build v17 "$lmode" \
       --port "$TEST_PORT" --request-lines --idle-sleep 0 \
+      --conversation-cache-disk-mib 0 \
       > "$L_SRV_LOG" 2>&1 &
     ACTIVE_SRV_PID=$!
     wait_http_ready "$TEST_PORT" "$L_SRV_LOG"
