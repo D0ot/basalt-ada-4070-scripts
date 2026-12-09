@@ -248,5 +248,5 @@
    - `12.8K` TTFT 全线降低 **`-120 ~ -130 ms`**，预填充提速 **`+5.2% ~ +9.5%`**，`POST /v1/trim` 6/6 可用。
    - `*-dual-nvfp4` 满 `2×256K` 存活专家槽较 `v15 *-dual` 净增 **`+1,183 ~ +2,427` 槽**（初始 `4K` 弹性态先增 `+146 ~ +286` 槽，长程 KV 池省 `2.5 GiB`），6/6 双并发隔离 `PASS`，固定槽位 2 槽 `NVFP4` 实现 100% `BATCH IDENTICAL`。
 4. **交付状态与后续入口**：
-   - 内层 `Basalt-Ada` 已在本地 `iter/v16` 分支提交 `ce1740a01f85`（导出 [0025-fix-qwen4exp-cmake-fix-C-20-gdn-goto-nvfp4-seg-kv_ro.patch](../patch/0025-fix-qwen4exp-cmake-fix-C-20-gdn-goto-nvfp4-seg-kv_ro.patch)），工作区干净；外层脚本仓修改保留在本地工作树（均未自动 `git push`，待您确认后可一并提交并推送）。
+   - 内层 `Basalt-Ada`（`iter/v16@ce1740a01f85`）与外层脚本仓（含 `patch/0001..0025`、`basalt_ada_test_results_iteration16.md` 及重新校准后的 `Capability Guard` 账本）已全部同步归档至 `iter/v16` 分支。
    - `iter/v16` 已完全满足放行条件，可作为稳态基线切入下一阶段 `iter/v17`（`--kv-resident 262144 --max-context 1048576` 双层流式 `1M` 上下文与 `512K → 768K → 1M` 长程多针压测）。

@@ -52,7 +52,8 @@
       "max_abs_dnll": 0.0,
       "nonfinite_rows": 0,
       "passed": true,
-      "threshold_note": "OK"
+      "threshold_note": "OK",
+      "enforced": true
     },
     {
       "arm": "int8_fp32",
@@ -76,7 +77,8 @@
       "max_abs_dnll": 0.0,
       "nonfinite_rows": 0,
       "passed": true,
-      "threshold_note": "OK"
+      "threshold_note": "OK",
+      "enforced": true
     },
     {
       "arm": "nvfp4_fp32",
@@ -100,7 +102,8 @@
       "max_abs_dnll": 1.4543119463764205,
       "nonfinite_rows": 0,
       "passed": true,
-      "threshold_note": "OK"
+      "threshold_note": "OK",
+      "enforced": true
     },
     {
       "arm": "nvfp4_fp32",
@@ -124,7 +127,8 @@
       "max_abs_dnll": 1.6516639521396348,
       "nonfinite_rows": 0,
       "passed": true,
-      "threshold_note": "OK"
+      "threshold_note": "OK",
+      "enforced": true
     },
     {
       "arm": "nvfp4_fp32",
@@ -148,7 +152,8 @@
       "max_abs_dnll": 1.4543119463764205,
       "nonfinite_rows": 0,
       "passed": true,
-      "threshold_note": "OK"
+      "threshold_note": "OK",
+      "enforced": true
     },
     {
       "arm": "nvfp4_fp32",
@@ -172,7 +177,8 @@
       "max_abs_dnll": 1.6516639521396348,
       "nonfinite_rows": 0,
       "passed": true,
-      "threshold_note": "OK"
+      "threshold_note": "OK",
+      "enforced": true
     }
   ],
   "stage3_ab": {},

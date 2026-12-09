@@ -986,10 +986,10 @@ for lpath, off in ((eng_log_path, eng_before), (srv_log, srv_before)):
     if not lpath or not os.path.exists(lpath):
         continue
     try:
-        fsize = os.path.getsize(lpath)
         with open(lpath, "rb") as lf:
-            lf.seek(max(0, fsize - 524288))
-            full_tail += lf.read().decode("utf-8", errors="replace") + "\n"
+            win_start = max(0, off - 524288)
+            lf.seek(win_start)
+            full_tail += lf.read(max(0, off - win_start)).decode("utf-8", errors="replace") + "\n"
             lf.seek(off)
             new_log += lf.read().decode("utf-8", errors="replace") + "\n"
     except OSError:
@@ -1188,10 +1188,10 @@ if os.path.exists(srv_log):
         if m_el and os.path.exists(m_el.group(1)):
             eng_log_path = m_el.group(1)
 if eng_log_path and os.path.exists(eng_log_path):
-    fsize = os.path.getsize(eng_log_path)
     with open(eng_log_path, "rb") as ef:
-        ef.seek(max(0, fsize - 524288))
-        eng_tail = ef.read().decode("utf-8", errors="replace")
+        win_start = max(0, eng_off - 524288)
+        ef.seek(win_start)
+        eng_tail = ef.read(max(0, eng_off - win_start)).decode("utf-8", errors="replace")
         ef.seek(eng_off)
         delta_eng = ef.read().decode("utf-8", errors="replace")
 m_slots = re.findall(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", eng_tail)

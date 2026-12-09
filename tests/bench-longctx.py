@@ -179,15 +179,23 @@ class IncrementalCorpus:
         return prefix, picked[:3]
 
 
-def parse_log_metrics(full_head: str, new_log: str, prev_slots: int | None) -> dict:
-    # engine.log is appended across server runs; take the latest startup lines from the tail.
+def parse_log_metrics(
+    full_head: str,
+    new_log: str,
+    prev_slots: int | None,
+    cached_init_slots: int | None = None,
+    cached_init_gib: str = "",
+    cached_draft_head: str = "",
+) -> dict:
+    # engine.log is appended across server runs; read the window ending at the step's start offset
+    # and cache startup metadata across depth steps so multi-MB long-context logs never scroll past startup.
     m_inits = list(RE_INIT_SLOTS.finditer(full_head))
     m_init = m_inits[-1] if m_inits else None
-    init_slots = int(m_init.group(1)) if m_init else None
-    init_gib = m_init.group(2) if m_init else ""
+    init_slots = int(m_init.group(1)) if m_init else cached_init_slots
+    init_gib = m_init.group(2) if m_init else cached_init_gib
     m_heads = list(RE_DRAFT_HEAD.finditer(full_head))
     m_head = m_heads[-1] if m_heads else None
-    draft_head = m_head.group(1).strip() if m_head else ""
+    draft_head = m_head.group(1).strip() if m_head else cached_draft_head
 
     live_slots = prev_slots if prev_slots is not None else init_slots
     kv_backed_cells = None
@@ -299,7 +307,24 @@ def run_self_test() -> None:
     assert parsed["engine_tps"] == 180.3
     assert parsed["hit_pct"] == 92.4
     assert parsed["adaptive_swaps"] == 38
-    print("bench-longctx.py --self-test: OK (prefix invariance + 3-needle placement + engine log parser verified)")
+    # Verify multi-run appended engine.log selects latest startup and preserves cached init_slots after log scroll
+    appended_head = (
+        "expert cache 7343 slots, 8.04 GiB\nbasalt dflash2: draft head: old\n"
+        + ("x" * 1024)
+        + "\nexpert cache 7535 slots, 8.24 GiB\nbasalt dflash2: draft head: Q6_K listed\n"
+    )
+    m_step0 = parse_log_metrics(appended_head, "[info] basalt serve: elastic KV: 65536 cells backed (+230 MiB), the expert cache 7535 -> 7199 slots, in 12.0 ms\n", None)
+    assert m_step0["init_slots"] == 7535 and m_step0["live_slots"] == 7199, f"Unexpected step0 parse: {m_step0}"
+    m_step2 = parse_log_metrics(
+        "no startup lines left in scrolled window\n",
+        "[info] basalt serve: elastic KV: 503808 cells backed (+3100 MiB), the expert cache 7199 -> 4580 slots, in 35.0 ms\n",
+        m_step0["live_slots"],
+        cached_init_slots=m_step0["init_slots"],
+        cached_init_gib=m_step0["init_slots_gib"],
+        cached_draft_head=m_step0["draft_head"],
+    )
+    assert m_step2["init_slots"] == 7535 and m_step2["live_slots"] == 4580, f"Unexpected step2 parse: {m_step2}"
+    print("bench-longctx.py --self-test: OK (prefix invariance + 3-needle placement + appended/scrolled log parser verified)")
 
 
 def main() -> int:
@@ -334,6 +359,9 @@ def main() -> int:
 
     corpus = IncrementalCorpus(seed=args.seed)
     live_slots_tracker: int | None = None
+    session_init_slots: int | None = None
+    session_init_gib: str = ""
+    session_draft_head: str = ""
 
     for target_d in depths:
         prefix, needles = corpus.build_prefix_for_tokens(target_d)
@@ -435,17 +463,29 @@ def main() -> int:
                 continue
             try:
                 with open(lpath, "rb") as lf:
-                    lf.seek(0, os.SEEK_END)
-                    fsize = lf.tell()
-                    tail_start = max(0, fsize - 524288)
-                    lf.seek(tail_start)
-                    full_head += lf.read().decode("utf-8", errors="replace") + "\n"
+                    # Read 512 KiB immediately preceding `off` (where this server instance booted),
+                    # so neither older server runs at offset 0 nor >512 KiB of new prefill logs clobber startup lines.
+                    win_start = max(0, off - 524288)
+                    lf.seek(win_start)
+                    full_head += lf.read(max(0, off - win_start)).decode("utf-8", errors="replace") + "\n"
                     lf.seek(off)
                     new_log += lf.read().decode("utf-8", errors="replace") + "\n"
             except OSError:
                 pass
 
-        eng = parse_log_metrics(full_head, new_log, live_slots_tracker)
+        eng = parse_log_metrics(
+            full_head,
+            new_log,
+            live_slots_tracker,
+            cached_init_slots=session_init_slots,
+            cached_init_gib=session_init_gib,
+            cached_draft_head=session_draft_head,
+        )
+        if session_init_slots is None and eng.get("init_slots") is not None:
+            session_init_slots = eng["init_slots"]
+            session_init_gib = eng.get("init_slots_gib") or ""
+        if not session_draft_head and eng.get("draft_head"):
+            session_draft_head = eng["draft_head"]
         if eng.get("live_slots") is not None:
             live_slots_tracker = eng["live_slots"]
 
