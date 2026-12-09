@@ -1,4 +1,4 @@
-From 2c9667650dc4f19ce8f16dbeff7fe91c740f1dc0 Mon Sep 17 00:00:00 2001
+From 6db4e01f97b5d8418e418f575de706650c0f85be Mon Sep 17 00:00:00 2001
 From: Baoyuan Geng <geng.baoyuan@gmail.com>
 Date: Wed, 9 Dec 2026 16:47:57 +0000
 Subject: [PATCH 27/27] perf(qwen4exp,prefill): stream QSA prefill directly
@@ -21,20 +21,20 @@ Subject: [PATCH 27/27] perf(qwen4exp,prefill): stream QSA prefill directly
     penalties on streamed sessions.
 - Port deterministic `64x64` block / `32x32` warp `thin_kernel` (`cp.async`
   3-stage, `m16n8k16` FP32 accumulate, `0 B` stack frame) in `prefill/gemm.cu`
-  for `N <= 256` dense products (`GDN` gates, `MoE` router, shared-expert gate,
+  for `N <= 320` dense products (`GDN` gates, `MoE` router, shared-expert gate,
   BF16 `hc_down`, `jesdga95@81c623d40`).
 - Extend `kv_stream_parity` with `run_prefill_stream` verifying bitwise
   identity against full-resident pools across `G=8` and `G=12` for `INT8`,
   `FP16`, `Q4_0`, and `NVFP4` across unaligned chunks and `T > kv_resident`.
 ---
- .../models/qwen4exp/kernels/kv_stream.hpp     |  17 +++
- src/models/qwen4exp/kernels/kv_stream.cu      |  81 +++++++++++
- src/models/qwen4exp/prefill/gemm.cu           | 137 ++++++++++++++++++
+ .../models/qwen4exp/kernels/kv_stream.hpp     |  17 ++
+ src/models/qwen4exp/kernels/kv_stream.cu      |  81 ++++++++++
+ src/models/qwen4exp/prefill/gemm.cu           | 146 +++++++++++++++++-
  src/models/qwen4exp/prefill/layout.cpp        |  23 +--
  src/models/qwen4exp/prefill/lifecycle.cpp     |  11 +-
  src/models/qwen4exp/prefill/qsa.cpp           |  56 ++++---
- .../qwen4exp/kernels/kv_stream_parity.cpp     | 129 ++++++++++++++++-
- 7 files changed, 404 insertions(+), 50 deletions(-)
+ .../qwen4exp/kernels/kv_stream_parity.cpp     | 129 +++++++++++++++-
+ 7 files changed, 411 insertions(+), 52 deletions(-)
 
 diff --git a/include/basalt/models/qwen4exp/kernels/kv_stream.hpp b/include/basalt/models/qwen4exp/kernels/kv_stream.hpp
 index 78d06364c..b96919b24 100644
@@ -168,7 +168,7 @@ index 4fdd868c9..7c96e76fe 100644
                         const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                         void* stream) {
 diff --git a/src/models/qwen4exp/prefill/gemm.cu b/src/models/qwen4exp/prefill/gemm.cu
-index 9f65443eb..8e8f7ec17 100644
+index 9f65443eb..4c6d99dd9 100644
 --- a/src/models/qwen4exp/prefill/gemm.cu
 +++ b/src/models/qwen4exp/prefill/gemm.cu
 @@ -40,6 +40,133 @@ void note(cublasStatus_t s, const char* what) {
@@ -277,7 +277,7 @@ index 9f65443eb..8e8f7ec17 100644
 +                }
 +        }
 +}
-+constexpr int64_t kThinMaxN = 256;
++constexpr int64_t kThinMaxN = 320;   // covers GDN gates, 35B router (256), 35B hc_down (256), and 122B hc_down (320)
 +bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
 +    return N <= kThinMaxN && K > 0 && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
 +           (beta == 0.0f || beta == 1.0f);
@@ -318,17 +318,46 @@ index 9f65443eb..8e8f7ec17 100644
      return true;
  }
  
-@@ -186,6 +319,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
+@@ -186,6 +319,13 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
  
  void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                     float beta, const char* what) {
-+    if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
++    const bool sliced_wide = (what != nullptr && what[0] == '@');
++    const char* label = sliced_wide ? (what + 1) : what;
++    if (!sliced_wide && (type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
 +        thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
 +        return;
 +    }
++    what = label;
      const float alpha = 1.0f;
      if (lt_ != nullptr) {   // --diag-main-card-bits, off the main card: the main card's algorithm
          const MainAlgo& m = main_algo(type, T, N, K, ldy, ws_bytes_);
+@@ -217,10 +357,11 @@ void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int
+             basalt::log::error("basalt", "prefill gemm: no scratch for an 8-bit matrix (K=%lld)", (long long) K);
+             std::exit(1);
+         }
++        const char* tag = (N > kThinMaxN) ? "@cublasGemmEx" : "cublasGemmEx";
+         for (int64_t r0 = 0; r0 < N; r0 += rows) {
+             const int64_t n = std::min<int64_t>(rows, N - r0);
+             basalt::kernels::hc8_dequant_bf16(v, r0, n, scratch_, stream_);
+-            bf16(X, scratch_, Y + r0, T, n, K, ldy);
++            if (T > 0 && n > 0) product(CUDA_R_16BF, X, scratch_, Y + r0, T, n, K, ldy, 0.0f, tag);
+         }
+         return;
+     }
+@@ -249,10 +390,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
+         const int64_t rows = scratch_elems_ / K;
+         if (rows <= 0) { basalt::log::error("basalt", "prefill gemm: scratch too small for K=%lld", (long long) K); std::exit(1); }
+         if (ldy <= 0) ldy = N;
++        const char* tag = (N > kThinMaxN) ? "@cublasGemmEx f16" : "cublasGemmEx f16";
+         for (int64_t r0 = 0; r0 < N; r0 += rows) {
+             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
+             basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+-            f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
++            if (T > 0 && n > 0) product(CUDA_R_16F, X, scratch_, Y + r0, T, n, K, ldy, beta, tag);
+         }
+         return;
+     }
 diff --git a/src/models/qwen4exp/prefill/layout.cpp b/src/models/qwen4exp/prefill/layout.cpp
 index ae985117f..5d32c4113 100644
 --- a/src/models/qwen4exp/prefill/layout.cpp
