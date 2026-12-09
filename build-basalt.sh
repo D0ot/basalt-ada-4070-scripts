@@ -398,9 +398,10 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   "-DBASALT_MODELS=${MODELS}"
 
 # When BUILD_TESTING=ON, upstream CMakeLists.txt omits model_qwen4exp_engine on 2560-dim-only
-# targets (prefill_fused_*_test, mid_chain_parity) under Linux GNU ld
+# targets (prefill_fused_moe_test, mid_chain_parity) under Linux GNU ld
 # (unresolved basalt::core::active_geometry()). Build shipped binaries + Qwen4-35B-A3B's complete
-# linkable unit, PLE/Direct-IO, NVFP4/FP8-Indexer, loan_moves/tier_rank/Bundle-A1, and CUDA decode parity suite explicitly.
+# linkable unit, PLE/Direct-IO, NVFP4/FP8-Indexer, BF16-MMA/Partitioned-TopK, v2 2048x512 Fused-IQ,
+# and CUDA prefill/decode parity suite explicitly.
 BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
 if [[ "$TESTING_FLAG" == "ON" ]]; then
   BUILD_TARGETS+=(
@@ -411,12 +412,12 @@ if [[ "$TESTING_FLAG" == "ON" ]]; then
     nvfp4_idx_fp8_host_test
     qwen4exp_ple_io_test qwen4exp_pin_plan_test qwen4exp_kv_batch_test qwen4exp_tier_rank_test
     expert_cache_seg_start_test expert_cache_segmented_test
-    prefill_layout_test sampler_parity quantize_act_parity iq_parity iq_multi_parity
+    prefill_layout_test prefill_fused_iq_test sampler_parity quantize_act_parity iq_parity iq_multi_parity
     grammar_guard_test iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
     draft_policy_test platform_system_test tokenizer_test
     ple_reader_test ple_q5_1_parity ple_bf16_parity
     prefill_mmq_kq_test prefill_mmq_iq1s_test
-    qsa_parity qsa_scores_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
+    qsa_parity qsa_scores_parity qsa_topk_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
     kv_stream_parity qsa_dec_fused_parity qsa_prompt_attn_parity qsa_seg_parity qsa_mid_parity
     gdn_seg_split_parity dense_ops_parity dense_tc_parity shared_expert_parity
     route_window_parity dec_gdn_parity hc8_parity hc_fused_parity q6k_head_parity q80_vhead_parity

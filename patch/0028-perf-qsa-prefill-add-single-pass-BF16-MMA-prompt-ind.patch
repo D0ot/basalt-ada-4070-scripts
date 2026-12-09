@@ -1,0 +1,1224 @@
+From 8c3be7019bc2aaf62c21a46816a599d4df75a9a2 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Wed, 9 Dec 2026 22:40:45 +0000
+Subject: [PATCH 28/29] perf(qsa,prefill): add single-pass BF16 MMA prompt
+ indexer scorer, reach-sized select window, and all-depth partitioned radix
+ top-k
+
+- Port NInfer-derived single-pass BF16 Tensor Core MMA prompt indexer block scorer (block_scores_bf16_kernel, __launch_bounds__(256, 2), 34,816 B shared-memory double buffer) with clean idx_fp8 and qsa_select_3x fallback guards.
+- Size the prompt select score stride to each chunk's active causal block reach (<= 24 MiB L2 window, up to 4,096 queries per call) and expand sel_batch in carve() without adding a byte to region_bytes.
+- Add qsa_topk_part.cu all-depth multi-level partitioned radix top-k (4,096-block partitions + FAN=16 hierarchical merge_kernel with full #pragma unroll for 0 B sm_89 stack frame) and symmetric qsa_attn_bytes scratch sizing across carve() and bytes_needed().
+- Extend qsa_scores_parity and qsa_topk_parity to validate BF16 MMA block scores, idx_fp8 refusal, and multi-level partitioned radix top-k up to 4.3M KV cells.
+---
+ THIRD_PARTY_LICENSES                          |   6 +
+ .../models/qwen4exp/kernels/qsa_select.hpp    |  21 +
+ src/models/qwen4exp/kernels/qsa_select.cu     | 166 +++++++
+ src/models/qwen4exp/kernels/qsa_topk_part.cu  | 454 ++++++++++++++++++
+ src/models/qwen4exp/prefill/layout.cpp        |  27 +-
+ src/models/qwen4exp/prefill/qsa.cpp           |  63 ++-
+ src/models/qwen4exp/prefill/state.hpp         |   1 +
+ src/models/qwen4exp/qwen4exp.cmake            |   1 +
+ .../qwen4exp/kernels/qsa_scores_parity.cpp    |  44 ++
+ .../qwen4exp/kernels/qsa_topk_parity.cpp      | 180 +++++--
+ 10 files changed, 895 insertions(+), 68 deletions(-)
+ create mode 100644 src/models/qwen4exp/kernels/qsa_topk_part.cu
+
+diff --git a/THIRD_PARTY_LICENSES b/THIRD_PARTY_LICENSES
+index ed1ef7b41..01753620f 100644
+--- a/THIRD_PARTY_LICENSES
++++ b/THIRD_PARTY_LICENSES
+@@ -396,6 +396,12 @@ window, the non-causal draft block, top-k candidates and the candidate-path sele
+ proposed tokens), the gated attention and the GDN output gate. Licensed under the Apache License, Version 2.0,
+ reproduced above.
+ 
++The Qwen4 prompt path's BF16 indexer block scorer (block_scores_bf16_kernel in
++src/models/qwen4exp/kernels/qsa_select.cu) is adapted from ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh,
++and its partitioned radix top-k (src/models/qwen4exp/kernels/qsa_topk_part.cu) from ninfer's
++src/ops/softmax_attention/qsa/indexer/select.cuh, indexer/rtx5090/radix.cuh and
++src/ops/softmax_attention/kernels/topk_512.cuh. Licensed under the Apache License, Version 2.0, reproduced above.
++
+ ================================================================================
+ ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
+ Copyright 2026 satellitedown.
+diff --git a/include/basalt/models/qwen4exp/kernels/qsa_select.hpp b/include/basalt/models/qwen4exp/kernels/qsa_select.hpp
+index 25c75b5d6..d259ec78b 100644
+--- a/include/basalt/models/qwen4exp/kernels/qsa_select.hpp
++++ b/include/basalt/models/qwen4exp/kernels/qsa_select.hpp
+@@ -20,6 +20,27 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
+                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                          bool idx_fp8 = false);
+ 
++/// The same scores in BF16 MMA (adapted from NInfer's indexer scorer; the prompt path's): BF16 operands, FP32
++/// accumulation, so a near-tie can select differently from the FP32 scorers; the tail block n_bid is the warp kernel's
++/// arithmetic. False (nothing launched) on another geometry, FP8 pooled keys, or a card without tensor cores.
++/// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
++bool qsa_block_scores_bf16_ready(const QsaShapes& s);
++bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
++                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
++                           bool idx_fp8 = false);
++
++/// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
++/// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition
++/// keeps its best blocks, a query of several partitions then selects among them, 16 lists of candidates a CTA and as
++/// many levels of that as the context needs: one path at every depth. `scratch` holds the candidates
++/// (qsa_block_topk_part_scratch_bytes for the whole call; a smaller scratch runs the call a slice of queries at a time,
++/// none is needed within one partition). False (nothing launched) for another geometry or a scratch too small for one
++/// query.
++uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks);
++bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
++                         const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
++                         int64_t active_blocks);
++
+ /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
+ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                     const QsaShapes& s, int32_t* ids, void* stream,
+diff --git a/src/models/qwen4exp/kernels/qsa_select.cu b/src/models/qwen4exp/kernels/qsa_select.cu
+index f0294c47e..215a5cb41 100644
+--- a/src/models/qwen4exp/kernels/qsa_select.cu
++++ b/src/models/qwen4exp/kernels/qsa_select.cu
+@@ -301,6 +301,132 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
+     }
+ }
+ 
++// ---- the block scores in BF16 MMA, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
++// src/ops/softmax_attention/qsa/indexer/score.cuh (indexer_score_tile): a CTA holds a tile of 32 queries' indexer
++// heads as A fragments (rows (query, head), BF16) and walks a stripe of 64-block key stages (BF16 in shared memory,
++// double-buffered through registers); relu per head, the heads summed by two shuffles. Blocks < n_bid only; the tail
++// block is block_scores_tail_kernel's.
++constexpr int BF_QT = 32;                    // queries per CTA (8 warps x 4 queries x 4 heads)
++constexpr int BF_NB = 64;                    // blocks per key stage
++constexpr int BF_KS = IDX_DIM + 8;           // key row stride in BF16 values (conflict-free fragment reads)
++constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
++
++__device__ __forceinline__ uint32_t bf2(float lo, float hi) {
++    uint32_t r = 0;
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
++    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
++#else
++    (void) lo; (void) hi;
++#endif
++    return r;
++}
++__device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
++                 "{%0,%1,%2,%3};\n"
++                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++#else
++    (void) c; (void) a; (void) b0; (void) b1;
++#endif
++}
++
++__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled,
++                                                                   const float* __restrict__ q_idx,
++                                                                   const int32_t* __restrict__ steps, int64_t nq,
++                                                                   int64_t max_blocks, int64_t reach,
++                                                                   float* __restrict__ out) {
++    extern __shared__ __align__(16) float bsm[];
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
++    const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
++    // the key range: blocks below the tile's largest n_bid (each query writes below its own)
++    __shared__ int s_hi;
++    if (t == 0) s_hi = 0;
++    __syncthreads();
++    if (t < BF_QT && q0 + t < nq) atomicMax(&s_hi, steps[(q0 + t) * kStepCount + kStepNBid]);
++    __syncthreads();
++    const int64_t hi = s_hi < reach ? s_hi : reach;
++    const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
++    if (first >= hi) return;
++    // A fragments: rows r = warp * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
++    uint32_t qa[IDX_DIM / 16][4];
++    int nbid[2];
++    int64_t qrow[2];
++#pragma unroll
++    for (int half = 0; half < 2; ++half) {
++        const int r = warp * 16 + gid + half * 8;
++        qrow[half] = q0 + r / 4;
++        nbid[half] = qrow[half] < nq ? steps[qrow[half] * kStepCount + kStepNBid] : 0;
++        const float* qp = q_idx + (qrow[half] < nq ? qrow[half] : 0) * IDX_HEADS * IDX_DIM + (r % 4) * IDX_DIM;
++#pragma unroll
++        for (int k = 0; k < IDX_DIM / 16; ++k)
++#pragma unroll
++            for (int col = 0; col < 2; ++col) {
++                float2 v = make_float2(0.f, 0.f);
++                if (qrow[half] < nq) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
++                qa[k][half + 2 * col] = bf2(v.x, v.y);
++            }
++    }
++    // keys converted to BF16 as they are staged (NInfer stages BF16 keys): the next stage's rows load into registers
++    // under this stage's MMAs, then go to the other buffer
++    uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
++    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage
++    float4 pf[PF];
++    auto load = [&](int64_t b0) {
++#pragma unroll
++        for (int i = 0; i < PF; ++i) {
++            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
++            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * IDX_DIM + c))
++                                  : make_float4(0.f, 0.f, 0.f, 0.f);
++        }
++    };
++    auto store = [&](int buf) {
++        uint16_t* dst = ksm + buf * BF_NB * BF_KS;
++#pragma unroll
++        for (int i = 0; i < PF; ++i) {
++            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
++            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
++        }
++    };
++    load(first);
++    store(0);
++    __syncthreads();
++    int buf = 0;
++    for (int64_t b0 = first; b0 < hi; b0 += stride) {
++        const bool more = b0 + stride < hi;
++        if (more) load(b0 + stride);
++        const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
++        float acc[BF_NB / 8][4];
++#pragma unroll
++        for (int n = 0; n < BF_NB / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
++#pragma unroll
++        for (int k = 0; k < IDX_DIM / 16; ++k) {
++#pragma unroll
++            for (int n = 0; n < BF_NB / 8; ++n) {
++                const uint16_t* kr = keys + (n * 8 + gid) * BF_KS + k * 16 + lid * 2;
++                mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8));
++            }
++        }
++        // acc[n][j]: row gid + 8 (j / 2) (head gid % 4), block b0 + 8 n + 2 lid + j % 2
++#pragma unroll
++        for (int n = 0; n < BF_NB / 8; ++n) {
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                float v = fmaxf(acc[n][j], 0.f);
++                v += __shfl_xor_sync(0xffffffffu, v, 4);
++                v += __shfl_xor_sync(0xffffffffu, v, 8);
++                const int half = j / 2;
++                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
++                if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
++                    out[qrow[half] * max_blocks + b] = v;
++            }
++        }
++        if (more) store(1 - buf);
++        __syncthreads();
++        buf = 1 - buf;
++    }
++}
++
+ // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
+ // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
+ // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
+@@ -1150,6 +1276,46 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
+     return true;
+ }
+ 
++bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
++    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || !tc_device_ok()) return false;
++    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
++    int dev = 0;
++    cudaGetDevice(&dev);
++    if (dev < 0 || dev >= 64) return false;
++    if (!attr[dev].load(std::memory_order_acquire)) {
++        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
++            cudaSuccess) {
++            cudaGetLastError();
++            return false;
++        }
++        attr[dev].store(true, std::memory_order_release);
++    }
++    return true;
++}
++
++bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
++                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
++                           bool idx_fp8) {
++    if (nq <= 0) return true;
++    if (idx_fp8 || nq > 65535 * BF_QT || !qsa_block_scores_bf16_ready(s)) return false;
++    int dev = 0;
++    cudaGetDevice(&dev);
++    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
++    int sms = 0;
++    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
++    // stripes of key stages per query tile: about four CTAs an SM over the call (NInfer's worker count)
++    const int64_t tiles = (nq + BF_QT - 1) / BF_QT, stages = (reach + BF_NB - 1) / BF_NB;
++    int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
++    if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
++    if (stripes < 1) stripes = 1;
++    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
++        pooled, q_idx, steps, nq, max_blocks, reach, scores);
++    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_bf16: %s", cudaGetErrorString(e)); std::exit(1); }
++    return true;
++}
++
+ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                         const QsaShapes& s, int32_t* ids, void* stream) {
+     if (nq <= 0) return;
+diff --git a/src/models/qwen4exp/kernels/qsa_topk_part.cu b/src/models/qwen4exp/kernels/qsa_topk_part.cu
+new file mode 100644
+index 000000000..445e8fdfc
+--- /dev/null
++++ b/src/models/qwen4exp/kernels/qsa_topk_part.cu
+@@ -0,0 +1,454 @@
++// src/models/qwen4exp/kernels/qsa_topk_part.cu - see include/basalt/models/qwen4exp/kernels/qsa_select.hpp
++// (qsa_block_topk_part).
++//
++// The prompt path's block top-k as a partitioned radix select, adapted from NInfer (Apache-2.0, see
++// THIRD_PARTY_LICENSES), src/ops/softmax_attention/qsa/indexer/select.cuh (indexer_partition_select,
++// indexer_finish_kernel), rtx5090/radix.cuh (indexer_select_top512) and kernels/topk_512.cuh (select_top512). A block's
++// key is its score's order bits over the complement of its index (unique: ties go to the lower index), so the
++// selection is qsa_block_topk's, id for id: the tail block n_bid (scored +1e9) is always in, and of the complete blocks
++// the K best, the last of them giving its first cells only (K = 513, or 512 when the tail block has 3 cells; together
++// `width` cells). Each 4096-block partition of a query keeps its K best. A query with more than one partition then
++// selects among the partitions' candidates, FAN lists of candidates a CTA: past FAN partitions a level of merges
++// first leaves each group of FAN lists its K best (and again past FAN groups), so the context's depth adds levels and
++// never another kernel. The kept blocks' cells go out in ascending order.
++#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
++#include "basalt/log.hpp"
++
++#include <cub/block/block_scan.cuh>
++#include <cuda_runtime.h>
++
++#include <cstdint>
++#include <cstdlib>
++
++namespace basalt::kernels {
++namespace {
++
++constexpr int PT = 256;            // threads a CTA
++constexpr int PART = 4096;         // blocks a partition
++constexpr int PITEMS = PART / PT;  // keys a thread in a partition
++constexpr int KMAX = 513;          // blocks kept: 512 complete ones and the one that gives the last cells
++constexpr int RB = 4;              // cells a block
++constexpr int FAN = 16;            // candidate lists a merge reads
++
++using Scan = cub::BlockScan<int, PT>;
++
++__device__ __forceinline__ unsigned warp_or(unsigned v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    return __reduce_or_sync(0xffffffffu, v);
++#else
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v |= __shfl_xor_sync(0xffffffffu, v, o);
++    return v;
++#endif
++}
++
++__device__ __forceinline__ unsigned warp_max_u32(unsigned v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    return __reduce_max_sync(0xffffffffu, v);
++#else
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, o));
++    return v;
++#endif
++}
++
++__device__ __forceinline__ uint32_t order_bits(float s) {
++    const float v = s + 0.0f;
++    if (!(v == v)) return 0u;
++    const uint32_t b = __float_as_uint(v);
++    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
++}
++// 0 is no key (the low word of a real key is never all ones: block ids stay far below 2^32 - 1)
++__device__ __forceinline__ uint64_t block_key(float s, int b) {
++    return ((uint64_t) order_bits(s) << 32) | (uint32_t) (0xffffffffu - (uint32_t) b);
++}
++__device__ __forceinline__ int key_id(uint64_t k) { return (int) (0xffffffffu - (uint32_t) k); }
++
++struct Storage {
++    union {
++        int histogram[4][256];
++        unsigned differences[16];
++        Scan::TempStorage scan;
++        uint64_t ties[512];
++    } temp;
++    uint64_t prefix, anchor, mask;
++    int shift, remaining, selected_count;
++};
++
++// The exact radix select of the K largest of `count` unique keys (zero: no key), stored by store(rank, key) in no
++// particular rank order (NInfer's select_top512, K a parameter).
++template <int Items, class Store>
++__device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& s, Store store) {
++    constexpr int Bits = 8, Bins = 256, Copies = 4;
++    const int tid = threadIdx.x;
++    if (count <= K) {
++        int kept = 0;
++#pragma unroll
++        for (int j = 0; j < Items; ++j) kept += keys[j] != 0;
++        int rank;
++        Scan(s.temp.scan).ExclusiveSum(kept, rank);
++        __syncthreads();
++#pragma unroll
++        for (int j = 0; j < Items; ++j)
++            if (keys[j]) store(rank++, keys[j]);
++        return;
++    }
++    if (tid == 0) {
++        uint64_t a = 0;
++#pragma unroll
++        for (int j = 0; j < Items; ++j)
++            if (!a && keys[j]) a = keys[j];
++        s.anchor = a;
++    }
++    __syncthreads();
++    // a valid anchor: thread 0 may hold none; any thread's first key does
++    if (s.anchor == 0) {
++        __syncthreads();
++        uint64_t mine = 0;
++#pragma unroll
++        for (int j = 0; j < Items; ++j)
++            if (!mine && keys[j]) mine = keys[j];
++        if (mine) atomicMax((unsigned long long*) &s.anchor, (unsigned long long) mine);
++        __syncthreads();
++    }
++    const uint64_t anchor = s.anchor;
++    uint64_t difference = 0;
++#pragma unroll
++    for (int j = 0; j < Items; ++j)
++        if (keys[j]) difference |= keys[j] ^ anchor;
++    const unsigned low = warp_or((unsigned) difference);
++    const unsigned high = warp_or((unsigned) (difference >> 32));
++    __syncthreads();
++    if (tid % 32 == 0) {
++        s.temp.differences[tid / 32] = low;
++        s.temp.differences[8 + tid / 32] = high;
++    }
++    __syncthreads();
++    if (tid < 32) {
++        const unsigned lo = warp_or(tid < 8 ? s.temp.differences[tid] : 0u);
++        const unsigned hi = warp_or(tid < 8 ? s.temp.differences[8 + tid] : 0u);
++        if (tid == 0) {
++            s.shift = ((hi ? 63 - __clz(hi) : 31 - __clz(lo)) / Bits) * Bits;
++            s.mask = s.shift >= 64 - Bits ? 0 : (~uint64_t(0) << (s.shift + Bits));
++            s.prefix = anchor & s.mask;
++            s.remaining = K;
++            s.selected_count = -1;
++        }
++    }
++    __syncthreads();
++    for (int shift = s.shift; shift >= 0; shift -= Bits) {
++        for (int i = tid; i < Copies * Bins; i += PT) (&s.temp.histogram[0][0])[i] = 0;
++        __syncthreads();
++        const uint64_t mask = s.mask, prefix = s.prefix;
++#pragma unroll
++        for (int j = 0; j < Items; ++j) {
++            const uint64_t key = keys[j];
++            if (key && (key & mask) == prefix) atomicAdd(&s.temp.histogram[tid / 32 % Copies][(key >> shift) & (Bins - 1)], 1);
++        }
++        __syncthreads();
++        int histogram = 0;
++#pragma unroll
++        for (int c = 0; c < Copies; ++c) histogram += s.temp.histogram[c][tid];
++        __syncthreads();
++        int below, total;
++        Scan(s.temp.scan).ExclusiveSum(histogram, below, total);
++        const int above = total - below - histogram;
++        const int remaining = s.remaining;
++        __syncthreads();
++        if (above < remaining && above + histogram >= remaining) {
++            s.prefix |= (uint64_t) tid << shift;
++            s.mask |= (uint64_t) (Bins - 1) << shift;
++            s.remaining = remaining - above;
++            s.selected_count = histogram;
++        }
++        __syncthreads();
++        if (s.selected_count == s.remaining) break;
++    }
++    const uint64_t threshold = s.prefix;
++    int kept = 0;
++#pragma unroll
++    for (int j = 0; j < Items; ++j) kept += keys[j] >= threshold && keys[j];
++    int rank;
++    Scan(s.temp.scan).ExclusiveSum(kept, rank);
++    __syncthreads();
++#pragma unroll
++    for (int j = 0; j < Items; ++j)
++        if (keys[j] && keys[j] >= threshold) store(rank++, keys[j]);
++}
++
++// NInfer's indexer_select_top512 (K a parameter): one histogram over the top four exponent intervals of the scores
++// ranks most partitions at once; a boundary bin of up to 128 keys is ranked by pairwise comparison, a wider one takes
++// the exact select.
++template <int Items, class Store>
++__device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Storage& s, Store store) {
++    static_assert(Items <= 16);
++    if (count <= K) {
++        select_topk(keys, count, K, s, store);
++        return;
++    }
++    const int tid = threadIdx.x, lane = tid % 32;
++    unsigned highest = 0;
++#pragma unroll
++    for (int j = 0; j < Items; ++j) highest = max(highest, (unsigned) (keys[j] >> 32));
++    highest = warp_max_u32(highest);
++    if (lane == 0) s.temp.differences[tid / 32] = highest;
++    __syncthreads();
++    if (tid < 32) {
++        highest = warp_max_u32(tid < 8 ? s.temp.differences[tid] : 0u);
++        if (tid == 0) s.anchor = highest > (4u << 23) ? highest - (4u << 23) : 0u;
++    }
++    __syncthreads();
++    const unsigned base = (unsigned) s.anchor;
++    const auto bin_for = [&](uint64_t key) {
++        const unsigned score = (unsigned) (key >> 32);
++        return min(255u, (max(base, score) - base) >> 17);
++    };
++    for (int i = tid; i < 4 * 256; i += PT) s.temp.histogram[i / 256][i % 256] = 0;
++    __syncthreads();
++#pragma unroll
++    for (int j = 0; j < Items; ++j)
++        if (keys[j]) atomicAdd(&s.temp.histogram[(tid / 32) % 4][bin_for(keys[j])], 1);
++    __syncthreads();
++    int n = 0;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) n += s.temp.histogram[i][tid];
++    __syncthreads();
++    int below;
++    Scan(s.temp.scan).ExclusiveSum(n, below);
++    const int above = count - below - n;
++    __syncthreads();
++    if (above < K && above + n >= K) {
++        s.shift = tid;
++        s.remaining = K - above;
++        s.selected_count = n;
++    }
++    __syncthreads();
++    const unsigned cutoff = (unsigned) s.shift;
++    const int boundary = s.selected_count, keep = s.remaining;
++    __syncthreads();
++    if (boundary > 128 && keep != boundary) {
++        select_topk(keys, count, K, s, store);
++        return;
++    }
++    unsigned in = 0, equal = 0;
++#pragma unroll
++    for (int j = 0; j < Items; ++j) {
++        const unsigned bin = bin_for(keys[j]);
++        if (keys[j] && (bin > cutoff || (keep == boundary && bin == cutoff))) in |= 1u << j;
++        if (keys[j] && bin == cutoff && keep != boundary) equal |= 1u << j;
++    }
++    int rank;
++    // a partition holds at most 4096 keys: the two counts scan together in the halves of one integer
++    Scan(s.temp.scan).ExclusiveSum((__popc(in) << 16) + __popc(equal), rank);
++    __syncthreads();
++    uint64_t* ties = s.temp.ties;
++    int i = rank >> 16, t = rank & 65535;
++#pragma unroll
++    for (int j = 0; j < Items; ++j) {
++        if (in & (1u << j)) store(i++, keys[j]);
++        if (equal & (1u << j)) ties[t++] = keys[j];
++    }
++    if (keep == boundary) return;
++    __syncthreads();
++    if (tid < boundary) {
++        const uint64_t key = ties[tid];
++        int better = 0;
++        for (int p = 0; p < boundary; ++p) better += ties[p] > key;
++        if (better < keep) store(K - keep + better, key);
++    }
++}
++
++struct Query {
++    int n_kv, n_bid, width, K, tail_cells, last_cells;
++};
++__device__ __forceinline__ Query query_of(const int32_t* steps, int64_t qi) {
++    const int32_t* st = steps + qi * kStepCount;
++    Query q;
++    q.n_kv = st[kStepNKv];
++    q.n_bid = st[kStepNBid];
++    q.width = st[kStepWidth];
++    q.tail_cells = q.n_kv - q.n_bid * RB;
++    // width - tail cells from the complete blocks: 512 whole ones and the rest from the next
++    const int from_complete = q.width - q.tail_cells;
++    q.K = (from_complete + RB - 1) / RB;
++    q.last_cells = from_complete - (q.K - 1) * RB;
++    return q;
++}
++
++// The kept blocks (sel[0..K), any order) as cells in ascending order: block ids into a bitmap of the query's blocks
++// (`bits`, (n_bid + 31) / 32 words), its words scanned; the smallest key (the K-th best) gives its first last_cells
++// cells; the tail block's cells close the row.
++__device__ void emit_cells(const uint64_t* sel, const Query& q, unsigned* bits, unsigned long long& low, Storage& s,
++                           int32_t* out) {
++    const int tid = threadIdx.x;
++    const int words = (q.n_bid + 31) / 32;
++    for (int i = tid; i < words; i += PT) bits[i] = 0u;
++    if (tid == 0) low = ~0ull;
++    __syncthreads();
++    for (int i = tid; i < q.K; i += PT) {
++        const int b = key_id(sel[i]);
++        atomicOr(&bits[b >> 5], 1u << (b & 31));
++        atomicMin(&low, (unsigned long long) sel[i]);
++    }
++    __syncthreads();
++    const int last = key_id((uint64_t) low);
++    // per thread a run of consecutive words
++    const int per = (words + PT - 1) / PT, w0 = tid * per, w1 = min(words, w0 + per);
++    int c = 0;
++    for (int w = w0; w < w1; ++w) c += __popc(bits[w]);
++    int run;
++    Scan(s.temp.scan).ExclusiveSum(c, run);
++    for (int w = w0; w < w1; ++w) {
++        unsigned m = bits[w];
++        while (m) {
++            const int bit = __ffs(m) - 1;
++            m &= m - 1;
++            const int b = w * 32 + bit;
++            int at = run * RB;
++            if (b > last) at -= RB - q.last_cells;
++            const int nc = b == last ? q.last_cells : RB;
++            for (int k = 0; k < nc; ++k) out[at + k] = b * RB + k;
++            ++run;
++        }
++    }
++    const int head = q.width - q.tail_cells;
++    for (int k = tid; k < q.tail_cells; k += PT) out[head + k] = q.n_bid * RB + k;
++}
++
++// the selection's keys beside the select's own storage: the emit reads the keys
++struct Selection {
++    Storage s;
++    uint64_t sel[KMAX];
++    unsigned long long low;
++};
++
++// one CTA per (query, partition)
++__global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps,
++                                                       int64_t max_blocks, int64_t cap, int parts,
++                                                       uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
++    __shared__ Selection m;
++    __shared__ unsigned bits[PART / 32];   // the emit's bitmap of a query within one partition
++    const int64_t qi = blockIdx.x / parts;
++    const int part = blockIdx.x % parts;
++    const Query q = query_of(steps, qi);
++    int32_t* out = ids + qi * cap;
++    const int tid = threadIdx.x;
++    if (q.n_kv <= q.width) {   // every cell: the identity
++        if (part == 0)
++            for (int j = tid; j < q.n_kv; j += PT) out[j] = j;
++        return;
++    }
++    const int first = part * PART;
++    if (first >= q.n_bid) return;
++    const int count = min(PART, q.n_bid - first);
++    const float* sc = scores + qi * max_blocks + first;
++    uint64_t keys[PITEMS];
++#pragma unroll
++    for (int j = 0; j < PITEMS; ++j) {
++        const int i = j * PT + tid;
++        keys[j] = i < count ? block_key(__ldg(sc + i), first + i) : 0ull;
++    }
++    if (q.n_bid <= PART) {
++        select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
++        __syncthreads();
++        emit_cells(m.sel, q, bits, m.low, m.s, out);
++    } else {
++        // a discarded key has K better ones in its own partition: it cannot be among the query's K
++        uint64_t* dst = cand + ((int64_t) qi * parts + part) * KMAX;
++        select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { dst[r] = k; });
++    }
++}
++
++// The K best of up to FAN lists of candidates, for a query of more than one partition. A list is the K best blocks of
++// `stride` consecutive partitions (all of them when it has no more than K), kept in the candidate slots of the first
++// of those partitions; a discarded key has K better ones in its own list, so it cannot be among the query's K.
++//   Last false: one CTA per (query, group of FAN lists); the group's K best replace its first list, which makes the
++//               group a list of stride * FAN partitions. A group of one list is that list already.
++//   Last true:  one CTA per query whose lists are no more than FAN; its K best are the selection. Every key is in
++//               registers by then, so the query's candidate slots hold the emit's bitmap (a partition's blocks take
++//               PART / 8 bytes of its KMAX keys): the kernel's shared memory does not grow with the context.
++template <int Items, bool Last>
++__global__ void __launch_bounds__(PT) merge_kernel(const int32_t* __restrict__ steps, int64_t cap, int parts, int stride,
++                                                   int groups, uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
++    __shared__ Selection m;
++    const int64_t qi = blockIdx.x / groups;
++    const int group = blockIdx.x % groups;
++    const Query q = query_of(steps, qi);
++    if (q.n_kv <= q.width || q.n_bid <= PART) return;   // the partition kernel wrote these
++    const int64_t span = (int64_t) stride * PART;       // blocks a list covers
++    const int qlists = (int) ((q.n_bid + span - 1) / span);
++    const int lists = min(FAN, qlists - group * FAN);
++    if (lists < (Last ? 1 : 2)) return;
++    // every list holds K keys but the query's last, which holds its blocks when they are fewer (the rest of its
++    // slots are stale)
++    const int last_n = group * FAN + lists == qlists ? (int) min((int64_t) q.K, q.n_bid - (qlists - 1) * span) : q.K;
++    const int count = (lists - 1) * q.K + last_n;
++    uint64_t* src = cand + ((int64_t) qi * parts + (int64_t) group * FAN * stride) * KMAX;
++    const int tid = threadIdx.x;
++    uint64_t keys[Items];
++#pragma unroll
++    for (int j = 0; j < Items; ++j) {
++        const int i = j * PT + tid;
++        const int p = i / q.K, r = i % q.K;
++        keys[j] = i < count ? src[(int64_t) p * stride * KMAX + r] : 0ull;
++    }
++    if (Last) {
++        select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
++        __syncthreads();
++        emit_cells(m.sel, q, reinterpret_cast<unsigned*>(cand + (int64_t) qi * parts * KMAX), m.low, m.s, ids + qi * cap);
++    } else {
++        select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) { src[r] = k; });
++    }
++}
++constexpr int kItemsFew = (7 * KMAX + PT - 1) / PT;      // a last merge of up to 7 lists
++constexpr int kItemsFan = (FAN * KMAX + PT - 1) / PT;
++
++}  // namespace
++
++uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks) {
++    const int64_t parts = (max_blocks + PART - 1) / PART;
++    return parts > 1 ? (uint64_t) nq * (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
++}
++
++bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
++                         const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
++                         int64_t active_blocks) {
++    if (nq <= 0) return true;
++    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
++    const int64_t parts = (reach + PART - 1) / PART;
++    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_width(kTopkMaxCells, s) || reach > 0x7fffffff)
++        return false;
++    // the candidates of as many queries at a time as the scratch holds
++    const uint64_t per_q = parts > 1 ? (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
++    int64_t sub = per_q ? (int64_t) (scratch ? scratch_bytes / per_q : 0) : nq;
++    if (sub > 0x7fffffff / parts) sub = 0x7fffffff / parts;   // a launch's CTAs
++    if (sub < 1) return false;
++    cudaStream_t st = (cudaStream_t) stream;
++    uint64_t* cand = (uint64_t*) scratch;
++    for (int64_t q0 = 0; q0 < nq; q0 += sub) {
++        const int64_t n = nq - q0 < sub ? nq - q0 : sub;
++        const int32_t* st0 = steps + q0 * kStepCount;
++        const float* sc0 = scores + q0 * max_blocks;
++        int32_t* ids0 = ids + q0 * cap;
++        partition_kernel<<<(unsigned) (n * parts), PT, 0, st>>>(sc0, st0, max_blocks, cap, (int) parts, cand, ids0);
++        if (parts == 1) continue;
++        int64_t stride = 1;   // partitions a list covers
++        for (; parts > stride * FAN; stride *= FAN) {
++            const int64_t groups = (parts + stride * FAN - 1) / (stride * FAN);
++            merge_kernel<kItemsFan, false><<<(unsigned) (n * groups), PT, 0, st>>>(st0, cap, (int) parts, (int) stride,
++                                                                                 (int) groups, cand, nullptr);
++        }
++        if ((parts + stride - 1) / stride <= 7)
++            merge_kernel<kItemsFew, true><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts, (int) stride, 1, cand, ids0);
++        else
++            merge_kernel<kItemsFan, true><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts, (int) stride, 1, cand, ids0);
++    }
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) {
++        basalt::log::error("basalt", "qsa_block_topk_part: %s", cudaGetErrorString(e));
++        std::exit(1);
++    }
++    return true;
++}
++
++}  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/prefill/layout.cpp b/src/models/qwen4exp/prefill/layout.cpp
+index 5d32c4113..a945e2d79 100644
+--- a/src/models/qwen4exp/prefill/layout.cpp
++++ b/src/models/qwen4exp/prefill/layout.cpp
+@@ -14,6 +14,7 @@
+ #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/models/qwen4exp/decode/layer.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
++#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+ #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+ #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+ #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
+@@ -100,11 +101,21 @@ uint64_t hc_set_bytes(size_t T) {
+     a.take<uint16_t>(T * D, ok); a.take<float>(T * HC, ok);
+     return a.used;
+ }
++// The bytes of `attn`: the attention's FP32 rows, and the partitioned select's candidates of at least kSelectSlice
++// queries at the capacity's depth so a short chunk at a long context selects in full launches instead of a few
++// queries at a time.
++constexpr int64_t kSelectSlice = 64;
++uint64_t qsa_attn_bytes(size_t T, int64_t max_blocks) {
++    const uint64_t rows = (uint64_t) T * (uint64_t) QDIM * sizeof(float);
++    return std::max(rows, basalt::kernels::qsa_block_topk_part_scratch_bytes(std::min<int64_t>((int64_t) T, kSelectSlice),
++                                                                              max_blocks));
++}
+ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
+                        const basalt::kernels::QsaShapes& s) {
+     Alloc a; a.count_only = true; bool ok = true;
+     a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * (size_t) (2 * QDIM), ok); a.take<float>(T * (size_t) QDIM, ok);
+-    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * (size_t) QDIM, ok); a.take<uint16_t>(T * (size_t) QDIM, ok);
++    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<uint8_t>((size_t) qsa_attn_bytes(T, max_blocks), ok);
++    a.take<uint16_t>(T * (size_t) QDIM, ok);
+     a.take<int32_t>(T * (size_t) cap, ok);
+     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
+     a.take<float>((size_t) attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
+@@ -266,9 +277,14 @@ bool Prefill::carve(size_t T, void* alloc) {
+         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
+         const bool fz = fused_layout(T, m.src != nullptr);
+         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz);
+-        const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
+-                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz),
+-                                          hc_set_bytes(T)});
++        // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
++        // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
++        const uint64_t others = std::max({gdn_set_bytes(T), moe_set_bytes(T, m.g->n_expert, fz), hc_set_bytes(T)});
++        m.sel_batch = 256;
++        while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
++               qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s) <= others)
++            m.sel_batch *= 2;
++        const uint64_t region = std::max(others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s));
+         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
+         m.region = base;
+         m.region_bytes = region;
+@@ -290,7 +306,8 @@ bool Prefill::carve(size_t T, void* alloc) {
+         b.base = base; b.cap = region; b.owned = &m.owned;
+         m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * (size_t) (2 * QDIM), ok);
+         m.q = b.take<float>(T * (size_t) QDIM, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
+-        m.attn = b.take<float>(T * (size_t) QDIM, ok); m.attn_h = b.take<uint16_t>(T * (size_t) QDIM, ok);
++        m.attn_bytes = qsa_attn_bytes(T, m.max_blocks);
++        m.attn = (float*) b.take<uint8_t>((size_t) m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * (size_t) QDIM, ok);
+         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
+         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
+         m.attn_scratch = b.take<float>((size_t) m.attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index 3ab659944..92abd52fd 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -92,31 +92,60 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+     namespace tp = basalt::kernels::two_pass;
+     static const bool tp_off = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
+     static const bool tp_check = !tp_off && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
+-    const uint64_t tp_bytes = (uint64_t) T * QDIM * sizeof(float);
++    const uint64_t tp_bytes = m.attn_bytes;
+     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
+                                                              basalt::kernels::kStepNBid)];
+-    const bool tp_ok = !tp_off && tp_nbid + 1 >= tp::kMinBlocks &&
+-                       basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks, m.attn,
+-                                                          tp_bytes, m.cs, st.idx_fp8);
+-    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
+-        const int64_t nb = std::min(m.sel_batch, T - t0);
++    // the two-pass keys are prepared once, for a card or mode where the BF16 scorer declines
++    bool tp_ok = false, tp_tried = false;
++    // The BF16 scorer's rows are as wide as the chunk's last query reaches, not as wide as the longest context the start
++    // allows: the scores scratch (sel_batch rows of max_blocks) holds proportionally more queries a call, so a short
++    // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
++    // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
++    int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
++    if (!tp_off && !st.idx_fp8 && basalt::kernels::qsa_block_scores_bf16_ready(s)) {
++        const int64_t cols = std::max<int64_t>(64, std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64));
++        // a window's scores stay in L2 between the scorer and the partitioned radix select
++        constexpr int64_t kWindowScoreBytes = 24ll << 20;
++        const int64_t rows = std::min((m.sel_batch * m.max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
++        if (rows > m.sel_batch) {
++            sel_win = std::min<int64_t>(rows, 4096);
++            sel_stride = cols;
++        }
++    }
++    for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
++        const int64_t nb = std::min(sel_win, T - t0);
+         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
+         // the grid reaches the batch's last query's n_bid (they rise with the position)
+         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
+                                                                 basalt::kernels::kStepNBid)] + 1;
+-        const bool tp_call = tp_ok && active >= tp::kMinBlocks &&
++        // the scores in BF16 MMA (NInfer's indexer scorer); FP8 keys or --exp qsa_select_3x=1 keep the FP32 scorers
++        const bool bf_call = !tp_off && basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_dead,
++                                                                               m.q_idx + t0 * 512, steps0, nb,
++                                                                               sel_stride, s, m.sel_scores, m.cs,
++                                                                               active, st.idx_fp8);
++        if (!bf_call && !tp_tried) {
++            tp_tried = true;
++            tp_ok = !tp_off && tp_nbid + 1 >= tp::kMinBlocks &&
++                    basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, sel_stride, m.attn,
++                                                       tp_bytes, m.cs, st.idx_fp8);
++        }
++        const bool tp_call = !bf_call && tp_ok && active >= tp::kMinBlocks &&
+                              basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+-                                                                        steps0, nb, m.sel_batch, m.max_blocks, s,
++                                                                        steps0, nb, m.sel_batch, sel_stride, s,
+                                                                         m.sel_scores, m.attn, tp_bytes, m.cs, active,
+                                                                         st.idx_fp8);
+         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
+-        if (!tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+-                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
+-                                                              m.cs, active, st.idx_fp8))
++        if (!bf_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
++                                                                          steps0, nb, sel_stride, s, m.sel_scores,
++                                                                          m.cs, active, st.idx_fp8))
+             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+-                                              m.max_blocks, s, m.sel_scores, m.cs, active, false, st.idx_fp8);
+-        basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
+-                                        m.sel_ids + t0 * m.cap, m.cs, active);
++                                              sel_stride, s, m.sel_scores, m.cs, active, false, st.idx_fp8);
++        // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch), at every
++        // depth (the layout gives m.attn the room of its candidates); the same ids
++        if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
++                                                              m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
++            basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
++                                            m.sel_ids + t0 * m.cap, m.cs, active);
+         if (tp_call && tp_check) {
+             // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
+             if (m.tp_ref_sc == nullptr) {
+@@ -137,13 +166,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+             float* const ref_sc = m.tp_ref_sc;
+             int32_t* const ref_ids = m.tp_ref_ids;
+             if (!basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+-                                                      m.max_blocks, s, ref_sc, m.cs, active, st.idx_fp8)) {
++                                                      sel_stride, s, ref_sc, m.cs, active, st.idx_fp8)) {
+                 err = "qsa_two_pass_check: the tensor-core scorer did not run";
+                 return false;
+             }
+-            basalt::kernels::qsa_block_topk(ref_sc, steps0, nb, m.max_blocks, m.cap, s, ref_ids, m.cs, active);
++            basalt::kernels::qsa_block_topk(ref_sc, steps0, nb, sel_stride, m.cap, s, ref_ids, m.cs, active);
+             if (!basalt::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
+-                                                     m.sel_batch, m.max_blocks, m.cap, m.attn, m.cs)) {
++                                                     m.sel_batch, sel_stride, m.cap, m.attn, m.cs)) {
+                 static std::atomic<bool> said{false};
+                 if (!said.exchange(true))
+                     basalt::log::warn("basalt prefill", "qsa_two_pass_check: %lld blocks are too many to check",
+diff --git a/src/models/qwen4exp/prefill/state.hpp b/src/models/qwen4exp/prefill/state.hpp
+index d78a8b374..2b8669ff3 100644
+--- a/src/models/qwen4exp/prefill/state.hpp
++++ b/src/models/qwen4exp/prefill/state.hpp
+@@ -51,6 +51,7 @@ struct Prefill::Impl {
+     uint16_t* y_h = nullptr;
+     // QSA
+     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
++    uint64_t attn_bytes = 0;
+     uint16_t* attn_h = nullptr;
+     int32_t* steps_dev = nullptr;
+     std::vector<int32_t> steps_host;
+diff --git a/src/models/qwen4exp/qwen4exp.cmake b/src/models/qwen4exp/qwen4exp.cmake
+index 1b702feee..3e4645c23 100644
+--- a/src/models/qwen4exp/qwen4exp.cmake
++++ b/src/models/qwen4exp/qwen4exp.cmake
+@@ -43,6 +43,7 @@ add_library(model_qwen4exp_kernels STATIC
+   src/models/qwen4exp/kernels/q80_proxy.cu
+   src/models/qwen4exp/kernels/q80_vhead.cu
+   src/models/qwen4exp/kernels/qsa_prompt_attn.cu
++  src/models/qwen4exp/kernels/qsa_topk_part.cu
+   src/models/qwen4exp/kernels/fused_gdn.cu
+   src/models/qwen4exp/kernels/qsa_select.cu
+   src/models/qwen4exp/kernels/verify_kernels.cu
+diff --git a/tests/models/qwen4exp/kernels/qsa_scores_parity.cpp b/tests/models/qwen4exp/kernels/qsa_scores_parity.cpp
+index afc49fa1d..f491ff270 100644
+--- a/tests/models/qwen4exp/kernels/qsa_scores_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_scores_parity.cpp
+@@ -132,6 +132,50 @@ int main(int argc, char** argv) {
+                     same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
+     }
+ 
++    // ---- Single-pass BF16 MMA prompt block scorer (`qsa_block_scores_bf16`) parity & FP8 guard check
++    if (k::qsa_block_scores_bf16_ready(S_)) {
++        const bool fp8_refused = !k::qsa_block_scores_bf16(d_pooled, d_dead, d_q, d_steps, 1, MAXB, S_, d_a, st, 64, true);
++        g_fail += !fp8_refused;
++        std::printf("%-30s BF16 MMA idx_fp8=true fallback guard: %s\n", "qsa_block_scores_bf16",
++                    fp8_refused ? "refused ok" : "FAIL");
++        for (const Case& c : cases) {
++            std::vector<float> q((size_t) c.nq * IQ * ID);
++            for (auto& x : q) x = nd(rng);
++            std::vector<int32_t> steps((size_t) c.nq * k::kStepCount, 0);
++            for (int i = 0; i < c.nq; ++i) {
++                steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
++                steps[i * k::kStepCount + k::kStepNBid] = c.nbid[i];
++                steps[i * k::kStepCount + k::kStepWidth] = 1;
++            }
++            up(d_q, q);
++            up(d_steps, steps);
++            const int64_t active = *std::max_element(c.nbid.begin(), c.nbid.end()) + 1;
++            ck(cudaMemset(d_a, 0, (size_t) c.nq * MAXB * 4), "z");
++            ck(cudaMemset(d_b, 0, (size_t) c.nq * MAXB * 4), "z");
++            const bool ran = k::qsa_block_scores_bf16(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_a, st, active, false);
++            k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_b, st, active, false, false);
++            ck(cudaStreamSynchronize(st), "sync bf16");
++            const auto got = down(d_a, (size_t) c.nq * MAXB), ref = down(d_b, (size_t) c.nq * MAXB);
++            double max_rel = 0;
++            bool tail_exact = ran, finite_ok = ran;
++            for (int i = 0; ran && i < c.nq; ++i) {
++                for (int b = 0; b <= c.nbid[i]; ++b) {
++                    const float gv = got[(size_t) i * MAXB + b], rv = ref[(size_t) i * MAXB + b];
++                    if (!std::isfinite(gv)) { finite_ok = false; break; }
++                    if (b == c.nbid[i]) {
++                        tail_exact = tail_exact && (gv == rv);
++                    } else {
++                        max_rel = std::max(max_rel, std::fabs((double) gv - (double) rv) / std::max(1.0, std::fabs((double) rv)));
++                    }
++                }
++            }
++            const bool ok = ran && finite_ok && tail_exact && max_rel < 2.0e-2;
++            g_fail += !ok;
++            std::printf("[BF16] %-23s tail=%s, max rel vs FP32 %.3g  %s\n", c.label,
++                        tail_exact ? "bitwise" : "DIFFERS", max_rel, ok ? "ok" : "FAIL");
++        }
++    }
++
+     // ---- FP8 E4M3 (`QsaIdxFp8Row`, 144 B/row) pooled block keys parity across decode, reference, segment, and TC
+     {
+         std::vector<k::QsaIdxFp8Row> pooled_fp8((size_t) MAXB);
+diff --git a/tests/models/qwen4exp/kernels/qsa_topk_parity.cpp b/tests/models/qwen4exp/kernels/qsa_topk_parity.cpp
+index 9ce4041c8..1e1d7685b 100644
+--- a/tests/models/qwen4exp/kernels/qsa_topk_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_topk_parity.cpp
+@@ -1,11 +1,17 @@
+-// tests/models/qwen4exp/kernels/qsa_topk_parity.cpp - the QSA top-k the engine dispatches (qsa_block_topk) against the original kernel
+-// (qsa_block_topk_ref): the selected cells must be identical (GPU, synthetic, no model).
++// tests/models/qwen4exp/kernels/qsa_topk_parity.cpp - the QSA top-k the engine dispatches (qsa_block_topk) and the prompt
++// path's partitioned select (qsa_block_topk_part) against the original kernel (qsa_block_topk_ref): the selected cells
++// must be identical (GPU, synthetic, no model).
+ //
+ // A case is a context under a capacity (the engine's --max-context; max_blocks = capacity / 4 + 2, and without an
+ // active-block count the dispatch follows it), with consecutive queries at the context's end so that the tail block
+-// holds 0 to 3 cells.  Three score sets per case: continuous, 64 levels (many ties at the threshold) and all equal
+-// (the rule's ties go to the lowest index).  The dispatch is called as a decode window calls it (no block count) and as
+-// the prompt path does (with the call's largest block count).  The reference and the dispatched kernel are also timed.
++// holds 0 to 3 cells.  Six score sets per case: continuous, 64 levels (many ties at the threshold), all equal with the
++// tail block scored as any other (the rule's ties go to the lowest index), all equal below the tail block, rising
++// with the block index (the best blocks are the context's last: every merge of the partitioned select keeps its last
++// list) and one 4096-block partition above the others (its blocks are the selection).  The dispatch is called as a
++// decode window calls it (no block count) and as the prompt path does (with the call's largest block count); the
++// prompt path's call also runs the partitioned select, with the scratch of the whole call and with the scratch of
++// three queries (the call in slices), on every set that scores the tail block as the scorers do (far above the
++// others: the partitioned select keeps it without reading its score).  The kernels are also timed.
+ //
+ // Usage: qsa_topk_parity --selftest
+ //        qsa_topk_parity CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] [COUNT=1]   (COUNT=0: no block count)
+@@ -20,6 +26,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <random>
++#include <string>
+ #include <vector>
+ 
+ namespace k = basalt::kernels;
+@@ -67,26 +74,78 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
+     }
+     std::mt19937 rng((uint32_t) (ctx * 31 + capacity));
+     std::normal_distribution<float> nd(0.f, 1.f);
+-    std::vector<float> scores((size_t) (nq * max_blocks)), tied(scores.size()), equal(scores.size(), 0.25f);
++    constexpr int kSets = 6;
++    const char* const set_names[kSets] = {"continuous", "64 levels", "equal scores", "equal below the tail", "rising",
++                                          "one partition"};
++    const bool tail_raised[kSets] = {true, true, false, true, true, true};
++    std::vector<float> sets[kSets];
++    for (auto& v : sets) v.resize((size_t) (nq * max_blocks));
++    std::vector<float>&scores = sets[0], &tied = sets[1], &equal = sets[2], &level = sets[3], &rising = sets[4], &one = sets[5];
+     for (int64_t i = 0; i < nq; ++i) {
+         const int32_t* st = steps.data() + i * k::kStepCount;
+         float* row = scores.data() + i * max_blocks;
+         for (int64_t b = 0; b < max_blocks; ++b) row[b] = nd(rng);
+         // the tail block as the scorers leave it: far above the others when it holds cells
+-        if (st[k::kStepNKv] % s.idx_block != 0) row[st[k::kStepNBid]] += 1e9f;
+-        for (int64_t b = 0; b < max_blocks; ++b)
+-            tied[(size_t) (i * max_blocks + b)] = row[b] > 1e8f ? row[b] : std::floor(row[b] * 8.0f) / 8.0f;   // ~64 levels
++        const bool tail = st[k::kStepNKv] % s.idx_block != 0;
++        if (tail) row[st[k::kStepNBid]] += 1e9f;
++        const int64_t mid = st[k::kStepNBid] / 2 / 4096 * 4096;   // the first block of the partition the last set raises
++        for (int64_t b = 0; b < max_blocks; ++b) {
++            const size_t at = (size_t) (i * max_blocks + b);
++            const bool is_tail = tail && b == st[k::kStepNBid];
++            tied[at] = is_tail ? row[b] : std::floor(row[b] * 8.0f) / 8.0f;   // ~64 levels
++            equal[at] = 0.25f;
++            level[at] = is_tail ? row[b] : 0.25f;
++            rising[at] = is_tail ? row[b] : (float) b * 0.5f - 1000.0f;
++            one[at] = is_tail ? row[b] : row[b] + (b >= mid && b < mid + 4096 ? 100.0f : 0.0f);
++        }
+     }
+-    int32_t *d_steps = nullptr, *ids_ref = nullptr, *ids_new = nullptr;
++    const int64_t active = counted ? steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1 : -1;
++    // the partitioned select's candidates: the whole call's, and three queries' (the call in slices)
++    const uint64_t part_bytes = counted ? k::qsa_block_topk_part_scratch_bytes(nq, active) : 0;
++    const uint64_t part_slice = counted ? k::qsa_block_topk_part_scratch_bytes(3, active) : 0;
++    int32_t *d_steps = nullptr, *ids_ref = nullptr, *ids_new = nullptr, *ids_part = nullptr;
+     float* d_scores = nullptr;
++    void* d_part = nullptr;
+     ck(cudaMalloc(&d_steps, steps.size() * 4), "malloc");
+     ck(cudaMalloc(&d_scores, scores.size() * 4), "malloc");
+     ck(cudaMalloc(&ids_ref, (size_t) (nq * cap) * 4), "malloc");
+     ck(cudaMalloc(&ids_new, (size_t) (nq * cap) * 4), "malloc");
++    ck(cudaMalloc(&ids_part, (size_t) (nq * cap) * 4), "malloc");
++    if (part_bytes > 0) ck(cudaMalloc(&d_part, part_bytes), "malloc");
+     ck(cudaMemcpy(d_steps, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice), "upload");
+-    const int64_t active = counted ? steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1 : -1;
+-    std::vector<int32_t> a((size_t) (nq * cap)), b(a.size());
+-    auto same = [&](const std::vector<float>& sc) -> int64_t {
++    std::vector<int32_t> a((size_t) (nq * cap)), b(a.size()), c(a.size());
++    const auto free_buffers = [&] {
++        cudaFree(d_steps);
++        cudaFree(d_scores);
++        cudaFree(ids_ref);
++        cudaFree(ids_new);
++        cudaFree(ids_part);
++        cudaFree(d_part);
++    };
++    // the queries of `got` whose cells are the reference's, -1 when one of the three checked on the CPU is not the
++    // CPU's selection
++    auto matches = [&](const std::vector<float>& sc, const std::vector<int32_t>& got, const char* what) -> int64_t {
++        int64_t n = 0;
++        for (int64_t i = 0; i < nq; ++i) {
++            const int32_t* step = steps.data() + i * k::kStepCount;
++            const int64_t w = step[k::kStepWidth];
++            n += std::equal(a.begin() + i * cap, a.begin() + i * cap + w, got.begin() + i * cap);
++            if (i == 0 || i == nq / 2 || i == nq - 1) {
++                const auto expected = cpu_cells(sc.data() + i * max_blocks, step, s.idx_block);
++                if (expected.size() != (size_t) w || !std::equal(expected.begin(), expected.end(), got.begin() + i * cap)) {
++                    std::fprintf(stderr, "CPU Top-k mismatch (%s): context %lld, query %lld\n", what, (long long) ctx,
++                                 (long long) i);
++                    return -1;
++                }
++            }
++        }
++        return n;
++    };
++    // per set: the queries the dispatched kernel and the partitioned select return as the reference does
++    int64_t same_new[kSets], same_part[kSets];
++    bool failed = false;
++    for (int set = kSets - 1; set >= 0 && !failed; --set) {   // the continuous set last: it stays in d_scores for the timing
++        const std::vector<float>& sc = sets[set];
+         ck(cudaMemcpy(d_scores, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice), "upload");
+         ck(cudaMemset(ids_ref, 0xff, a.size() * 4), "memset");
+         ck(cudaMemset(ids_new, 0xff, a.size() * 4), "memset");
+@@ -94,7 +153,8 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
+         if (require_cluster) {
+             if (!k::qsa_block_topk_cluster(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr)) {
+                 std::fprintf(stderr, "cluster refused the requested score capacity\n");
+-                return -1;
++                failed = true;
++                break;
+             }
+         } else {
+             k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active);
+@@ -102,19 +162,34 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
+         ck(cudaDeviceSynchronize(), "sync");
+         ck(cudaMemcpy(a.data(), ids_ref, a.size() * 4, cudaMemcpyDeviceToHost), "down");
+         ck(cudaMemcpy(b.data(), ids_new, b.size() * 4, cudaMemcpyDeviceToHost), "down");
+-        int64_t n = 0;
+-        for (int64_t i = 0; i < nq; ++i) {
+-            const int32_t* step = steps.data() + i * k::kStepCount;
+-            const int64_t w = step[k::kStepWidth];
+-            n += std::equal(a.begin() + i * cap, a.begin() + i * cap + w, b.begin() + i * cap);
+-            if (i == 0 || i == nq / 2 || i == nq - 1) {
+-                const auto expected = cpu_cells(sc.data() + i * max_blocks, step, s.idx_block);
+-                if (expected.size() != (size_t) w || !std::equal(expected.begin(), expected.end(), b.begin() + i * cap)) {
+-                    std::fprintf(stderr, "CPU Top-k mismatch: context %lld, query %lld\n", (long long) ctx, (long long) i);
+-                    return -1;
++        same_new[set] = matches(sc, b, "dispatched");
++        same_part[set] = nq;
++        if (counted && tail_raised[set]) {
++            // the whole call, then slices of three queries; both must be the reference's cells
++            for (const uint64_t bytes : {part_bytes, part_slice}) {
++                ck(cudaMemset(ids_part, 0xff, a.size() * 4), "memset");
++                if (!k::qsa_block_topk_part(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, d_part, bytes, nullptr, active)) {
++                    std::fprintf(stderr, "the partitioned select refused context %lld\n", (long long) ctx);
++                    failed = true;
++                    break;
+                 }
++                ck(cudaDeviceSynchronize(), "sync");
++                ck(cudaMemcpy(c.data(), ids_part, c.size() * 4, cudaMemcpyDeviceToHost), "down");
++                same_part[set] = std::min(same_part[set], matches(sc, c, "partitioned"));
++            }
++            // a scratch short of one query's candidates is refused, and nothing is launched
++            if (!failed && part_bytes > 0 &&
++                k::qsa_block_topk_part(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, d_part, part_bytes / (uint64_t) nq - 8,
++                                       nullptr, active)) {
++                std::fprintf(stderr, "the partitioned select took a scratch short of one query: context %lld\n", (long long) ctx);
++                failed = true;
+             }
+         }
++        if (failed || same_new[set] < 0 || same_part[set] < 0) {
++            failed = true;
++            break;
++        }
++        // one query of the call alone: the same cells at any batch width and position
+         const int64_t middle = nq / 2;
+         const int32_t* middle_step = steps.data() + middle * k::kStepCount;
+         const int64_t width = middle_step[k::kStepWidth];
+@@ -123,20 +198,19 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
+                           1, max_blocks, cap, s, ids_new, nullptr, one_active);
+         std::vector<int32_t> single((size_t) width);
+         ck(cudaMemcpy(single.data(), ids_new, single.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "download single");
+-        if (!std::equal(single.begin(), single.end(), b.begin() + middle * cap)) {
++        bool alone = std::equal(single.begin(), single.end(), b.begin() + middle * cap);
++        if (counted && tail_raised[set]) {
++            alone = alone && k::qsa_block_topk_part(d_scores + middle * max_blocks, d_steps + middle * k::kStepCount, 1, max_blocks,
++                                                    cap, s, ids_part, d_part, part_bytes, nullptr, one_active);
++            ck(cudaMemcpy(single.data(), ids_part, single.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "download single");
++            alone = alone && std::equal(single.begin(), single.end(), b.begin() + middle * cap);
++        }
++        if (!alone) {
+             std::fprintf(stderr, "Top-k changed with batch width or position: context %lld\n", (long long) ctx);
+-            return -1;
++            failed = true;
+         }
+-        return n;
+-    };
+-    const auto free_buffers = [&] {
+-        cudaFree(d_steps);
+-        cudaFree(d_scores);
+-        cudaFree(ids_ref);
+-        cudaFree(ids_new);
+-    };
+-    const int64_t same_tied = same(tied), same_equal = same(equal), same_cont = same(scores);   // d_scores: continuous
+-    if (same_tied < 0 || same_equal < 0 || same_cont < 0) {
++    }
++    if (failed) {
+         free_buffers();
+         return false;
+     }
+@@ -154,15 +228,25 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
+     };
+     const float t_ref = timed([&] { k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr); });
+     const float t_new = timed([&] { k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active); });
++    const float t_part = counted ? timed([&] {
++        k::qsa_block_topk_part(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, d_part, part_bytes, nullptr, active);
++    }) : 0.0f;
+     cudaEventDestroy(e0); cudaEventDestroy(e1);
+     free_buffers();
+-    const bool ok = same_cont == nq && same_tied == nq && same_equal == nq;
++    bool ok = true;
++    std::string sets_line;
++    for (int set = 0; set < kSets; ++set) {
++        ok = ok && same_new[set] == nq && same_part[set] == nq;
++        sets_line += std::string(set ? ", " : "") + set_names[set] + " " + std::to_string(same_new[set]);
++        if (counted && tail_raised[set]) sets_line += "+" + std::to_string(same_part[set]);
++        sets_line += "/" + std::to_string(nq);
++    }
+     std::printf("%s context %lld under a capacity of %lld (%lld blocks), %lld queries %s: reference %.3f ms, "
+-                "dispatched %.3f ms (%.1fx); identical ids: continuous %lld/%lld, 64 levels %lld/%lld, equal scores "
+-                "%lld/%lld\n", ok ? "PASS" : "FAIL", (long long) ctx, (long long) capacity, (long long) max_blocks,
+-                (long long) nq, counted ? "with their block count" : "without a block count", t_ref, t_new, t_ref / t_new,
+-                (long long) same_cont, (long long) nq, (long long) same_tied,
+-                (long long) nq, (long long) same_equal, (long long) nq);
++                "dispatched %.3f ms (%.1fx)", ok ? "PASS" : "FAIL", (long long) ctx, (long long) capacity,
++                (long long) max_blocks, (long long) nq, counted ? "with their block count" : "without a block count",
++                t_ref, t_new, t_ref / t_new);
++    if (counted) std::printf(", partitioned %.3f ms (%.1fx)", t_part, t_ref / t_part);
++    std::printf("; identical ids (dispatched%s): %s\n", counted ? "+partitioned" : "", sets_line.c_str());
+     return ok;
+ }
+ }  // namespace
+@@ -178,15 +262,19 @@ int main(int argc, char** argv) {
+     if (argc > 1 && std::strcmp(argv[1], "--selftest") == 0) {
+         // {context, capacity}: both sides of the register kernel's reach (33,792 blocks = 135,168 cells), short
+         // contexts under a long capacity (fewer blocks than the kernel's threads; a prompt batch below the dispatch's
+-        // 4,608 blocks), and the long contexts themselves
+-        const int64_t cases[][2] = {{9000, 9000},    {135160, 135160}, {135176, 135176}, {2100, 262144},
+-                                    {9000, 262144},  {32768, 262144},  {262144, 262144}, {300001, 524288},
+-                                    {524288, 524288}};
++        // 4,608 blocks), and the long contexts themselves.  For the partitioned select: one partition, both sides of
++        // 16 partitions (262,144 cells: past it a level of merges), a last partition of fewer blocks than it keeps
++        // (262,160 and 327,720 cells), and both sides of 256 partitions (4,194,304 cells: two levels of merges)
++        const int64_t cases[][2] = {{9000, 9000},     {135160, 135160}, {135176, 135176},   {2100, 262144},
++                                    {9000, 262144},   {32768, 262144},  {262100, 262144},   {262144, 262144},
++                                    {262160, 524288}, {300001, 524288}, {327720, 1048576},  {524288, 524288},
++                                    {9000, 1048576},  {800003, 1048576}, {1048576, 1048576}};
+         bool ok = true;
+         for (const auto& c : cases) {
+             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
+             ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's
+         }
++        for (const int64_t deep : {4194000, 4194400, 4300003}) ok = run_case(deep, 12, 3, 4300004, true) && ok;
+         std::printf("%s\n", ok ? "qsa_topk_parity: PASS" : "qsa_topk_parity: FAIL");
+         return ok ? 0 : 1;
+     }
+-- 
+2.39.5
+
