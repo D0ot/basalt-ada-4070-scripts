@@ -1,0 +1,709 @@
+{
+  "model": "qwen4-35b-a3b-ud-q5_k_xl",
+  "mode": "strat35",
+  "seed": 42,
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "max_tokens": 128000,
+  "total": 35,
+  "passed": 25,
+  "pass_at_1": 0.7143,
+  "official_metrics_pass_at_1": 0.7142857142857143,
+  "by_difficulty": {
+    "hard": {
+      "passed": 7,
+      "total": 15,
+      "pct": 46.67
+    },
+    "medium": {
+      "passed": 9,
+      "total": 10,
+      "pct": 90.0
+    },
+    "easy": {
+      "passed": 9,
+      "total": 10,
+      "pct": 90.0
+    }
+  },
+  "by_platform": {
+    "leetcode": {
+      "passed": 11,
+      "total": 15,
+      "pct": 73.33
+    },
+    "atcoder": {
+      "passed": 14,
+      "total": 20,
+      "pct": 70.0
+    }
+  },
+  "wall_s": 10448.8,
+  "problems": [
+    {
+      "question_id": "3674",
+      "question_title": "count-non-decreasing-subarrays-after-k-operations",
+      "platform": "leetcode",
+      "difficulty": "hard",
+      "pass": false,
+      "code_len": 1998,
+      "genmeta": {
+        "question_id": "3674",
+        "platform": "leetcode",
+        "difficulty": "hard",
+        "elapsed_s": 1270.88,
+        "finish_reason": "stop",
+        "prompt_tokens": 593,
+        "completion_tokens": 112467,
+        "raw_chars": 3412
+      },
+      "eval_meta": "{\"error\": \"IndexError('list index out of range')\", \"error_code\": -4, \"error_message\": \"Runtime Error\", \"inputs\": \"[[6, 3, 1, 2, 4, 4], 7]\", \"expected\": \"17\"}"
+    },
+    {
+      "question_id": "3677",
+      "question_title": "maximum-amount-of-money-robot-can-earn",
+      "platform": "leetcode",
+      "difficulty": "medium",
+      "pass": true,
+      "code_len": 1895,
+      "genmeta": {
+        "question_id": "3677",
+        "platform": "leetcode",
+        "difficulty": "medium",
+        "elapsed_s": 19.79,
+        "finish_reason": "stop",
+        "prompt_tokens": 701,
+        "completion_tokens": 1853,
+        "raw_chars": 2938
+      },
+      "eval_meta": "{\"execution time\": 1.792449951171875}"
+    },
+    {
+      "question_id": "3687",
+      "question_title": "longest-special-path",
+      "platform": "leetcode",
+      "difficulty": "hard",
+      "pass": true,
+      "code_len": 3316,
+      "genmeta": {
+        "question_id": "3687",
+        "platform": "leetcode",
+        "difficulty": "hard",
+        "elapsed_s": 1023.46,
+        "finish_reason": "stop",
+        "prompt_tokens": 599,
+        "completion_tokens": 90713,
+        "raw_chars": 4685
+      },
+      "eval_meta": "{\"execution time\": 1.9085710048675537}"
+    },
+    {
+      "question_id": "3692",
+      "question_title": "shortest-matching-substring",
+      "platform": "leetcode",
+      "difficulty": "hard",
+      "pass": false,
+      "code_len": 2241,
+      "genmeta": {
+        "question_id": "3692",
+        "platform": "leetcode",
+        "difficulty": "hard",
+        "elapsed_s": 38.68,
+        "finish_reason": "stop",
+        "prompt_tokens": 424,
+        "completion_tokens": 3751,
+        "raw_chars": 3482
+      },
+      "eval_meta": "{\"output\": \"4\", \"inputs\": \"['abaacbaecebce', 'ba*c*ce']\", \"expected\": \"8\", \"error_code\": -2, \"error_message\": \"Wrong Answer\"}"
+    },
+    {
+      "question_id": "3696",
+      "question_title": "count-substrings-divisible-by-last-digit",
+      "platform": "leetcode",
+      "difficulty": "hard",
+      "pass": false,
+      "code_len": 2104,
+      "genmeta": {
+        "question_id": "3696",
+        "platform": "leetcode",
+        "difficulty": "hard",
+        "elapsed_s": 221.47,
+        "finish_reason": "stop",
+        "prompt_tokens": 483,
+        "completion_tokens": 23700,
+        "raw_chars": 3496
+      },
+      "eval_meta": "{\"output\": \"20569274\", \"inputs\": \"['8726926747191870804993549095365828922476887682967503003186341779819468902721071787605668281542430495225348833228982851175803872061893187445014680093...(truncated) ...19258552123213056763860198902969053178653209042811234379455823929388683437092477988448682551331035"
+    },
+    {
+      "question_id": "3697",
+      "question_title": "minimum-increments-for-target-multiples-in-an-array",
+      "platform": "leetcode",
+      "difficulty": "hard",
+      "pass": true,
+      "code_len": 2737,
+      "genmeta": {
+        "question_id": "3697",
+        "platform": "leetcode",
+        "difficulty": "hard",
+        "elapsed_s": 547.43,
+        "finish_reason": "stop",
+        "prompt_tokens": 422,
+        "completion_tokens": 48807,
+        "raw_chars": 3841
+      },
+      "eval_meta": "{\"execution time\": 0.034912824630737305}"
+    },
+    {
+      "question_id": "3701",
+      "question_title": "minimum-cost-good-caption",
+      "platform": "leetcode",
+      "difficulty": "hard",
+      "pass": true,
+      "code_len": 2430,
+      "genmeta": {
+        "question_id": "3701",
+        "platform": "leetcode",
+        "difficulty": "hard",
+        "elapsed_s": 936.15,
+        "finish_reason": "stop",
+        "prompt_tokens": 625,
+        "completion_tokens": 96519,
+        "raw_chars": 3797
+      },
+      "eval_meta": "{\"execution time\": 1.686805009841919}"
+    },
+    {
+      "question_id": "3704",
+      "question_title": "count-partitions-with-even-sum-difference",
+      "platform": "leetcode",
+      "difficulty": "easy",
+      "pass": true,
+      "code_len": 150,
+      "genmeta": {
+        "question_id": "3704",
+        "platform": "leetcode",
+        "difficulty": "easy",
+        "elapsed_s": 3.34,
+        "finish_reason": "stop",
+        "prompt_tokens": 517,
+        "completion_tokens": 313,
+        "raw_chars": 724
+      },
+      "eval_meta": "{\"execution time\": 2.3365020751953125e-05}"
+    },
+    {
+      "question_id": "3705",
+      "question_title": "find-the-largest-almost-missing-integer",
+      "platform": "leetcode",
+      "difficulty": "easy",
+      "pass": false,
+      "code_len": 389,
+      "genmeta": {
+        "question_id": "3705",
+        "platform": "leetcode",
+        "difficulty": "easy",
+        "elapsed_s": 2.3,
+        "finish_reason": "stop",
+        "prompt_tokens": 738,
+        "completion_tokens": 215,
+        "raw_chars": 403
+      },
+      "eval_meta": "{\"output\": \"-1\", \"inputs\": \"[[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 50]\", \"expected\": \"0\", \"error_code\": -2, \"error_message\": \"Wrong Answer\"}"
+    },
+    {
+      "question_id": "3708",
+      "question_title": "zigzag-grid-traversal-with-skip",
+      "platform": "leetcode",
+      "difficulty": "easy",
+      "pass": true,
+      "code_len": 463,
+      "genmeta": {
+        "question_id": "3708",
+        "platform": "leetcode",
+        "difficulty": "easy",
+        "elapsed_s": 4.99,
+        "finish_reason": "stop",
+        "prompt_tokens": 440,
+        "completion_tokens": 621,
+        "raw_chars": 477
+      },
+      "eval_meta": "{\"execution time\": 0.0023012161254882812}"
+    },
+    {
+      "question_id": "3709",
+      "question_title": "find-special-substring-of-length-k",
+      "platform": "leetcode",
+      "difficulty": "easy",
+      "pass": true,
+      "code_len": 305,
+      "genmeta": {
+        "question_id": "3709",
+        "platform": "leetcode",
+        "difficulty": "easy",
+        "elapsed_s": 1.53,
+        "finish_reason": "stop",
+        "prompt_tokens": 401,
+        "completion_tokens": 117,
+        "raw_chars": 319
+      },
+      "eval_meta": "{\"execution time\": 6.341934204101562e-05}"
+    },
+    {
+      "question_id": "3714",
+      "question_title": "maximum-and-minimum-sums-of-at-most-size-k-subsequences",
+      "platform": "leetcode",
+      "difficulty": "medium",
+      "pass": true,
+      "code_len": 643,
+      "genmeta": {
+        "question_id": "3714",
+        "platform": "leetcode",
+        "difficulty": "medium",
+        "elapsed_s": 22.78,
+        "finish_reason": "stop",
+        "prompt_tokens": 521,
+        "completion_tokens": 2550,
+        "raw_chars": 1665
+      },
+      "eval_meta": "{\"execution time\": 2.3315887451171875}"
+    },
+    {
+      "question_id": "3717",
+      "question_title": "minimum-operations-to-make-elements-within-k-subarrays-equal",
+      "platform": "leetcode",
+      "difficulty": "hard",
+      "pass": true,
+      "code_len": 2396,
+      "genmeta": {
+        "question_id": "3717",
+        "platform": "leetcode",
+        "difficulty": "hard",
+        "elapsed_s": 396.43,
+        "finish_reason": "stop",
+        "prompt_tokens": 630,
+        "completion_tokens": 38398,
+        "raw_chars": 3633
+      },
+      "eval_meta": "{\"execution time\": 6.966598749160767}"
+    },
+    {
+      "question_id": "3720",
+      "question_title": "minimize-the-maximum-edge-weight-of-graph",
+      "platform": "leetcode",
+      "difficulty": "medium",
+      "pass": true,
+      "code_len": 1144,
+      "genmeta": {
+        "question_id": "3720",
+        "platform": "leetcode",
+        "difficulty": "medium",
+        "elapsed_s": 648.63,
+        "finish_reason": "stop",
+        "prompt_tokens": 713,
+        "completion_tokens": 55680,
+        "raw_chars": 2330
+      },
+      "eval_meta": "{\"execution time\": 1.1532998085021973}"
+    },
+    {
+      "question_id": "3721",
+      "question_title": "count-mentions-per-user",
+      "platform": "leetcode",
+      "difficulty": "medium",
+      "pass": true,
+      "code_len": 1151,
+      "genmeta": {
+        "question_id": "3721",
+        "platform": "leetcode",
+        "difficulty": "medium",
+        "elapsed_s": 6.04,
+        "finish_reason": "stop",
+        "prompt_tokens": 893,
+        "completion_tokens": 594,
+        "raw_chars": 1165
+      },
+      "eval_meta": "{\"execution time\": 0.01796746253967285}"
+    },
+    {
+      "question_id": "abc390_a",
+      "question_title": "12435",
+      "platform": "atcoder",
+      "difficulty": "easy",
+      "pass": true,
+      "code_len": 263,
+      "genmeta": {
+        "question_id": "abc390_a",
+        "platform": "atcoder",
+        "difficulty": "easy",
+        "elapsed_s": 2.32,
+        "finish_reason": "stop",
+        "prompt_tokens": 449,
+        "completion_tokens": 170,
+        "raw_chars": 277
+      },
+      "eval_meta": "{\"execution time\": 0.15339970588684082}"
+    },
+    {
+      "question_id": "abc391_b",
+      "question_title": "Seek Grid",
+      "platform": "atcoder",
+      "difficulty": "easy",
+      "pass": true,
+      "code_len": 691,
+      "genmeta": {
+        "question_id": "abc391_b",
+        "platform": "atcoder",
+        "difficulty": "easy",
+        "elapsed_s": 2.57,
+        "finish_reason": "stop",
+        "prompt_tokens": 675,
+        "completion_tokens": 253,
+        "raw_chars": 705
+      },
+      "eval_meta": "{\"execution time\": 0.14719820022583008}"
+    },
+    {
+      "question_id": "abc393_a",
+      "question_title": "Poisonous Oyster",
+      "platform": "atcoder",
+      "difficulty": "easy",
+      "pass": true,
+      "code_len": 295,
+      "genmeta": {
+        "question_id": "abc393_a",
+        "platform": "atcoder",
+        "difficulty": "easy",
+        "elapsed_s": 1.98,
+        "finish_reason": "stop",
+        "prompt_tokens": 498,
+        "completion_tokens": 179,
+        "raw_chars": 309
+      },
+      "eval_meta": "{\"execution time\": 0.14602327346801758}"
+    },
+    {
+      "question_id": "abc395_a",
+      "question_title": "Strictly Increasing?",
+      "platform": "atcoder",
+      "difficulty": "easy",
+      "pass": true,
+      "code_len": 222,
+      "genmeta": {
+        "question_id": "abc395_a",
+        "platform": "atcoder",
+        "difficulty": "easy",
+        "elapsed_s": 1.05,
+        "finish_reason": "stop",
+        "prompt_tokens": 496,
+        "completion_tokens": 89,
+        "raw_chars": 236
+      },
+      "eval_meta": "{\"execution time\": 0.14394497871398926}"
+    },
+    {
+      "question_id": "abc396_b",
+      "question_title": "Card Pile",
+      "platform": "atcoder",
+      "difficulty": "easy",
+      "pass": true,
+      "code_len": 411,
+      "genmeta": {
+        "question_id": "abc396_b",
+        "platform": "atcoder",
+        "difficulty": "easy",
+        "elapsed_s": 1.75,
+        "finish_reason": "stop",
+        "prompt_tokens": 753,
+        "completion_tokens": 142,
+        "raw_chars": 425
+      },
+      "eval_meta": "{\"execution time\": 0.1434488296508789}"
+    },
+    {
+      "question_id": "abc400_b",
+      "question_title": "Sum of Geometric Series",
+      "platform": "atcoder",
+      "difficulty": "easy",
+      "pass": true,
+      "code_len": 290,
+      "genmeta": {
+        "question_id": "abc400_b",
+        "platform": "atcoder",
+        "difficulty": "easy",
+        "elapsed_s": 1.45,
+        "finish_reason": "stop",
+        "prompt_tokens": 455,
+        "completion_tokens": 130,
+        "raw_chars": 304
+      },
+      "eval_meta": "{\"execution time\": 0.11483979225158691}"
+    },
+    {
+      "question_id": "abc388_d",
+      "question_title": "Coming of Age Celebration",
+      "platform": "atcoder",
+      "difficulty": "medium",
+      "pass": true,
+      "code_len": 583,
+      "genmeta": {
+        "question_id": "abc388_d",
+        "platform": "atcoder",
+        "difficulty": "medium",
+        "elapsed_s": 116.33,
+        "finish_reason": "stop",
+        "prompt_tokens": 689,
+        "completion_tokens": 13239,
+        "raw_chars": 1694
+      },
+      "eval_meta": "{\"execution time\": 1.4829778671264648}"
+    },
+    {
+      "question_id": "abc392_c",
+      "question_title": "Bib",
+      "platform": "atcoder",
+      "difficulty": "medium",
+      "pass": true,
+      "code_len": 408,
+      "genmeta": {
+        "question_id": "abc392_c",
+        "platform": "atcoder",
+        "difficulty": "medium",
+        "elapsed_s": 2.27,
+        "finish_reason": "stop",
+        "prompt_tokens": 552,
+        "completion_tokens": 205,
+        "raw_chars": 422
+      },
+      "eval_meta": "{\"execution time\": 0.251727819442749}"
+    },
+    {
+      "question_id": "abc396_c",
+      "question_title": "Buy Balls",
+      "platform": "atcoder",
+      "difficulty": "medium",
+      "pass": true,
+      "code_len": 1314,
+      "genmeta": {
+        "question_id": "abc396_c",
+        "platform": "atcoder",
+        "difficulty": "medium",
+        "elapsed_s": 26.48,
+        "finish_reason": "stop",
+        "prompt_tokens": 569,
+        "completion_tokens": 2634,
+        "raw_chars": 2234
+      },
+      "eval_meta": "{\"execution time\": 0.10280585289001465}"
+    },
+    {
+      "question_id": "abc397_c",
+      "question_title": "Variety Split Easy",
+      "platform": "atcoder",
+      "difficulty": "medium",
+      "pass": true,
+      "code_len": 766,
+      "genmeta": {
+        "question_id": "abc397_c",
+        "platform": "atcoder",
+        "difficulty": "medium",
+        "elapsed_s": 5.22,
+        "finish_reason": "stop",
+        "prompt_tokens": 624,
+        "completion_tokens": 730,
+        "raw_chars": 1262
+      },
+      "eval_meta": "{\"execution time\": 0.11019158363342285}"
+    },
+    {
+      "question_id": "abc399_d",
+      "question_title": "Switch Seats",
+      "platform": "atcoder",
+      "difficulty": "medium",
+      "pass": true,
+      "code_len": 1049,
+      "genmeta": {
+        "question_id": "abc399_d",
+        "platform": "atcoder",
+        "difficulty": "medium",
+        "elapsed_s": 413.59,
+        "finish_reason": "stop",
+        "prompt_tokens": 836,
+        "completion_tokens": 46201,
+        "raw_chars": 2394
+      },
+      "eval_meta": "{\"execution time\": 0.2745857238769531}"
+    },
+    {
+      "question_id": "abc400_d",
+      "question_title": "Takahashi the Wall Breaker",
+      "platform": "atcoder",
+      "difficulty": "medium",
+      "pass": false,
+      "code_len": 4299,
+      "genmeta": {
+        "question_id": "abc400_d",
+        "platform": "atcoder",
+        "difficulty": "medium",
+        "elapsed_s": 543.9,
+        "finish_reason": "stop",
+        "prompt_tokens": 1372,
+        "completion_tokens": 49962,
+        "raw_chars": 5628
+      },
+      "eval_meta": "{\"error\": \"IndexError('too many indices for array: array is 1-dimensional, but 2 were indexed')\", \"error_code\": -4, \"error_message\": \"Runtime Error\", \"inputs\": \"10 10\\n..........\\n#########.\\n#.......#.\\n#..####.#.\\n##....#.#.\\n#####.#.#.\\n.##.#.#.#.\\n###.#.#.#.\\n###.#.#.#.\\n#.....#...\\n1 1 7 1\", \"e"
+    },
+    {
+      "question_id": "abc387_f",
+      "question_title": "Count Arrays",
+      "platform": "atcoder",
+      "difficulty": "hard",
+      "pass": true,
+      "code_len": 2820,
+      "genmeta": {
+        "question_id": "abc387_f",
+        "platform": "atcoder",
+        "difficulty": "hard",
+        "elapsed_s": 142.75,
+        "finish_reason": "stop",
+        "prompt_tokens": 492,
+        "completion_tokens": 15477,
+        "raw_chars": 3903
+      },
+      "eval_meta": "{\"execution time\": 1.0429251194000244}"
+    },
+    {
+      "question_id": "abc393_e",
+      "question_title": "GCD of Subset",
+      "platform": "atcoder",
+      "difficulty": "hard",
+      "pass": true,
+      "code_len": 1919,
+      "genmeta": {
+        "question_id": "abc393_e",
+        "platform": "atcoder",
+        "difficulty": "hard",
+        "elapsed_s": 560.21,
+        "finish_reason": "stop",
+        "prompt_tokens": 699,
+        "completion_tokens": 55870,
+        "raw_chars": 3099
+      },
+      "eval_meta": "{\"execution time\": 1.8485500812530518}"
+    },
+    {
+      "question_id": "abc398_f",
+      "question_title": "ABCBA",
+      "platform": "atcoder",
+      "difficulty": "hard",
+      "pass": false,
+      "code_len": 2049,
+      "genmeta": {
+        "question_id": "abc398_f",
+        "platform": "atcoder",
+        "difficulty": "hard",
+        "elapsed_s": 353.92,
+        "finish_reason": "stop",
+        "prompt_tokens": 317,
+        "completion_tokens": 34422,
+        "raw_chars": 3099
+      },
+      "eval_meta": "{\"error\": \"AttributeError(\\\"'_io.StringIO' object has no attribute 'buffer'\\\")\", \"error_code\": -4, \"error_message\": \"Runtime Error\", \"inputs\": \"ABC\", \"expected\": \"ABCBA\"}"
+    },
+    {
+      "question_id": "abc399_e",
+      "question_title": "Replace",
+      "platform": "atcoder",
+      "difficulty": "hard",
+      "pass": false,
+      "code_len": 1346,
+      "genmeta": {
+        "question_id": "abc399_e",
+        "platform": "atcoder",
+        "difficulty": "hard",
+        "elapsed_s": 741.79,
+        "finish_reason": "stop",
+        "prompt_tokens": 565,
+        "completion_tokens": 68148,
+        "raw_chars": 2668
+      },
+      "eval_meta": "{\"output\": \"10\\n\", \"inputs\": \"10\\nqgriuwzfkd\\nwfgweqyfbl\", \"expected\": \"9\\n\", \"error_code\": -2, \"error_message\": \"Wrong answer at output_line_idx=0: 10 != 9\"}"
+    },
+    {
+      "question_id": "arc192_d",
+      "question_title": "Fraction Line",
+      "platform": "atcoder",
+      "difficulty": "hard",
+      "pass": false,
+      "code_len": 3843,
+      "genmeta": {
+        "question_id": "arc192_d",
+        "platform": "atcoder",
+        "difficulty": "hard",
+        "elapsed_s": 500.01,
+        "finish_reason": "stop",
+        "prompt_tokens": 782,
+        "completion_tokens": 55321,
+        "raw_chars": 5165
+      },
+      "eval_meta": "{\"output\": \"960407498\\n\", \"inputs\": \"25\\n222 299 229 22 999 922 99 992 22 292 222 229 992 922 22 992 222 222 99 29 92 999 2 29\", \"expected\": \"192457116\", \"error_code\": -2, \"error_message\": \"Wrong answer at output_line_idx=0: 960407498 != 192457116\"}"
+    },
+    {
+      "question_id": "arc194_b",
+      "question_title": "Minimum Cost Sort",
+      "platform": "atcoder",
+      "difficulty": "hard",
+      "pass": true,
+      "code_len": 772,
+      "genmeta": {
+        "question_id": "arc194_b",
+        "platform": "atcoder",
+        "difficulty": "hard",
+        "elapsed_s": 661.65,
+        "finish_reason": "stop",
+        "prompt_tokens": 564,
+        "completion_tokens": 70666,
+        "raw_chars": 2017
+      },
+      "eval_meta": "{\"execution time\": 0.12703990936279297}"
+    },
+    {
+      "question_id": "arc194_c",
+      "question_title": "Cost to Flip",
+      "platform": "atcoder",
+      "difficulty": "hard",
+      "pass": false,
+      "code_len": 0,
+      "genmeta": {
+        "question_id": "arc194_c",
+        "platform": "atcoder",
+        "difficulty": "hard",
+        "elapsed_s": 1145.89,
+        "finish_reason": "length",
+        "prompt_tokens": 944,
+        "completion_tokens": 128000,
+        "raw_chars": 0
+      },
+      "eval_meta": "{\"error_code\": -4, \"error_message\": \"Error during testing: expected an indented block after function definition on line 38 (<string>, line 38)\"}"
+    },
+    {
+      "question_id": "arc196_a",
+      "question_title": "Adjacent Delete",
+      "platform": "atcoder",
+      "difficulty": "hard",
+      "pass": false,
+      "code_len": 237,
+      "genmeta": {
+        "question_id": "arc196_a",
+        "platform": "atcoder",
+        "difficulty": "hard",
+        "elapsed_s": 71.24,
+        "finish_reason": "stop",
+        "prompt_tokens": 493,
+        "completion_tokens": 7364,
+        "raw_chars": 1698
+      },
+      "eval_meta": "{\"output\": \"1505785\\n\", \"inputs\": \"63\\n55449 10966 48278 28854 34199 76708 21835 56522 25159 46992 15075 8370 92014 3621 68920 59194 98624 88726 26436 15586 65155 52161 33618 27163 84017...(truncated) ...1 63951 19452 73913 53204 83672 89120 55475 68319 64934 89040 42266 65332 65359 83240 87828 2647"
+    }
+  ]
+}
