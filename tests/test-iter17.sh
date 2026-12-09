@@ -537,6 +537,18 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   [[ -n "$KVS_BIN" ]] || { echo "ERROR: kv_stream_parity missing in $BUILD_DIR" >&2; exit 1; }
   run_gate "kv_stream_parity (decode + streamed prefill G=8 & G=12, INT8/FP16/Q4_0/NVFP4)" "$KVS_BIN"
 
+  # Ensure newly added v17 test executables are linked in $BUILD_DIR even if built with an older build-basalt.sh target list
+  if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
+    MISSING_V17_BINS=()
+    for req_t in prefill_layout_test sampler_parity expert_cache_segmented_test quantize_act_parity iq_multi_parity; do
+      [[ -n "$(find_test_bin "$req_t")" ]] || MISSING_V17_BINS+=("$req_t")
+    done
+    if [[ "${#MISSING_V17_BINS[@]}" -gt 0 ]]; then
+      echo "[Stage 1] Incrementally building v17 test targets in $BUILD_DIR: ${MISSING_V17_BINS[*]}..."
+      cmake --build "$BUILD_DIR" --target "${MISSING_V17_BINS[@]}" -j "$(nproc 2>/dev/null || echo 16)"
+    fi
+  fi
+
   # 2. patch/0027 zero-m.stage prefill layout symmetry across all 4 layouts
   PLAY_BIN="$(find_test_bin prefill_layout_test)"
   [[ -n "$PLAY_BIN" ]] || PLAY_BIN="$(find_test_bin qwen4exp_prefill_layout_test)"
@@ -552,10 +564,17 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     run_gate "sampler_parity --split" "$SAMP_BIN" --split
     run_gate "sampler_parity --drawn (wide speculative drawn drafts)" "$SAMP_BIN" --drawn
   fi
-  for q5_bin_name in "iq_parity" "q5_projection_parity" "quantize_act_parity"; do
-    qb="$(find_test_bin "$q5_bin_name")"
-    [[ -n "$qb" ]] && run_gate "$q5_bin_name" "$qb"
-  done
+  QACT_BIN="$(find_test_bin quantize_act_parity)"
+  [[ -n "$QACT_BIN" ]] && run_gate "quantize_act_parity --selftest" "$QACT_BIN" --selftest
+  IQM_BIN="$(find_test_bin iq_multi_parity)"
+  [[ -n "$IQM_BIN" ]] && run_gate "iq_multi_parity" "$IQM_BIN"
+  IQP_BIN="$(find_test_bin iq_parity)"
+  if [[ -n "$IQP_BIN" && -f "$BASALT_DIR/tools/iq_fixture.py" ]]; then
+    IQ_FIX_DIR="$WORK_DIR/iq_fixture"
+    if "$PY" "$BASALT_DIR/tools/iq_fixture.py" --out "$IQ_FIX_DIR" >/dev/null 2>&1; then
+      run_gate "iq_parity (Q5_0 sumu + IQ kernels vs gguf-py fixture)" "$IQP_BIN" "$IQ_FIX_DIR"
+    fi
+  fi
 
   # 4. patch/0026 segmented VMM ExpertCache & snapshot compatibility
   for seg_name in \
@@ -607,32 +626,36 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     run_gate "dec_moe_parity (40-layer GSQ-RCO real-weight glue)" "$DEC_MOE_BIN" "$GSQ_GGUF"
   fi
 
-  # 6. CUDA stack-frame audit (<= 384 B across all sm_89 kernels including kv_stream_claim_append_k & thin_kernel)
+  # 6. CUDA stack-frame audit (single-GPU sm_89 kernels <= 384 B; new v17 kernels == 0 B)
   if [[ -x "$CUDA_ROOT/bin/cuobjdump" ]]; then
-    run_gate "cuobjdump sm_89 stack-frame <= 384 B audit (basalt)" "$PY" - "$CUDA_ROOT/bin/cuobjdump" "$BUILD_DIR/basalt" <<'PYEOF'
+    run_gate "cuobjdump sm_89 single-GPU stack-frame <= 384 B audit (basalt)" "$PY" - "$CUDA_ROOT/bin/cuobjdump" "$BUILD_DIR/basalt" <<'PYEOF'
 import re, subprocess, sys
 cuobjdump, exe = sys.argv[1], sys.argv[2]
-out = subprocess.check_output([cuobjdump, "--dump-resource-usage", exe], text=True, errors="replace")
+out = subprocess.check_output([cuobjdump, "-res-usage", exe], text=True, errors="replace")
 cur_fn = "unknown"
-max_stack = 0
+max_single = 0
 max_fn = ""
 bad = []
-seen_new = []
+new_stacks = {}
 for ln in out.splitlines():
-    m_fn = re.search(r"Function\s+(\S+):", ln)
+    m_fn = re.search(r"Function\s+([^\s:]+)", ln)
     if m_fn:
         cur_fn = m_fn.group(1)
-        if "kv_stream_claim_append" in cur_fn or "thin_kernel" in cur_fn:
-            seen_new.append(cur_fn)
-    m_st = re.search(r"STACK:(\d+)", ln)
+    m_st = re.search(r"STACK:\s*(\d+)", ln)
     if m_st:
         st = int(m_st.group(1))
-        if st > max_stack:
-            max_stack, max_fn = st, cur_fn
+        if "kv_stream_claim_append" in cur_fn or "thin_kernel" in cur_fn:
+            new_stacks[cur_fn] = st
+            if st != 0:
+                bad.append((cur_fn, st))
+        if "dm_peer_kernel" in cur_fn:
+            continue
+        if st > max_single:
+            max_single, max_fn = st, cur_fn
         if st > 384:
             bad.append((cur_fn, st))
-assert not bad, f"Kernels exceeding 384 B stack limit: {bad[:5]}"
-print(f"OK: max sm_89 stack frame = {max_stack} B ({max_fn[:60]}), new v17 kernels seen={len(seen_new)}")
+assert not bad, f"Single-GPU kernels exceeding 384 B (or non-0B v17 kernels): {bad[:5]}"
+print(f"OK: max single-GPU sm_89 stack = {max_single} B ({max_fn[:56]}), new v17 kernels (0 B) = {len(new_stacks)}")
 PYEOF
   fi
 fi

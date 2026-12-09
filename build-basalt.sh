@@ -410,7 +410,8 @@ if [[ "$TESTING_FLAG" == "ON" ]]; then
     conversation_snapshot_test prompt_split_state_test
     nvfp4_idx_fp8_host_test
     qwen4exp_ple_io_test qwen4exp_pin_plan_test qwen4exp_kv_batch_test qwen4exp_tier_rank_test
-    expert_cache_seg_start_test
+    expert_cache_seg_start_test expert_cache_segmented_test
+    prefill_layout_test sampler_parity quantize_act_parity iq_multi_parity
     grammar_guard_test iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
     draft_policy_test platform_system_test tokenizer_test
     ple_reader_test ple_q5_1_parity ple_bf16_parity
