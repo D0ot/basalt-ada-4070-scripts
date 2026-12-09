@@ -69,7 +69,7 @@ Environment variables:
   BASALT_PLE_MODEL=/path|self   Override `ple-model` (`self` removes `ple-model` to use trunk's built-in table)
   BASALT_NVFP4_ROT=0|1          Opt-in Hadamard rotation on `--kv nvfp4` (`1` = rotated A/B, default `0` = unrotated)
   BASALT_QSA_IDX_FP8=0|1        Override `--qsa-idx auto` pooled-key storage (`1` = FP8 E4M3, `0` = FP32)
-  BASALT_HC_FUSED=0|1           Toggle sm_89 `hc_fused_a3b` Hyper-Connections fusion (`1` = default on, `0` = legacy 3-kernel)
+  BASALT_HC_FUSED=0|1           Toggle persistent `hc_fused_a3b` (auto: on for sm_90+ or >=96-SM sm_89; 46-SM 4070 defaults to `hc8_gr` inline-q8)
   BASALT_HC_FFN=0|1             Toggle Half-1 FFN `hc_fused_a3b` IEEE `q8_1` (`1` = default on with 40-layer `dec_moe_glue`)
   LOG_FILE=/path/to.log         Tee stdout/stderr to a log file
 

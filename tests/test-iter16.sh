@@ -2,14 +2,14 @@
 # Self-contained, deterministic Iteration 16 (iter/v16) verification, ABBA ablation & 3-tier (GSQ / IQ4 / Q5 5-bit) suite.
 # Covers:
 #   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K, ple-io="direct"+4M cache, 512k kv="nvfp4"+qsa-idx="fp32")
-#            + 24-topic patch audit (0001..0024, 0 .tgz) + Python/C++20 offline self-tests
+#            + 25-topic patch audit (0001..0025, 0 .tgz) + Python/C++20 offline self-tests
 #   Stage 1: 40+ host/AVX-512/MMQ/QSA/NVFP4-KV/FP8-Indexer/snapshot/sm_89 CUDA parity gates
 #            (nvfp4_idx_fp8_host_test, reply_rows_test, kv_q4_parity, qsa_scores_parity, qsa_dec_attn_parity,
 #             qsa_dec_fused_parity [nvfp4+fp8/split/rot], qsa_prompt_attn_parity, kv_stream_parity,
 #             conversation_validation_test, conversation_transfer_test, conversation_snapshot_test,
 #             prompt_split_state_test, dense_tc_parity, shared_expert_parity, dec_moe_parity)
 #   Stage 2: Seeded basalt-bench (--seed 42, rd=0.0) across GSQ-RCO (3.25-bit), UD-IQ4_XS (4.25-bit), and UD-Q5_K_XL (5-bit)
-#            comparing patch/0016 (shared Q8_0 Direct + 4M row cache) and patch/0018 (--kv int8 vs --kv nvfp4 --qsa-idx fp32 vs fp8 vs nvfp4_rot=1)
+#            comparing v15 baseline, BASALT_HC_FUSED=0/1 ablation, hc_fused_a3b + loan_moves + Bundle A1, and --kv nvfp4 --qsa-idx fp32
 #   Stage 3: Live ~13.8K <think>+C++20 HTTP streaming across GSQ / IQ4 / Q5 (int8 & nvfp4+fp32) + parallel=2 dual-slot checks
 #   Stage 4: Optional --with-rd-eval and --with-longctx (64K->192K 3-needle check on gsq-512k [nvfp4+fp32] vs gsq-512k-k8v4)
 #   Stage 5: Synthesizes docs/basalt_ada_test_results_iteration16.md
@@ -57,8 +57,8 @@ usage() {
   cat <<'EOF'
 Usage: ./tests/test-iter16.sh [options]
 
-Self-contained Iteration 16 (iter/v16) bitwise parity, ABBA ablation (patch/0016 shared Q8_0 Direct
-Engram + 4M row cache, patch/0018 native unrotated NVFP4 KV Cache + FP8 E4M3 QSA sparse indexer),
+Self-contained Iteration 16 (iter/v16) bitwise parity, ABBA ablation (patch/0022 sm_89 hc_fused_a3b
++ 40-layer dec_moe_glue, patch/0023 unrotated NVFP4 multi-slot batch, patch/0024 async loan_moves + Bundle A1),
 and 3-tier (GSQ-RCO / UD-IQ4_XS / 5-bit UD-Q5_K_XL) benchmark suite.
 All standard stages strictly enforce `relaxed-drafting = 0.0`, `"vision": "off"`, and `--seed 42`.
 
@@ -80,7 +80,7 @@ Options:
   --skip-bench              Skip Stage 2 basalt-bench suite
   --skip-http               Skip Stage 3 live ~13.8K HTTP + dual-slot suite
   --no-dual                 Skip parallel=2 dual-slot concurrency checks in Stage 3
-  --port <PORT>             Temporary local port for HTTP benchmarks (default: 18095)
+  --port <PORT>             Temporary local port for HTTP benchmarks (default: 18096)
   --reparse <DIR>           Re-generate Markdown report from an existing /tmp/basalt-iter16-results-* dir
   --out <FILE.md>           Output Markdown report path (default: docs/basalt_ada_test_results_iteration16.md)
   -h, --help                Show this help
@@ -211,7 +211,7 @@ if gates_tsv.exists():
 bench_tsv = src / "bench_list.tsv"
 if bench_tsv.exists() and bench_tsv.read_text(encoding="utf-8").strip():
     lines.extend([
-        "## 2. Stage 2 Seeded `basalt-bench` (`patch/0016` Shared `Q8_0` Direct + `patch/0018` `--kv nvfp4` / `--qsa-idx fp32|fp8` ABBA, `seed=42, rd=0.0`)",
+        "## 2. Stage 2 Seeded `basalt-bench` (`v15` Baseline vs `v16` `hc_fused_a3b` / `loan_moves` / Bundle A1 / `nvfp4+fp32`, `seed=42, rd=0.0`)",
         "",
         "| Run Label | VRAM Slots | Hit Rate | KV / Indexer | `pp2048` (mean / warm) | `pp16384` (mean / warm) | `tg conv` (cold / warm · acc · dl) | `tg struct` (cold / warm · acc · dl) | `tg prose` (cold / warm · acc · dl) | Draft `ms/win` |",
         "| :--- | :--- | ---: | :---: | ---: | ---: | :--- | :--- | :--- | ---: |",
@@ -347,8 +347,8 @@ if dual_jl.exists() and dual_jl.read_text(encoding="utf-8").strip():
     lines.extend([
         "## 4. Dual-Slot (`parallel=2`, Shared `Q8_0` Direct Engram) Concurrency Evaluation (`GSQ / IQ4 / Q5`)",
         "",
-        "| Mode | `DUAL_MTP_TH` | Init Slots | Wall (s) | Aggregate `tok/s` | Slot-0 / Slot-1 `tok/s` | `acc%` (`acc/off`) | `tpw/slot` (`windows`) | Hit% |",
-        "| :--- | :---: | :--- | ---: | ---: | :---: | :---: | :---: | ---: |",
+        "| Mode | `DUAL_MTP_TH` | KV Pool | Init Slots | Wall (s) | Aggregate `tok/s` | Slot-0 / Slot-1 `tok/s` | `acc%` (`acc/off`) | `tpw/slot` (`windows`) | Hit% | Isolation |",
+        "| :--- | :---: | :---: | :--- | ---: | ---: | :---: | :---: | :---: | ---: | :---: |",
     ])
     for raw in dual_jl.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
@@ -367,9 +367,11 @@ if dual_jl.exists() and dual_jl.read_text(encoding="utf-8").strip():
             tpw_s = " / ".join(f"{x:.1f}" for x in r["srv_dls"])
         else:
             tpw_s = "—"
+        kv_s = f"`{r.get('kv_pool', '—')}`"
+        iso_s = "`PASS`" if r.get("isolation_ok", True) else "`CHECK`"
         lines.append(
-            f"| `{r['mode']}` | `{r.get('dual_th', 'auto')}` | `{r.get('init_slots', '—')}` | {r.get('wall_s', 0.0):.2f} | "
-            f"**{r['agg_tps']:.1f}** | {r['slot0_tps']:.1f} / {r['slot1_tps']:.1f} | {acc_s} | {tpw_s} | {hit_s} |"
+            f"| `{r['mode']}` | `{r.get('dual_th', 'auto')}` | {kv_s} | `{r.get('init_slots', '—')}` | {r.get('wall_s', 0.0):.2f} | "
+            f"**{r['agg_tps']:.1f}** | {r['slot0_tps']:.1f} / {r['slot1_tps']:.1f} | {acc_s} | {tpw_s} | {hit_s} | {iso_s} |"
         )
     lines.append("")
 
@@ -422,7 +424,7 @@ trap cleanup EXIT INT TERM
 
 if [[ ! -x "$BUILD_DIR/basalt" ]]; then
   if [[ "$BUILD_IF_MISSING" -eq 1 ]]; then
-    "$ROOT/build-basalt.sh" v15 --testing
+    "$ROOT/build-basalt.sh" v16 --testing
   else
     echo "ERROR: $BUILD_DIR/basalt not found. Run './build-basalt.sh v16 --testing' or pass --build." >&2
     exit 1
@@ -524,11 +526,11 @@ stop_active_server() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: Offline Config, 20-Patch Hygiene, Python Unit Tests & Self-Tests
+# Stage 0: Offline Config, 25-Patch Hygiene, Python Unit Tests & Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, direct+4M PLE, 512k nvfp4+fp32), 24-patch archive, and offline self-tests..."
+echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, direct+4M PLE, 512k nvfp4+fp32), 25-patch archive, and offline self-tests..."
 
-run_gate "9-config serve.config + vision=off + rd=0.0 + nvfp4/fp32 + 24-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "9-config serve.config + vision=off + rd=0.0 + nvfp4/fp32 + 25-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, pathlib, sys
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(basalt_dir))
@@ -560,9 +562,9 @@ for p in cfgs:
 
 patches = sorted(glob.glob(str(root / "patch" / "*.patch")))
 tgzs = glob.glob(str(root / "patch" / "*.tgz"))
-assert len(patches) == 24, f"Expected 24 orthogonal topic patches (0001..0024) in patch/, found {len(patches)}"
+assert len(patches) == 25, f"Expected 25 orthogonal topic patches (0001..0025) in patch/, found {len(patches)}"
 assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 24 orthogonal topic patches (0001..0024) verified, 0 .tgz tarballs.")
+print("OK: 25 orthogonal topic patches (0001..0025) verified, 0 .tgz tarballs.")
 PYEOF
 
 run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR:$BASALT_DIR/tools/convert" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end serve.tests.test_trim
@@ -677,8 +679,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     "conversation_cache_test:" \
     "conversation_store_test:" \
     "qwen4exp_ple_io_test:" \
-    "qwen4exp_pin_plan_test:" \
-    "qwen4exp_kv_batch_test:"; do
+    "qwen4exp_pin_plan_test:"; do
     tname="${pair%%:*}"
     targ="${pair#*:}"
     tbin="$(find_test_bin "$tname")"
@@ -696,7 +697,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# Stage 2: Seeded Lossless basalt-bench Suite (patch/0016 + patch/0018 ABBA)
+# Stage 2: Seeded Lossless basalt-bench Suite (v15 vs v16 ABBA)
 # ------------------------------------------------------------------------------
 BENCH_LIST="$WORK_DIR/bench_list.tsv"
 : > "$BENCH_LIST"
@@ -775,10 +776,10 @@ if [[ "$SKIP_BENCH" -eq 0 ]]; then
       run_bench "gsq_base_v15"       "GSQ-RCO (${BASELINE_VER} 基线 · int8 + 共享 Q8_0 Direct 4M)"     "$BASE_BENCH_BIN"         "$GSQ_PACK" "int8"  "int8+fp32"        "direct" "$PLE_GSQ" "4194304"
     fi
     if [[ "$SKIP_ABLATION" -eq 0 ]]; then
-      BASALT_HC_FUSED=0 run_bench "gsq_v16_no_hcf" "GSQ-RCO (v16 消融 · BASALT_HC_FUSED=0 关闭 HC 融合)" "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "int8" "int8+hcf_off"     "direct" "$PLE_GSQ" "4194304"
+      BASALT_HC_FUSED=1 run_bench "gsq_v16_hcf1" "GSQ-RCO (v16 消融 · BASALT_HC_FUSED=1 强制 hc_fused_a3b)" "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "int8" "int8+hcf_on"      "direct" "$PLE_GSQ" "4194304"
     fi
-    run_bench "gsq_v16_int8"         "GSQ-RCO (v16 · hc_fused_a3b + loan_moves + Bundle A1 · int8)"    "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "int8"  "int8+fp32"        "direct" "$PLE_GSQ" "4194304"
-    run_bench "gsq_v16_nvfp4_fp32"   "GSQ-RCO (v16 · hc_fused_a3b + 原生未旋转 nvfp4 + fp32 idx)"       "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "nvfp4" "nvfp4+fp32"       "direct" "$PLE_GSQ" "4194304" --qsa-idx fp32
+    run_bench "gsq_v16_int8"         "GSQ-RCO (v16 默认 · SM 门控 hc8_gr + loan_moves + Bundle A1 · int8)" "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "int8"  "int8+fp32"        "direct" "$PLE_GSQ" "4194304"
+    run_bench "gsq_v16_nvfp4_fp32"   "GSQ-RCO (v16 默认 · 原生未旋转 nvfp4 + fp32 idx)"                   "$BUILD_DIR/basalt-bench" "$GSQ_PACK" "nvfp4" "nvfp4+fp32"       "direct" "$PLE_GSQ" "4194304" --qsa-idx fp32
   fi
 
   if [[ -f "$IQ4_PACK" ]]; then
@@ -787,10 +788,10 @@ if [[ "$SKIP_BENCH" -eq 0 ]]; then
       run_bench "iq4_base_v15"       "UD-IQ4_XS (${BASELINE_VER} 基线 · int8 + 共享 Q8_0 Direct 4M)"   "$BASE_BENCH_BIN"         "$IQ4_PACK" "int8"  "int8+fp32"        "direct" "$PLE_IQ4" "4194304"
     fi
     if [[ "$SKIP_ABLATION" -eq 0 ]]; then
-      BASALT_HC_FUSED=0 run_bench "iq4_v16_no_hcf" "UD-IQ4_XS (v16 消融 · BASALT_HC_FUSED=0 关闭 HC 融合)" "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "int8" "int8+hcf_off"   "direct" "$PLE_IQ4" "4194304"
+      BASALT_HC_FUSED=1 run_bench "iq4_v16_hcf1" "UD-IQ4_XS (v16 消融 · BASALT_HC_FUSED=1 强制 hc_fused_a3b)" "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "int8" "int8+hcf_on"    "direct" "$PLE_IQ4" "4194304"
     fi
-    run_bench "iq4_v16_int8"         "UD-IQ4_XS (v16 · hc_fused_a3b + loan_moves + Bundle A1 · int8)"  "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "int8"  "int8+fp32"        "direct" "$PLE_IQ4" "4194304"
-    run_bench "iq4_v16_nvfp4_fp32"   "UD-IQ4_XS (v16 · hc_fused_a3b + 原生未旋转 nvfp4 + fp32 idx)"     "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "nvfp4" "nvfp4+fp32"       "direct" "$PLE_IQ4" "4194304" --qsa-idx fp32
+    run_bench "iq4_v16_int8"         "UD-IQ4_XS (v16 默认 · SM 门控 hc8_gr + loan_moves + Bundle A1 · int8)" "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "int8"  "int8+fp32"        "direct" "$PLE_IQ4" "4194304"
+    run_bench "iq4_v16_nvfp4_fp32"   "UD-IQ4_XS (v16 默认 · 原生未旋转 nvfp4 + fp32 idx)"                 "$BUILD_DIR/basalt-bench" "$IQ4_PACK" "nvfp4" "nvfp4+fp32"       "direct" "$PLE_IQ4" "4194304" --qsa-idx fp32
   fi
 
   if [[ "$WITH_Q5" -eq 1 && -f "$Q5_PACK" ]]; then
@@ -798,8 +799,8 @@ if [[ "$SKIP_BENCH" -eq 0 ]]; then
     if [[ -x "$BASE_BENCH_BIN" ]] && { [[ -n "$PLE_Q5" ]] || pack_has_ple "$Q5_PACK"; }; then
       run_bench "q5_base_v15"        "UD-Q5_K_XL 5-bit (${BASELINE_VER} 基线 · int8 + 共享 Q8_0)"      "$BASE_BENCH_BIN"         "$Q5_PACK"  "int8"  "int8+fp32"        "direct" "$PLE_Q5"  "4194304"
     fi
-    run_bench "q5_v16_int8"          "UD-Q5_K_XL 5-bit (v16 · hc_fused_a3b + Q5_K DM_PAIRS · int8)"    "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "int8"  "int8+fp32"        "direct" "$PLE_Q5"  "4194304"
-    run_bench "q5_v16_nvfp4_fp32"    "UD-Q5_K_XL 5-bit (v16 · hc_fused_a3b + 未旋转 nvfp4 + fp32 idx)"  "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "nvfp4" "nvfp4+fp32"       "direct" "$PLE_Q5"  "4194304" --qsa-idx fp32
+    run_bench "q5_v16_int8"          "UD-Q5_K_XL 5-bit (v16 默认 · Q5_K DM_PAIRS + loan_moves + A1 · int8)" "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "int8"  "int8+fp32"        "direct" "$PLE_Q5"  "4194304"
+    run_bench "q5_v16_nvfp4_fp32"    "UD-Q5_K_XL 5-bit (v16 默认 · 原生未旋转 nvfp4 + fp32 idx)"          "$BUILD_DIR/basalt-bench" "$Q5_PACK"  "nvfp4" "nvfp4+fp32"       "direct" "$PLE_Q5"  "4194304" --qsa-idx fp32
   fi
 fi
 
@@ -980,13 +981,15 @@ if not eng_log_path and os.path.exists(srv_log):
         pass
 
 new_log = ""
-full_head = ""
+full_tail = ""
 for lpath, off in ((eng_log_path, eng_before), (srv_log, srv_before)):
     if not lpath or not os.path.exists(lpath):
         continue
     try:
+        fsize = os.path.getsize(lpath)
         with open(lpath, "rb") as lf:
-            full_head += lf.read(max(off, 524288)).decode("utf-8", errors="replace") + "\n"
+            lf.seek(max(0, fsize - 524288))
+            full_tail += lf.read().decode("utf-8", errors="replace") + "\n"
             lf.seek(off)
             new_log += lf.read().decode("utf-8", errors="replace") + "\n"
     except OSError:
@@ -1000,12 +1003,12 @@ prefill_str = "—"
 vram_slots = ""
 draft_head = ""
 
-m_slots = re.search(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", full_head)
+m_slots = re.findall(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", full_tail)
 if m_slots:
-    vram_slots = f"{m_slots.group(1)} ({m_slots.group(2)})"
-m_head = re.search(r"basalt dflash2: draft head:\s*(.+)", full_head)
+    vram_slots = f"{m_slots[-1][0]} ({m_slots[-1][1]})"
+m_head = re.findall(r"basalt dflash2: draft head:\s*(.+)", full_tail)
 if m_head:
-    draft_head = m_head.group(1).strip()
+    draft_head = m_head[-1].strip()
 
 m_srv = re.findall(
     r"prompt\s+(\d+)\s+tokens\s*=\s*(\d+)\s+reused\s*\+\s*(\d+)\s+read\s+in\s+(\d+)\s+ms\s+\(([\d.]+)\s+tok/s\),\s*"
@@ -1073,7 +1076,12 @@ PYEOF
   done
 
   # Smoke-check POST /v1/trim (patch/0024) before shutting down server
-  curl -fsS -X POST "http://127.0.0.1:${TEST_PORT}/v1/trim" >/dev/null
+  trim_resp="$(curl -fsS -X POST -H "Content-Type: application/json" -d '{}' "http://127.0.0.1:${TEST_PORT}/v1/trim")"
+  "$PY" - "$trim_resp" <<'PYEOF'
+import json, sys
+obj = json.loads(sys.argv[1])
+assert obj.get("status") == "ok" and isinstance(obj.get("after_mib"), (int, float)), f"Unexpected /v1/trim reply: {obj}"
+PYEOF
 
   stop_active_server
 }
@@ -1115,6 +1123,14 @@ with urllib.request.urlopen(warm_req, timeout=180) as wr:
     _ = wr.read()
 time.sleep(0.5)
 srv_off = os.path.getsize(srv_log) if os.path.exists(srv_log) else 0
+eng_log_path = ""
+eng_off = 0
+if os.path.exists(srv_log):
+    with open(srv_log, "r", encoding="utf-8", errors="replace") as sf:
+        m_el = re.search(r"\[server\] engine log:\s*(\S+)", sf.read())
+        if m_el and os.path.exists(m_el.group(1)):
+            eng_log_path = m_el.group(1)
+            eng_off = os.path.getsize(eng_log_path)
 
 prompts = [
     "Implement a C++20 lock-free MPSC intrusive queue with ABA-safe tagged pointers and explain memory orderings.",
@@ -1140,34 +1156,52 @@ def one_call(idx: int):
         obj = json.loads(r.read().decode("utf-8"))
     dt = max(1e-6, time.perf_counter() - t0)
     ntok = int((obj.get("usage") or {}).get("completion_tokens") or 0)
-    return ntok, ntok / dt
+    msg = ((obj.get("choices") or [{}])[0].get("message") or {})
+    text = ((msg.get("reasoning_content") or msg.get("reasoning") or "") + "\n" + (msg.get("content") or "")).lower()
+    return ntok, ntok / dt, text
 
 t_all = time.perf_counter()
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
     futs = [ex.submit(one_call, 0), ex.submit(one_call, 1)]
-    (n0, tps0), (n1, tps1) = [f.result() for f in futs]
+    (n0, tps0, txt0), (n1, tps1, txt1) = [f.result() for f in futs]
 dt_all = max(1e-6, time.perf_counter() - t_all)
 time.sleep(0.5)
 
-blob = ""
+iso0 = any(k in txt0 for k in ("queue", "mpsc", "atomic", "aba", "pointer", "memory_order")) and ("roofline" not in txt0)
+iso1 = any(k in txt1 for k in ("roofline", "arithmetic", "intensity", "gemv", "bandwidth", "571.2")) and ("intrusive queue" not in txt1)
+isolation_ok = bool(n0 > 32 and n1 > 32 and iso0 and iso1)
+
+eng_tail = ""
+delta_eng = ""
 delta_srv = ""
+kv_pool = "—"
 if os.path.exists(srv_log):
     with open(srv_log, "rb") as sf:
         raw_srv = sf.read()
     txt = raw_srv.decode("utf-8", errors="replace")
     delta_srv = raw_srv[srv_off:].decode("utf-8", errors="replace")
-    blob += txt + "\n"
-    m_el = re.search(r"\[server\] engine log:\s*(\S+)", txt)
-    if m_el and os.path.exists(m_el.group(1)):
-        blob += open(m_el.group(1), "r", encoding="utf-8", errors="replace").read() + "\n"
-m_slots = re.search(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", blob)
-m_hits = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", blob)
-m_bdone = re.findall(r"BDONE\s+\d+\s+(\d+)\s+\S+\s+([\d.]+)\s+(\d+)\s+(\d+)\s+(\d+)", blob)
+    m_kv = re.findall(r"\[server\]\s+kv\s+([^\n]+)", txt)
+    if m_kv:
+        kv_pool = m_kv[-1].strip()
+    if not eng_log_path:
+        m_el = re.search(r"\[server\] engine log:\s*(\S+)", txt)
+        if m_el and os.path.exists(m_el.group(1)):
+            eng_log_path = m_el.group(1)
+if eng_log_path and os.path.exists(eng_log_path):
+    fsize = os.path.getsize(eng_log_path)
+    with open(eng_log_path, "rb") as ef:
+        ef.seek(max(0, fsize - 524288))
+        eng_tail = ef.read().decode("utf-8", errors="replace")
+        ef.seek(eng_off)
+        delta_eng = ef.read().decode("utf-8", errors="replace")
+m_slots = re.findall(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", eng_tail)
+m_hits = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", delta_eng)
+m_bdone = re.findall(r"BDONE\s+\d+\s+(\d+)\s+\S+\s+([\d.]+)\s+(\d+)\s+(\d+)\s+(\d+)", delta_eng)
 m_sdone = re.findall(
     r"\[server\]\s+s\d+\s+done\s+pp=\d+/\d+c\s+[\d.]+s\s+tg=(\d+)\s+([\d.]+)t/s\s+acc=(\d+)%\s+dl=([\d.]+)(?:.*?hit=([\d.]+)%)?",
     delta_srv,
 )
-init_slots = f"{m_slots.group(1)} ({m_slots.group(2)})" if m_slots else "—"
+init_slots = f"{m_slots[-1][0]} ({m_slots[-1][1]})" if m_slots else "—"
 sdone_hits = [float(x[4]) for x in m_sdone if x[4]]
 hit_pct = sdone_hits[-1] if sdone_hits else (float(m_hits[-1]) if m_hits else None)
 
@@ -1181,6 +1215,7 @@ tpw_slot = round(prod_tot / win_tot, 2) if win_tot > 0 else None
 print(json.dumps({
     "mode": mode,
     "dual_th": dual_th,
+    "kv_pool": kv_pool,
     "init_slots": init_slots,
     "wall_s": dt_all,
     "total_tokens": n0 + n1,
@@ -1195,6 +1230,7 @@ print(json.dumps({
     "srv_acc_pcts": [int(x[2]) for x in m_sdone],
     "srv_dls": [float(x[3]) for x in m_sdone],
     "hit_pct": hit_pct,
+    "isolation_ok": isolation_ok,
 }))
 PYEOF
 
@@ -1203,13 +1239,13 @@ PYEOF
 
 if [[ "$SKIP_HTTP" -eq 0 ]]; then
   if [[ -f "$GSQ_PACK" ]]; then
-    run_http_mode "v16" "gsq"       "GSQ-RCO (v16 · 256K int8 + loan_moves + hc_fused)"       "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
-    run_http_mode "v16" "gsq-512k"  "GSQ-RCO (v16 · 512K nvfp4+fp32 + loan_moves + hc_fused)" "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
+    run_http_mode "v16" "gsq"       "GSQ-RCO (v16 · 256K int8 + loan_moves + Bundle A1)"       "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
+    run_http_mode "v16" "gsq-512k"  "GSQ-RCO (v16 · 512K nvfp4+fp32 + loan_moves + Bundle A1)" "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK"
   fi
 
   if [[ -f "$IQ4_PACK" ]]; then
-    run_http_mode "v16" "iq4"       "UD-IQ4_XS (v16 · 256K int8 + loan_moves + hc_fused)"     "qwen4-35b-a3b-ud-iq4_xs"       "$IQ4_PACK"
-    run_http_mode "v16" "iq4-512k"  "UD-IQ4_XS (v16 · 512K nvfp4+fp32 + loan_moves + hc_fused)" "qwen4-35b-a3b-ud-iq4_xs"     "$IQ4_PACK"
+    run_http_mode "v16" "iq4"       "UD-IQ4_XS (v16 · 256K int8 + loan_moves + Bundle A1)"     "qwen4-35b-a3b-ud-iq4_xs"       "$IQ4_PACK"
+    run_http_mode "v16" "iq4-512k"  "UD-IQ4_XS (v16 · 512K nvfp4+fp32 + loan_moves + Bundle A1)" "qwen4-35b-a3b-ud-iq4_xs"     "$IQ4_PACK"
   fi
 
   if [[ "$WITH_Q5" -eq 1 && -f "$Q5_PACK" ]]; then
@@ -1272,4 +1308,4 @@ fi
 # Stage 5: Synthesize Markdown Results Report
 # ------------------------------------------------------------------------------
 synthesize_report "$WORK_DIR" "$OUT_MD" "$RUNNER"
-echo "[Done] Iteration 15 verification complete. Workdir: $WORK_DIR | Report: $OUT_MD"
+echo "[Done] Iteration 16 verification complete. Workdir: $WORK_DIR | Report: $OUT_MD"

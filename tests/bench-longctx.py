@@ -180,10 +180,13 @@ class IncrementalCorpus:
 
 
 def parse_log_metrics(full_head: str, new_log: str, prev_slots: int | None) -> dict:
-    m_init = RE_INIT_SLOTS.search(full_head)
+    # engine.log is appended across server runs; take the latest startup lines from the tail.
+    m_inits = list(RE_INIT_SLOTS.finditer(full_head))
+    m_init = m_inits[-1] if m_inits else None
     init_slots = int(m_init.group(1)) if m_init else None
     init_gib = m_init.group(2) if m_init else ""
-    m_head = RE_DRAFT_HEAD.search(full_head)
+    m_heads = list(RE_DRAFT_HEAD.finditer(full_head))
+    m_head = m_heads[-1] if m_heads else None
     draft_head = m_head.group(1).strip() if m_head else ""
 
     live_slots = prev_slots if prev_slots is not None else init_slots
@@ -432,7 +435,11 @@ def main() -> int:
                 continue
             try:
                 with open(lpath, "rb") as lf:
-                    full_head += lf.read(max(off, 524288)).decode("utf-8", errors="replace") + "\n"
+                    lf.seek(0, os.SEEK_END)
+                    fsize = lf.tell()
+                    tail_start = max(0, fsize - 524288)
+                    lf.seek(tail_start)
+                    full_head += lf.read().decode("utf-8", errors="replace") + "\n"
                     lf.seek(off)
                     new_log += lf.read().decode("utf-8", errors="replace") + "\n"
             except OSError:
