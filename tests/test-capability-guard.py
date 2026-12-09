@@ -17,7 +17,7 @@ Four orthogonal capability defense stages:
                  under --kv int8 --qsa-idx fp8 at temperature=0 (batch windows support int8/fp16 KV).
             (1B) Speculative window invariance (--spec 0 pure AR vs --spec 8 multi-token verify)
                  and disk .bcs (format=36, nvfp4+fp8) park -> cold-restart -> reload greedy equivalence
-                 with strict RESUME >= 4200 & log restore assertion.
+                 with strict RESUME >= 8400 & log restore assertion.
             (1C) [When --ref-engine is passed] Basalt-Ada/tools/greedy_identity.py comparing REF_ENGINE
                  (e.g. pristine upstream 620095845f86) vs current ENGINE at pinned --expert-cache.
   Stage 2 - Pinned-Slot Full-Vocabulary Teacher-Forced PPL & Exact KL-Divergence Matrix (`score_top=0`):
@@ -232,9 +232,8 @@ def resolve_engine_bin(basalt_dir: Path, build_sel: str) -> Path:
     return cand.resolve()
 
 
-def load_tier_paths(root_dir: Path, tier: str) -> Tuple[Path, Optional[Path], Path]:
+def load_tier_paths(root_dir: Path, tier: str) -> Tuple[Path, Optional[Path]]:
     cfg_256 = root_dir / "configs" / f"qwen4-{tier}-256k.json"
-    cfg_512 = root_dir / "configs" / f"qwen4-{tier}-512k.json"
     if not cfg_256.is_file():
         raise FileNotFoundError(f"Missing config: {cfg_256}")
     data = json.loads(cfg_256.read_text(encoding="utf-8"))
@@ -249,7 +248,7 @@ def load_tier_paths(root_dir: Path, tier: str) -> Tuple[Path, Optional[Path], Pa
         ple_path = Path(m["ple-model"]).expanduser().resolve()
     else:
         ple_path = None
-    return Path(model_str).expanduser().resolve(), ple_path, cfg_512
+    return Path(model_str).expanduser().resolve(), ple_path
 
 
 def _cuda_libdir_from_root(root: Path) -> str:
@@ -265,7 +264,7 @@ def detect_cuda_lib64() -> str:
     cuda_root = os.environ.get("CUDA_ROOT", "").strip() or os.environ.get("CUDA_HOME", "").strip()
     if cuda_root:
         found = _cuda_libdir_from_root(Path(cuda_root))
-        return found or str(Path(cuda_root) / "lib64")
+        return found
     for root_str in ("/opt/cuda", "/usr/local/cuda"):
         found = _cuda_libdir_from_root(Path(root_str))
         if found:
@@ -677,8 +676,12 @@ def score_bands_for_arm(
         prev_off = 0
         for b_label, first_pos, n_rows in bands:
             sub_ids = stream_ids[: first_pos + 1 + n_rows]
-            # Use ppl_t=1 to avoid upstream decode_loop.hpp bug where `a = T - 1` omits `emit_a = T - 1`
-            # (which causes overlapping duplicate scored rows whenever ppl_t > 1 and greedy != target).
+            # ppl_t=1 is kept uniformly for compatibility with --ref-engine anchors that predate
+            # patch/0021 (pristine upstream 620095845f86 and build-v10..v14), whose decode_loop.hpp
+            # still has the `a = T - 1` / stale `emit_a` bug that duplicates scored rows when ppl_t > 1.
+            # The multi-row teacher-forced path is covered by reply_rows_test (Stage 1 unit gate) and
+            # by tools/ppl_gate.py --t 4 under --kld-base, so candidate arms stay at ppl_t=1 for an
+            # apples-to-apples comparison with the anchor.
             _ = sess.gen_tokens(1, sub_ids, kv_opts=f"score={first_pos} score_top=0 ppl_t=1")
             cur_size = combined_bin.stat().st_size if combined_bin.exists() else 0
             delta = cur_size - prev_off
@@ -1407,7 +1410,7 @@ def main() -> int:
     py_bin = resolve_python(basalt_dir)
     engine_bin = resolve_engine_bin(basalt_dir, args.build)
     ref_engine_bin = resolve_engine_bin(basalt_dir, args.ref_engine) if args.ref_engine else None
-    model_path, ple_path, _ = load_tier_paths(root_dir, args.tier)
+    model_path, ple_path = load_tier_paths(root_dir, args.tier)
 
     ref_model_path = Path(args.ref_model).expanduser().resolve() if args.ref_model else None
     if ref_model_path is not None:
@@ -1665,6 +1668,7 @@ def main() -> int:
                     duration_s=time.monotonic() - t_s2,
                 ))
 
+            t_s2_intra = time.monotonic()
             # 2B: Intra-build differential against candidate's own int8_fp32
             ref_bins = arm_bins["int8_fp32"]
             intra_diffs: List[BandDiffMetrics] = []
@@ -1696,20 +1700,26 @@ def main() -> int:
             enforced = [b for b in intra_diffs if b.arm in ("nvfp4_fp8", "nvfp4_fp32", "int8_ieee_mmvq")]
             rot_note = ""
             if not args.skip_ablations:
-                unrot_kld = sum(b.kld_fwd_mean for b in intra_diffs if b.arm == "nvfp4_fp8") / 2.0
-                rot_kld = sum(b.kld_fwd_mean for b in intra_diffs if b.arm == "nvfp4_rot1_fp8") / 2.0
+                unrot_vals = [b.kld_fwd_mean for b in intra_diffs if b.arm == "nvfp4_fp8"]
+                rot_vals = [b.kld_fwd_mean for b in intra_diffs if b.arm == "nvfp4_rot1_fp8"]
+                unrot_kld = sum(unrot_vals) / max(1, len(unrot_vals))
+                rot_kld = sum(rot_vals) / max(1, len(rot_vals))
                 rot_note = f"; unrotated vs rotated mean KLD: {unrot_kld:.5f} vs {rot_kld:.5f}"
 
             nv_summary = "; ".join(
                 f"{b.band_label}: PPL {b.ppl_ref:.4f}->{b.ppl_arm:.4f} (KLD={b.kld_fwd_mean:.5f}, top1={b.top1_agree_pct:.1f}%)"
                 for b in intra_diffs if b.arm == "nvfp4_fp32"
             )
+            failed_notes = "; ".join(
+                f"FAILED {b.arm}@{b.band_label} ({b.threshold_note})"
+                for b in enforced if not b.passed and b.arm != "nvfp4_fp32"
+            )
             verdicts.append(GateVerdict(
                 stage="Stage 2",
                 name="Pinned-slot full-vocab teacher-forced PPL & exact KLD differential (4K & 14K sparse bands)",
                 passed=all(b.passed for b in enforced),
-                detail=nv_summary + rot_note,
-                duration_s=time.monotonic() - t_s2,
+                detail=nv_summary + rot_note + (f"; {failed_notes}" if failed_notes else ""),
+                duration_s=time.monotonic() - t_s2_intra,
             ))
         finally:
             for d in arm_bins.values():

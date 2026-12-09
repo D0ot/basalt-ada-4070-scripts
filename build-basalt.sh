@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASALT_DIR="$ROOT/Basalt-Ada"
 BIN_DIR="$BASALT_DIR/bin"
-DEFAULT_BUILD_DIR="Basalt-Ada/build-v15"
 SHIPPED_EXES=(basalt basalt-bench basalt-probe basalt-vision)
 
 usage() {
@@ -26,7 +25,7 @@ binaries so multiple iterations can be verified and benchmarked side-by-side:
   - Basalt-Ada/build-v<N>/basalt-vision (modelfile.py auto-picks sibling basalt-vision)
 
 Options:
-  --testing               Configure with -DBUILD_TESTING=ON (default: ON; builds all parity & unit tests)
+  --testing               Configure with -DBUILD_TESTING=ON (default: ON; builds the curated parity & unit-test suite)
   --no-testing            Configure with -DBUILD_TESTING=OFF (fast engine-only build)
   --no-activate           Keep current Basalt-Ada/bin/* untouched after archiving build-v<N>
   --allow-mismatch        Allow building even if scripts repo & Basalt-Ada branches differ
@@ -38,6 +37,9 @@ Options:
   --snapshot-bin <v<N>>   Copy existing Basalt-Ada/bin/* into Basalt-Ada/build-v<N>/ without rebuilding
   --from-build <dir>      Source build dir for basalt-device during --snapshot-bin (default: build-ada)
   --use <v<N>>            Activate an already-built Basalt-Ada/build-v<N>/ into Basalt-Ada/bin/
+                          (NOTE: only bin/ consumers read this -- the engine-repo standalone tools
+                          and `run-qwen4.sh --build bin`. run-qwen4.sh's default auto-detect still
+                          prefers the branch-matched build-v<N>/; pass `--build v<N>` there.)
   --list                  List all versioned Basalt-Ada/build-* directories and active bin/
   -h, --help              Show this help
 EOF
@@ -310,7 +312,6 @@ EOF
 fi
 
 ENGINE_VER="$(detect_branch_ver "$BASALT_DIR")"
-SCRIPTS_VER="$(detect_branch_ver "$ROOT")"
 ENGINE_BR="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$BASALT_DIR" rev-parse --short HEAD)"
 SCRIPTS_BR="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$ROOT" rev-parse --short HEAD)"
 ENGINE_SHA="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD)"
@@ -345,6 +346,20 @@ else
   TESTING_FLAG="ON"
 fi
 
+CUDA_ROOT="$(detect_cuda_root)"
+CUDA_COMPILER="$CUDA_ROOT/bin/nvcc"
+if [[ ! -x "$CUDA_COMPILER" ]]; then
+  echo "ERROR: nvcc not found at $CUDA_COMPILER (set CUDA_ROOT/CUDA_HOME or --cuda-root)" >&2
+  exit 1
+fi
+CUDA_MAX_GCC="$(cuda_max_gcc_major "$CUDA_ROOT")"
+IFS=';' read -r C_COMPILER CXX_COMPILER <<< "$(detect_gcc_pair "$CUDA_MAX_GCC")"
+if [[ ! -x "$C_COMPILER" || ! -x "$CXX_COMPILER" ]]; then
+  echo "ERROR: Compatible GCC/G++ not found (tried CC=$C_COMPILER, CXX=$CXX_COMPILER; CUDA at $CUDA_ROOT supports GCC <= $CUDA_MAX_GCC)." >&2
+  echo "       Set GCC_VERSION=<N> / --gcc-version <N> or CC/CXX explicitly." >&2
+  exit 1
+fi
+
 BACKUP_DIR=""
 restore_bin_on_error() {
   local rc=$?
@@ -355,7 +370,7 @@ restore_bin_on_error() {
   fi
   exit "$rc"
 }
-trap restore_bin_on_error ERR INT TERM
+trap restore_bin_on_error EXIT INT TERM
 
 if [[ -d "$BIN_DIR" ]]; then
   BACKUP_DIR="$(mktemp -d "$BASALT_DIR/.bin-backup-XXXXXX")"
@@ -367,20 +382,6 @@ if [[ -d "$BIN_DIR" ]]; then
       [[ -f "$BUILD_DIR/$exe" ]] && cp -fp "$BUILD_DIR/$exe" "$BIN_DIR/$exe"
     done
   fi
-fi
-
-CUDA_ROOT="$(detect_cuda_root)"
-CUDA_COMPILER="$CUDA_ROOT/bin/nvcc"
-if [[ ! -x "$CUDA_COMPILER" ]]; then
-  echo "ERROR: nvcc not found at $CUDA_COMPILER (set CUDA_ROOT or --cuda-root)" >&2
-  exit 1
-fi
-CUDA_MAX_GCC="$(cuda_max_gcc_major "$CUDA_ROOT")"
-IFS=';' read -r C_COMPILER CXX_COMPILER <<< "$(detect_gcc_pair "$CUDA_MAX_GCC")"
-if [[ ! -x "$C_COMPILER" || ! -x "$CXX_COMPILER" ]]; then
-  echo "ERROR: Compatible GCC/G++ not found (tried CC=$C_COMPILER, CXX=$CXX_COMPILER; CUDA at $CUDA_ROOT supports GCC <= $CUDA_MAX_GCC)." >&2
-  echo "       Set GCC_VERSION=<N> / --gcc-version <N> or CC/CXX explicitly." >&2
-  exit 1
 fi
 
 echo "[build-basalt] Configuring build-$VER (Basalt-Ada=$ENGINE_BR@$ENGINE_SHA, scripts=$SCRIPTS_BR@$SCRIPTS_SHA, testing=$TESTING_FLAG, cuda=$CUDA_ROOT, arch=$CUDA_ARCH, cxx=$CXX_COMPILER)"
@@ -449,7 +450,7 @@ if [[ "$ACTIVATE" -eq 1 ]]; then
   cp -fp "$BUILD_DIR/BUILD_INFO.txt" "$BIN_DIR/BUILD_INFO.txt"
   echo "[build-basalt] Archived to $BUILD_DIR/ and activated in $BIN_DIR/"
 else
-  rm -f "$BIN_DIR/basalt" "$BIN_DIR/basalt-bench" "$BIN_DIR/basalt-probe" "$BIN_DIR/basalt-vision" "$BIN_DIR/BUILD_INFO.txt"
+  rm -f "${SHIPPED_EXES[@]/#/$BIN_DIR/}" "$BIN_DIR/BUILD_INFO.txt"
   if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
     cp -fp "$BACKUP_DIR"/* "$BIN_DIR"/ 2>/dev/null || true
   fi
@@ -460,7 +461,7 @@ if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
   rm -rf "$BACKUP_DIR"
   BACKUP_DIR=""
 fi
-trap - ERR INT TERM
+trap - EXIT INT TERM
 
 if [[ -x "$BUILD_DIR/basalt-device" ]]; then
   CUDA_LIBDIR="$(detect_cuda_libdir "$CUDA_ROOT")"
