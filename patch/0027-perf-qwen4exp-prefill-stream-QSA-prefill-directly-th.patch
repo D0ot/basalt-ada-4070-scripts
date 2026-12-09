@@ -1,0 +1,645 @@
+From 2c9667650dc4f19ce8f16dbeff7fe91c740f1dc0 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Wed, 9 Dec 2026 16:47:57 +0000
+Subject: [PATCH 27/27] perf(qwen4exp,prefill): stream QSA prefill directly
+ through Clock-Sweep VRAM slots and port 64x64 thin prefill GEMM
+
+- Retire the full-context `m.stage` device staging pool (`576 MiB` at `1M`
+  `NVFP4`, `1,152 MiB` at `1M` `INT8`) and `m.ident_table` in `prefill/layout`
+  and `prefill/lifecycle`, freeing `+350..510` borrowed expert-cache slots
+  during `1M` prefill.
+- Add `kv_stream_claim_append` (`0 B` stack frame) and `kv_stream_prefill_batch`
+  in `kv_stream.{hpp,cu}` and rewire `Prefill::Run::Chunk::qsa` to pre-claim
+  newly appended whole/tail blocks before `kv_append*`, score sparse Top-K over
+  VRAM-resident `st.idx_pooled`, and resolve only missed selected pages directly
+  into `st.map` (`qsa_attn_pools(st)`):
+  * Eliminates `O(N^2)` `[0, p0)` PCIe H2D staging (`164.7 GiB -> ~5..12 GiB`
+    over a `990K` prefill; `0 B` H2D misses within `[0, kv_resident]`).
+  * Cuts a `990K` follow-up turn's PCIe K/V staging from `5.44 GiB` (`~240 ms`)
+    to `< 30..126 MiB` (`< 5 ms`, `43x..180x` reduction).
+  * Leaves `st.map` warm entering decode token 1, eliminating cold-cache TTFT
+    penalties on streamed sessions.
+- Port deterministic `64x64` block / `32x32` warp `thin_kernel` (`cp.async`
+  3-stage, `m16n8k16` FP32 accumulate, `0 B` stack frame) in `prefill/gemm.cu`
+  for `N <= 256` dense products (`GDN` gates, `MoE` router, shared-expert gate,
+  BF16 `hc_down`, `jesdga95@81c623d40`).
+- Extend `kv_stream_parity` with `run_prefill_stream` verifying bitwise
+  identity against full-resident pools across `G=8` and `G=12` for `INT8`,
+  `FP16`, `Q4_0`, and `NVFP4` across unaligned chunks and `T > kv_resident`.
+---
+ .../models/qwen4exp/kernels/kv_stream.hpp     |  17 +++
+ src/models/qwen4exp/kernels/kv_stream.cu      |  81 +++++++++++
+ src/models/qwen4exp/prefill/gemm.cu           | 137 ++++++++++++++++++
+ src/models/qwen4exp/prefill/layout.cpp        |  23 +--
+ src/models/qwen4exp/prefill/lifecycle.cpp     |  11 +-
+ src/models/qwen4exp/prefill/qsa.cpp           |  56 ++++---
+ .../qwen4exp/kernels/kv_stream_parity.cpp     | 129 ++++++++++++++++-
+ 7 files changed, 404 insertions(+), 50 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/kv_stream.hpp b/include/basalt/models/qwen4exp/kernels/kv_stream.hpp
+index 78d06364c..b96919b24 100644
+--- a/include/basalt/models/qwen4exp/kernels/kv_stream.hpp
++++ b/include/basalt/models/qwen4exp/kernels/kv_stream.hpp
+@@ -42,10 +42,27 @@ struct KvStreamMap {
+ 
+ inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+ inline constexpr int64_t kKvStreamMinSlots = 1024;
++/// Conservative upper bound on distinct pages one QSA query can select (512 full 4-cell blocks + partial + tail).
++inline constexpr int64_t kKvStreamMaxBlocksPerQuery = 516;
+ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
+ 
++/// Sub-batch width for streamed prefill attention: up to 512 queries at once while all blocks fit in `n_slots`,
++/// otherwise bounded so `batch * kKvStreamMaxBlocksPerQuery <= n_slots - 64` (zero Clock-Sweep overflow).
++inline int64_t kv_stream_prefill_batch(int64_t n_slots, int64_t total_blocks, int64_t n_q) {
++    if (n_q <= 0) return 0;
++    if (total_blocks <= n_slots) return n_q < 512 ? n_q : 512;
++    const int64_t safe = (n_slots > 64 ? (n_slots - 64) : n_slots) / kKvStreamMaxBlocksPerQuery;
++    const int64_t step = safe > 1 ? safe : 1;
++    return n_q < step ? n_q : step;
++}
++
+ void kv_stream_reset(const KvStreamMap& m, void* stream);
+ 
++/// Pre-claims VRAM slots in `m` for newly appended whole/tail blocks of `[p0, p0 + T)` (up to `m.n_slots / 2`
++/// blocks, stamping a resident partial start block `p0 / page_size` so it is not evicted) without PCIe H2D copies,
++/// allowing `kv_append*` to populate both VRAM slots and mapped pinned `host` in one pass.
++void kv_stream_claim_append(const KvStreamMap& m, int64_t p0, int64_t T, const QsaShapes& s, void* stream);
++
+ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                        void* stream);
+diff --git a/src/models/qwen4exp/kernels/kv_stream.cu b/src/models/qwen4exp/kernels/kv_stream.cu
+index 4fdd868c9..7c96e76fe 100644
+--- a/src/models/qwen4exp/kernels/kv_stream.cu
++++ b/src/models/qwen4exp/kernels/kv_stream.cu
+@@ -167,6 +167,74 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
+     resolve_block(m, ids, steps, n_q, cap, page_size);
+ }
+ 
++__global__ void __launch_bounds__(RT) claim_append_kernel(KvStreamMap m, long long b_lo, long long b_whole,
++                                                          long long claim_lo, long long b_hi) {
++    __shared__ int s_nmiss, s_cut;
++    __shared__ int warp_sums[32];
++    const int epoch = m.ctl[0] + 1;
++    if (threadIdx.x == 0) {
++        s_nmiss = 0;
++        if (b_lo < b_whole && b_lo >= 0 && b_lo < m.n_blocks) {
++            const int sl0 = m.page_table[b_lo];
++            if (sl0 >= 0) {
++                m.slot_stamp[sl0] = epoch;
++                m.slot_ref[sl0] = 1;
++            }
++        }
++    }
++    __syncthreads();
++    for (long long b = claim_lo + threadIdx.x; b < b_hi; b += RT) {
++        const int sl = m.page_table[b];
++        if (sl >= 0) {
++            m.slot_stamp[sl] = epoch;
++            m.slot_ref[sl] = 1;
++        } else if (sl == -1) {
++            m.miss_block[atomicAdd(&s_nmiss, 1)] = (int) b;
++        }
++    }
++    __syncthreads();
++    const int need = s_nmiss, n = (int) m.n_slots;
++    int hand = m.ctl[1], got = 0;
++    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
++        const int j = (int) (((long long) hand + threadIdx.x) % n);
++        const bool mine = m.slot_stamp[j] == epoch;
++        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
++        int total = 0;
++        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
++        const int want = need - got;
++        if (threadIdx.x == 0) s_cut = RT;
++        __syncthreads();
++        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
++        __syncthreads();
++        const int cut = s_cut;
++        if (cand && rank < want) {
++            m.miss_slot[got + rank] = j;
++            m.slot_stamp[j] = epoch;
++        } else if (threadIdx.x < cut && !mine) {
++            m.slot_ref[j] = 0;
++        }
++        got += total < want ? total : want;
++        hand = (int) (((long long) hand + cut) % n);
++        __syncthreads();
++    }
++    const int placed = got < need ? got : need;
++    for (int k = threadIdx.x; k < need; k += RT) {
++        const int b = m.miss_block[k];
++        if (k >= placed) continue;
++        const int sl = m.miss_slot[k];
++        const int old = m.slot_block[sl];
++        if (old >= 0) m.page_table[old] = -1;
++        m.slot_block[sl] = b;
++        m.slot_stamp[sl] = epoch;
++        m.slot_ref[sl] = 1;
++        m.page_table[b] = sl;
++    }
++    if (threadIdx.x == 0) {
++        m.ctl[0] = epoch;
++        m.ctl[1] = hand;
++    }
++}
++
+ __device__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nblk) {
+     const int need = m.ctl[2];
+     for (int k = blk; k < need; k += nblk) {
+@@ -231,6 +299,19 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
+     check("reset");
+ }
+ 
++void kv_stream_claim_append(const KvStreamMap& m, int64_t p0, int64_t T, const QsaShapes& s, void* stream) {
++    if (T <= 0 || m.ctl == nullptr || m.n_slots < kKvStreamMinSlots || s.page_size <= 0) return;
++    const int64_t b_lo = p0 / s.page_size;
++    const int64_t b_whole = (p0 + s.page_size - 1) / s.page_size;
++    const int64_t b_hi = std::min<int64_t>(m.n_blocks, (p0 + T + s.page_size - 1) / s.page_size);
++    const int64_t cap_claim = std::max<int64_t>(1, m.n_slots / 2);
++    const int64_t claim_lo = std::max<int64_t>(b_whole, b_hi - cap_claim);
++    if (claim_lo >= b_hi && b_lo >= b_whole) return;
++    claim_append_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(
++        m, (long long) b_lo, (long long) b_whole, (long long) claim_lo, (long long) b_hi);
++    check("claim append");
++}
++
+ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                        void* stream) {
+diff --git a/src/models/qwen4exp/prefill/gemm.cu b/src/models/qwen4exp/prefill/gemm.cu
+index 9f65443eb..8e8f7ec17 100644
+--- a/src/models/qwen4exp/prefill/gemm.cu
++++ b/src/models/qwen4exp/prefill/gemm.cu
+@@ -40,6 +40,133 @@ void note(cublasStatus_t s, const char* what) {
+ }
+ 
+ 
++// ---------------------------------------------------------------- thin products
++// Y[T, N] = X[T, K] . W[N, K]^T for N <= kThinMaxN (a GDN gate pair, a router, a one-row shared-expert gate, or BF16
++// hc_down): one deterministic 64x64 block / 32x32 warp m16n8k16 Tensor-Core kernel (cp.async 3-stage, FP32 accumulate,
++// 0 B stack frame) instead of cuBLAS heuristics and lazy module loads (+1.3% pp32768, bit-exact K-only sum order).
++constexpr int TH_BM = 64, TH_BN = 64, TH_BK = 64, TH_ST = 3;
++constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
++__device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
++__device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
++    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
++    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
++}
++__device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
++    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
++                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
++                 : "r"(sa));
++}
++template <bool F16>
++__device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
++    if constexpr (F16)
++        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
++                     "{%0,%1,%2,%3};\n"
++                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++    else
++        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
++                     "{%0,%1,%2,%3};\n"
++                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++}
++template <bool F16>
++__global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
++                                                   float* __restrict__ Y, int T, int N, int K, int64_t ldy, float beta) {
++    extern __shared__ __align__(16) uint16_t th_smem[];
++    uint16_t* As = th_smem;
++    uint16_t* Bs = th_smem + TH_ST * TH_BM * TH_BK;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int64_t t0 = (int64_t) blockIdx.y * TH_BM;
++    const int n0 = (int) blockIdx.x * TH_BN, KT = K / TH_BK;
++    auto load = [&](int st, int kt) {
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
++            const bool ok = t0 + row < T;
++            th_cp16(As + st * TH_BM * TH_BK + th_at(row, ch), X + (ok ? (t0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
++        }
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
++            const bool ok = n0 + row < N;
++            th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W + (ok ? (int64_t) (n0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
++        }
++        asm volatile("cp.async.commit_group;\n" ::);
++    };
++    const int wm = warp >> 1, wn = warp & 1;
++    float acc[2][4][4] = {};
++#pragma unroll
++    for (int s = 0; s < TH_ST - 1; ++s) {
++        if (s < KT) load(s, s);
++        else asm volatile("cp.async.commit_group;\n" ::);
++    }
++#pragma unroll 1
++    for (int kt = 0; kt < KT; ++kt) {
++        asm volatile("cp.async.wait_group %0;\n" ::"n"(TH_ST - 2));
++        __syncthreads();
++        if (kt + TH_ST - 1 < KT) load((kt + TH_ST - 1) % TH_ST, kt + TH_ST - 1);
++        else asm volatile("cp.async.commit_group;\n" ::);
++        const uint16_t* a_s = As + (kt % TH_ST) * TH_BM * TH_BK;
++        const uint16_t* b_s = Bs + (kt % TH_ST) * TH_BN * TH_BK;
++#pragma unroll
++        for (int kk = 0; kk < TH_BK / 16; ++kk) {
++            uint32_t a[2][4], b[2][4];
++#pragma unroll
++            for (int mt = 0; mt < 2; ++mt) th_ldsm4(a[mt], a_s + th_at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
++#pragma unroll
++            for (int nb = 0; nb < 2; ++nb)
++                th_ldsm4(b[nb], b_s + th_at(wn * 32 + nb * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
++#pragma unroll
++            for (int mt = 0; mt < 2; ++mt)
++#pragma unroll
++                for (int nt = 0; nt < 4; ++nt)
++                    th_mma<F16>(acc[mt][nt], a[mt], b[nt >> 1][(nt & 1) * 2], b[nt >> 1][(nt & 1) * 2 + 1]);
++        }
++    }
++    const int g = lane >> 2, q = lane & 3;
++#pragma unroll
++    for (int mt = 0; mt < 2; ++mt)
++#pragma unroll
++        for (int rh = 0; rh < 2; ++rh) {
++            const int64_t t = t0 + wm * 32 + mt * 16 + rh * 8 + g;
++            if (t >= T) continue;
++#pragma unroll
++            for (int nt = 0; nt < 4; ++nt)
++#pragma unroll
++                for (int e = 0; e < 2; ++e) {
++                    const int n = n0 + wn * 32 + nt * 8 + 2 * q + e;
++                    if (n >= N) continue;
++                    float* y = Y + t * ldy + n;
++                    *y = beta != 0.0f ? *y + acc[mt][nt][rh * 2 + e] : acc[mt][nt][rh * 2 + e];
++                }
++        }
++}
++constexpr int64_t kThinMaxN = 256;
++bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
++    return N <= kThinMaxN && K > 0 && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
++           (beta == 0.0f || beta == 1.0f);
++}
++void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
++          float beta, cudaStream_t s) {
++    static std::atomic<bool> attr[64];
++    int dev = 0;
++    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
++        (void) cudaFuncSetAttribute(thin_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, TH_SMEM);
++        (void) cudaFuncSetAttribute(thin_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, TH_SMEM);
++        (void) cudaGetLastError();
++        attr[dev].store(true, std::memory_order_release);
++    }
++    const dim3 grid((unsigned) ((N + TH_BN - 1) / TH_BN), (unsigned) ((T + TH_BM - 1) / TH_BM));
++    if (f16) thin_kernel<true><<<grid, 128, TH_SMEM, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
++    else thin_kernel<false><<<grid, 128, TH_SMEM, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) {
++        basalt::log::error("basalt", "prefill gemm: thin product: %s", cudaGetErrorString(e));
++        std::exit(1);
++    }
++}
++
+ // One handle made ahead of time per device, taken by the first Gemm that starts there.
+ cublasHandle_t g_prepared[16] = {};
+ 
+@@ -100,6 +227,12 @@ bool Gemm::prepare_handle(std::string& err) {
+         err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
+         return false;
+     }
++    {
++        cudaFuncAttributes fa{};
++        (void) cudaFuncGetAttributes(&fa, thin_kernel<false>);
++        (void) cudaFuncGetAttributes(&fa, thin_kernel<true>);
++        (void) cudaGetLastError();
++    }
+     return true;
+ }
+ 
+@@ -186,6 +319,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
+ 
+ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                    float beta, const char* what) {
++    if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
++        thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
++        return;
++    }
+     const float alpha = 1.0f;
+     if (lt_ != nullptr) {   // --diag-main-card-bits, off the main card: the main card's algorithm
+         const MainAlgo& m = main_algo(type, T, N, K, ldy, ws_bytes_);
+diff --git a/src/models/qwen4exp/prefill/layout.cpp b/src/models/qwen4exp/prefill/layout.cpp
+index ae985117f..5d32c4113 100644
+--- a/src/models/qwen4exp/prefill/layout.cpp
++++ b/src/models/qwen4exp/prefill/layout.cpp
+@@ -65,27 +65,12 @@ bool fused_ring() {
+     return all;
+ }
+ 
+-// the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
++// Streamed sessions (`kv_mode == 1`) resolve Top-K selected blocks directly through each layer's Clock-Sweep VRAM
++// slots (`st.map` + `qsa_attn_pools(st)`), requiring zero full-context per-layer staging VRAM (`0 B` vs 576..1152 MiB @ 1M).
+ void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
+                 basalt::kernels::KvHostPools& st, bool& ok) {
+-    const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+-    if (q0.kv_mode != 1) return;
+-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+-    if (q0.kv_q4 || q0.kv_nvfp4) {
+-        const size_t fp4_b = (size_t) (q0.kv_nvfp4 ? basalt::kernels::kv_nvfp4_bytes_per_head((int) s.head_dim)
+-                                                   : basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+-        st.k_q4 = o.take<uint8_t>(rows * fp4_b, ok);
+-        st.v_q4 = o.take<uint8_t>(rows * fp4_b, ok);
+-        st.nvfp4 = q0.kv_nvfp4;
+-    } else if (q0.kv_int8) {
+-        st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
+-        st.v_q = o.take<int8_t>(rows * s.head_dim, ok);
+-        st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
+-        st.v_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
+-    } else {
+-        st.k_pool = o.take<uint16_t>(rows * s.head_dim, ok);
+-        st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
+-    }
++    (void) o; (void) ss; (void) s; (void) ok;
++    st = basalt::kernels::KvHostPools{};
+ }
+ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table) {
+     basalt::kernels::QsaAttnPools p;
+diff --git a/src/models/qwen4exp/prefill/lifecycle.cpp b/src/models/qwen4exp/prefill/lifecycle.cpp
+index 0b1dc6fab..11bfd8d2f 100644
+--- a/src/models/qwen4exp/prefill/lifecycle.cpp
++++ b/src/models/qwen4exp/prefill/lifecycle.cpp
+@@ -153,16 +153,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
+         }
+         for (int b = 0; b < 2; ++b) m.ahead_slot[b].assign((size_t) m.g->n_expert, -1);
+     }
+-    if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: the staging pool's identity page table
+-        const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
+-        std::vector<int32_t> ident((size_t) pages);
+-        for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
+-        if (cudaMalloc((void**) &m.ident_table, ident.size() * 4) != cudaSuccess ||
+-            basalt::core::device_copy(m.ident_table, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+-            ok = false;
+-        else
+-            m.owned.push_back(m.ident_table);
+-    }
++    // Streamed QSA prefill resolves directly into each layer's `st.map` page table, so no separate `ident_table` is needed.
+     if (!ok) { err = "prefill: host buffers or events for a chunk of " + std::to_string(chunk) + " tokens"; return false; }
+     Alloc o;
+     o.base = (uint8_t*) borrow;
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index ece37f9ed..3ab659944 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -40,22 +40,18 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
+     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
+     rope(m.Kc, T, 2, 256, 512, p0, basalt::kernels::rope_scaling(), m.cs);
+-    // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
+-    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
+-    const bool staged = st.kv_mode == 1;
+-    if (staged) {
+-        basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+-                                            core::qsa_kv_format(st),
+-                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+-    }
++    // KV streaming (`kv_mode == 1`): pre-claim VRAM slots in `st.map` for newly appended whole/tail blocks of
++    // `[p0, p0 + T)` so `kv_append*` populates both VRAM slots and mapped pinned `st.host` directly without a
++    // full-context `m.stage` buffer or `O(p0)` PCIe H2D staging before sparse Top-K selection.
++    const bool streamed = st.kv_mode == 1;
++    if (streamed) basalt::kernels::kv_stream_claim_append(st.map, p0, T, s, m.cs);
+     const basalt::kernels::KvHostPools* host_w = &st.host;
+     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
+         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
+         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
+-                  st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
+-                  staged ? &m.stage : nullptr);
++                  st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr, nullptr);
+         basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
+-                                      nullptr, staged ? &m.stage : nullptr);
++                                      nullptr, nullptr);
+     } else {
+         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
+             basalt::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
+@@ -63,14 +59,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+         }
+         if (st.kv_nvfp4)
+             basalt::kernels::kv_append_nvfp4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
+-                                             host_w, staged ? &m.stage : nullptr);
++                                             host_w, nullptr);
+         else if (st.kv_q4)
+             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
+-                                          host_w, staged ? &m.stage : nullptr);
++                                          host_w, nullptr);
+         else
+             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+-                      host_w, staged ? &m.stage : nullptr);
++                      host_w, nullptr);
+     }
+     split_q(m.Qf, m.q, T, m.cs);
+     rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);
+@@ -155,19 +151,41 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+             }
+         }
+     }
+-    const basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
+-                                                       : core::qsa_attn_pools(st);
++    const basalt::kernels::QsaAttnPools pools = core::qsa_attn_pools(st);
+     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
+     // accuracy but not bitwise (qsa_prompt_attn.hpp): FP16/INT8/NVFP4 run warp-pipelined Tensor-Core kernels,
+-    // K8V4/Q4_0 run prompt_attn_kernel modes 3/4.
+-    if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+-                                                            m.attn, T, m.cs))
++    // K8V4/Q4_0 run prompt_attn_kernel modes 3/4.  When streamed (`kv_mode == 1`), resolve Top-K selected blocks
++    // directly into `st.map` in overflow-safe sub-batches so only missed selected pages cross PCIe and `st.map`
++    // enters decode already warm.
++    if (streamed) {
++        const int fmt = core::qsa_kv_format(st);
++        const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
++        const int64_t q_step = basalt::kernels::kv_stream_prefill_batch(st.n_slots, total_blocks, T);
++        for (int64_t q0 = 0; q0 < T; q0 += q_step) {
++            const int64_t nb = std::min(q_step, T - q0);
++            const int32_t* ids0 = m.sel_ids + q0 * m.cap;
++            const int32_t* steps0 = m.steps_dev + q0 * basalt::kernels::kStepCount;
++            basalt::kernels::kv_stream_resolve(st.map, pools, st.host, fmt, ids0, steps0, nb, m.cap, s, m.cs);
++            if (!basalt::kernels::qsa_prompt_attn_batch(m.q + q0 * QDIM, pools, ids0, steps0, m.cap, s,
++                                                        m.attn + q0 * QDIM, nb, m.cs)) {
++                for (int64_t a0 = 0; a0 < nb; a0 += m.attn_batch) {
++                    const int64_t ab = std::min(m.attn_batch, nb - a0);
++                    basalt::kernels::qsa_decode_attn_batch(
++                        m.q + (q0 + a0) * QDIM, pools, ids0 + a0 * m.cap,
++                        steps0 + a0 * basalt::kernels::kStepCount, m.cap, s, m.attn_scratch,
++                        m.attn + (q0 + a0) * QDIM, ab, m.cs);
++                }
++            }
++        }
++    } else if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
++                                                       m.attn, T, m.cs)) {
+         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
+             const int64_t nb = std::min(m.attn_batch, T - t0);
+             basalt::kernels::qsa_decode_attn_batch(m.q + t0 * QDIM, pools, m.sel_ids + t0 * m.cap,
+                                                    m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
+                                                    s, m.attn_scratch, m.attn + t0 * QDIM, nb, m.cs);
+         }
++    }
+     if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
+     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+diff --git a/tests/models/qwen4exp/kernels/kv_stream_parity.cpp b/tests/models/qwen4exp/kernels/kv_stream_parity.cpp
+index f613e4e98..3c8a06329 100644
+--- a/tests/models/qwen4exp/kernels/kv_stream_parity.cpp
++++ b/tests/models/qwen4exp/kernels/kv_stream_parity.cpp
+@@ -18,6 +18,7 @@
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
++#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -552,6 +553,128 @@ bool run_segments(const k::QsaShapes& s, bool bench) {
+     cudaFree(scratch); cudaFree(out_ref); cudaFree(out_str); cudaFree(out_solo);
+     return bad == 0;
+ }
++// Streamed prefill parity: exercises kv_stream_claim_append + batched/step kv_append + sub-batched kv_stream_resolve
++// + qsa_prompt_attn_batch across unaligned chunk boundaries (T=1, 3, 101, 2048), T > n_slots*4 eviction, and follow-up
++// turns against a fully resident identity-mapped pool (bitwise identical outputs, bijection invariant, 0 overflows).
++bool run_prefill_stream(const k::QsaShapes& s, int fmt) {
++    const char* name = fmt == k::kKvNvfp4 ? "nvfp4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
++    const int64_t N = 16000, n_blocks = (N + 3) / 4, n_slots = 1536;   // 6,144 resident cells < 16,000 total cells
++    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), MAX_T = 2500;
++    const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
++    std::mt19937 rng(91 + 7 * fmt);
++    std::normal_distribution<float> nd(0.f, 1.f);
++
++    Pools ref, slots, host;
++    ref.alloc(n_blocks, s, fmt, false);
++    slots.alloc(n_slots, s, fmt, false);
++    host.alloc(n_blocks, s, fmt, true);
++    int32_t* ident = dalloc<int32_t>(n_blocks);
++    {
++        std::vector<int32_t> t((size_t) n_blocks);
++        for (int64_t i = 0; i < n_blocks; ++i) t[(size_t) i] = (int32_t) i;
++        ck(cudaMemcpy(ident, t.data(), (size_t) n_blocks * 4, cudaMemcpyHostToDevice), "ident");
++    }
++    k::KvStreamMap m;
++    m.page_table = dalloc<int32_t>(n_blocks);
++    m.slot_block = dalloc<int32_t>(n_slots); m.slot_stamp = dalloc<int32_t>(n_slots); m.slot_ref = dalloc<int32_t>(n_slots);
++    m.miss_block = dalloc<int32_t>(n_slots); m.miss_slot = dalloc<int32_t>(n_slots);
++    m.ctl = dalloc<int32_t>(k::kKvCtlInts);
++    m.n_blocks = n_blocks; m.n_slots = n_slots;
++    k::kv_stream_reset(m, nullptr);
++
++    float* kc = dalloc<float>(MAX_T * H * D);
++    float* vc = dalloc<float>(MAX_T * H * D);
++    int32_t* step = dalloc<int32_t>(k::kStepCount);
++    int32_t* steps = dalloc<int32_t>(MAX_T * k::kStepCount);
++    int32_t* ids = dalloc<int32_t>(MAX_T * cap);
++    float* q = dalloc<float>(MAX_T * NH * D);
++    float* out_ref = dalloc<float>(MAX_T * NH * D);
++    float* out_str = dalloc<float>(MAX_T * NH * D);
++
++    const std::vector<int64_t> chunks = {101, 1, 3, 512, 2400, 2048, 2500, 17, 2500, 2500, 64};
++    int64_t p0 = 0;
++    int bad = 0, n_chunks = 0;
++    std::vector<int32_t> pt((size_t) n_blocks), sb((size_t) n_slots);
++
++    for (int64_t T : chunks) {
++        if (p0 + T > N) T = N - p0;
++        if (T <= 0) break;
++        ++n_chunks;
++        std::vector<float> hk((size_t) (T * H * D)), hv((size_t) (T * H * D)), hq((size_t) (T * NH * D));
++        for (auto& x : hk) x = nd(rng);
++        for (auto& x : hv) x = nd(rng);
++        for (auto& x : hq) x = nd(rng);
++        ck(cudaMemcpy(kc, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice), "kc");
++        ck(cudaMemcpy(vc, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "vc");
++        ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q");
++
++        k::kv_stream_claim_append(m, p0, T, s, nullptr);
++        if (fmt == k::kKvNvfp4) {
++            k::kv_append_nvfp4(ref.p.k_q4, ref.p.v_q4, ident, p0, T, kc, vc, s, nullptr, nullptr, nullptr);
++            k::kv_append_nvfp4(slots.p.k_q4, slots.p.v_q4, m.page_table, p0, T, kc, vc, s, nullptr, &host.p, nullptr);
++        } else if (fmt == k::kKvQ4) {
++            k::kv_append_q4(ref.p.k_q4, ref.p.v_q4, ident, p0, T, kc, vc, s, nullptr, nullptr, nullptr);
++            k::kv_append_q4(slots.p.k_q4, slots.p.v_q4, m.page_table, p0, T, kc, vc, s, nullptr, &host.p, nullptr);
++        } else {
++            for (int64_t t = 0; t < T; ++t) {
++                const int64_t pos = p0 + t;
++                const int32_t st4[4] = {(int32_t) pos, (int32_t) (pos + 1), (int32_t) ((pos + 1) / 4), 0};
++                ck(cudaMemcpy(step, st4, sizeof(st4), cudaMemcpyHostToDevice), "step");
++                append(ref, ident, step, kc + t * H * D, vc + t * H * D, s, fmt, nullptr);
++                append(slots, m.page_table, step, kc + t * H * D, vc + t * H * D, s, fmt, &host.p);
++            }
++        }
++
++        std::vector<int32_t> hids((size_t) (T * cap), 0), hst((size_t) (T * 4), 0);
++        for (int64_t t = 0; t < T; ++t) {
++            const int64_t pos = p0 + t, n_kv = pos + 1, width = std::min<int64_t>(n_kv, cap);
++            const std::vector<int32_t> sel = selection(n_kv, width, rng);
++            std::copy(sel.begin(), sel.end(), hids.begin() + (size_t) (t * cap));
++            hst[(size_t) (t * 4 + 0)] = (int32_t) pos;
++            hst[(size_t) (t * 4 + 1)] = (int32_t) n_kv;
++            hst[(size_t) (t * 4 + 2)] = (int32_t) (n_kv / 4);
++            hst[(size_t) (t * 4 + 3)] = (int32_t) width;
++        }
++        ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "ids");
++        ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
++
++        const bool ok_ref = k::qsa_prompt_attn_batch(q, ref.attn(ident), ids, steps, cap, s, out_ref, T, nullptr);
++        const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
++        const int64_t q_step = k::kv_stream_prefill_batch(n_slots, total_blocks, T);
++        bool ok_str = ok_ref;
++        for (int64_t q0 = 0; q0 < T && ok_str; q0 += q_step) {
++            const int64_t nb = std::min(q_step, T - q0);
++            k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids + q0 * cap,
++                                 steps + q0 * k::kStepCount, nb, cap, s, nullptr);
++            ok_str = k::qsa_prompt_attn_batch(q + q0 * NH * D, slots.attn(m.page_table), ids + q0 * cap,
++                                              steps + q0 * k::kStepCount, cap, s, out_str + q0 * NH * D, nb, nullptr);
++        }
++        if (!ok_str) { ++bad; break; }
++
++        std::vector<float> a((size_t) (T * NH * D)), b2((size_t) (T * NH * D));
++        ck(cudaMemcpy(a.data(), out_ref, a.size() * 4, cudaMemcpyDeviceToHost), "out_ref");
++        ck(cudaMemcpy(b2.data(), out_str, b2.size() * 4, cudaMemcpyDeviceToHost), "out_str");
++        if (std::memcmp(a.data(), b2.data(), a.size() * 4) != 0) ++bad;
++
++        ck(cudaMemcpy(pt.data(), m.page_table, (size_t) n_blocks * 4, cudaMemcpyDeviceToHost), "pt");
++        ck(cudaMemcpy(sb.data(), m.slot_block, (size_t) n_slots * 4, cudaMemcpyDeviceToHost), "sb");
++        for (int64_t b = 0; b < n_blocks; ++b)
++            if (pt[(size_t) b] != -1 && (pt[(size_t) b] < 0 || pt[(size_t) b] >= n_slots || sb[(size_t) pt[(size_t) b]] != b)) { ++bad; break; }
++        for (int64_t sl = 0; sl < n_slots; ++sl)
++            if (sb[(size_t) sl] != -1 && (sb[(size_t) sl] < 0 || sb[(size_t) sl] >= n_blocks || pt[(size_t) sb[(size_t) sl]] != sl)) { ++bad; break; }
++        p0 += T;
++    }
++    const k::KvStreamCounters cnt = k::kv_stream_counters(m);
++    if (cnt.overflow || cnt.lookups == 0 || cnt.misses == 0) ++bad;
++    std::printf("  prefill %-5s: %lld cells in %d chunks (claim_append + sub-batched prompt_attn), %llu lookups, %llu misses, overflow=%d, %d failures\n",
++                name, (long long) p0, n_chunks, (unsigned long long) cnt.lookups, (unsigned long long) cnt.misses,
++                (int) cnt.overflow, bad);
++
++    ref.free_all(); slots.free_all(); host.free_all(); free_map(m);
++    cudaFree(ident); cudaFree(kc); cudaFree(vc); cudaFree(step); cudaFree(steps);
++    cudaFree(ids); cudaFree(q); cudaFree(out_ref); cudaFree(out_str);
++    return bad == 0;
++}
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+@@ -560,8 +683,10 @@ int main(int argc, char** argv) {
+         std::printf("kv_stream_parity [G=%lld, n_head=%lld]: streamed vs resident KV, bitwise\n",
+                     (long long) (s.n_head / s.n_head_kv), (long long) s.n_head);
+         const bool a = run(s, k::kKvInt8), b = run(s, k::kKvF16), c = run(s, k::kKvQ4),
+-                   e = run(s, k::kKvNvfp4), d = run_segments(s, bench);
+-        if (!a || !b || !c || !e || !d) ++g_fail;
++                   e = run(s, k::kKvNvfp4), d = run_segments(s, bench),
++                   pa = run_prefill_stream(s, k::kKvInt8), pb = run_prefill_stream(s, k::kKvF16),
++                   pc = run_prefill_stream(s, k::kKvQ4), pe = run_prefill_stream(s, k::kKvNvfp4);
++        if (!a || !b || !c || !e || !d || !pa || !pb || !pc || !pe) ++g_fail;
+     }
+     std::printf(g_fail ? "FAIL\n" : "PASS (G=8 & G=12)\n");
+     return g_fail ? 1 : 0;
+-- 
+2.39.5
+

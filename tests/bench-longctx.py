@@ -44,6 +44,14 @@ RE_ADAPT_SWAPS = re.compile(
     r"adaptive swaps:\s*(\d+)\s+into the VRAM tier this request,\s*(\d+)\s+deferred"
 )
 RE_DRAFT_HEAD = re.compile(r"basalt dflash2: draft head:\s*(.+)")
+RE_KV_STREAM = re.compile(
+    r"KV streaming:\s*([\d.]+)%\s+of\s+(\d+)\s+block reads hit VRAM,\s*([\d.]+)\s+MiB read from RAM"
+    r"(\s*-\s*OVERFLOW\s*\(too few resident cells\))?"
+)
+RE_EXPERT_TIERS = re.compile(
+    r"expert tiers:\s*GPU\s+(\d+)\s+hits this request;\s*since the start RAM\s+(\d+)\s+blobs,\s*"
+    r"files\s+(\d+)\s+blobs\s+([\d.]+)\s+MB read"
+)
 
 # Calibrated to Qwen4 BPE tokenizer on this C++/hex/LaTeX technical corpus (~2.984 chars/token measured).
 CHARS_PER_TOKEN = 2.98
@@ -216,6 +224,8 @@ def parse_log_metrics(
     m_done = RE_DONE_LINE.findall(new_log)
     m_hit = RE_HIT_RATE.findall(new_log)
     m_swaps = RE_ADAPT_SWAPS.findall(new_log)
+    m_kvs = list(RE_KV_STREAM.finditer(new_log))
+    m_tiers = list(RE_EXPERT_TIERS.finditer(new_log))
 
     eng: dict = {
         "init_slots": init_slots,
@@ -228,6 +238,13 @@ def parse_log_metrics(
         "hit_pct": float(m_hit[-1]) if m_hit else None,
         "adaptive_swaps": sum(int(x[0]) for x in m_swaps) if m_swaps else 0,
         "deferred_swaps": sum(int(x[1]) for x in m_swaps) if m_swaps else 0,
+        "kv_stream_hit_pct": float(m_kvs[-1].group(1)) if m_kvs else None,
+        "kv_stream_lookups": int(m_kvs[-1].group(2)) if m_kvs else None,
+        "kv_stream_ram_mib": float(m_kvs[-1].group(3)) if m_kvs else None,
+        "kv_stream_overflow": bool(m_kvs[-1].group(4)) if m_kvs else False,
+        "ram_blob_reads": int(m_tiers[-1].group(2)) if m_tiers else None,
+        "file_blob_reads": int(m_tiers[-1].group(3)) if m_tiers else None,
+        "file_read_mb": float(m_tiers[-1].group(4)) if m_tiers else None,
     }
 
     if m_srv:
@@ -296,9 +313,13 @@ def run_self_test() -> None:
         "512 generated in 2840 ms (180.3 tok/s), drafts accepted 396 of 504\n"
         "[info] basalt serve: decode expert cache hit rate: 92.4%\n"
         "[info] basalt serve: adaptive swaps: 38 into the VRAM tier this request, 0 deferred (no free RAM place)\n"
+        "[info] basalt serve: expert tiers: GPU 18420 hits this request; since the start RAM 412 blobs, files 0 blobs 0.0 MB read\n"
+        "[info] basalt serve: KV streaming: 96.42% of 248000 block reads hit VRAM, 19.5 MiB read from RAM\n"
         "[server] s1 done  pp=229410/131020c 21.5s 4576.3t/s  tg=512 180.3t/s acc=79% dl=4.41 ttft=21.6s  end=length\n"
     )
     parsed = parse_log_metrics(fake_head, fake_new, prev_slots=7333)
+    assert parsed["kv_stream_hit_pct"] == 96.42 and parsed["kv_stream_ram_mib"] == 19.5
+    assert parsed["kv_stream_overflow"] is False and parsed["file_blob_reads"] == 0
     assert parsed["init_slots"] == 7333
     assert parsed["live_slots"] == 4910
     assert parsed["kv_backed_cells"] == 262144
@@ -342,6 +363,10 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42, help="Deterministic sampling & corpus seed (default: 42)")
     ap.add_argument("--timeout", type=int, default=1800, help="HTTP timeout in seconds per step (default: 1800)")
     ap.add_argument("--out-jsonl", type=str, required=False, default="", help="Append JSONL records to this path")
+    ap.add_argument("--followup-turn", action="store_true",
+                    help="After the deepest step, issue a short 2nd-turn follow-up on the same prefix to measure follow-up TTFT & KV streaming PCIe MiB delta")
+    ap.add_argument("--followup-max-tokens", type=int, default=192,
+                    help="Max completion tokens for --followup-turn (default: 192)")
     args = ap.parse_args()
 
     if args.self_test:
@@ -362,6 +387,9 @@ def main() -> int:
     session_init_slots: int | None = None
     session_init_gib: str = ""
     session_draft_head: str = ""
+    prev_kv_ram_mib: float = 0.0
+    prev_kv_lookups: int = 0
+    last_turn_ctx: tuple[int, str, str, list[tuple[int, int, str]]] | None = None
 
     for target_d in depths:
         prefix, needles = corpus.build_prefix_for_tokens(target_d)
@@ -497,8 +525,19 @@ def main() -> int:
                 f"comp_toks={comp_toks}, srv_end={eng.get('srv_end')!r}. Check {args.srv_log}"
             )
 
+        cur_kv_mib = eng.get("kv_stream_ram_mib")
+        cur_kv_look = eng.get("kv_stream_lookups")
+        delta_kv_mib = round(max(0.0, cur_kv_mib - prev_kv_ram_mib), 2) if cur_kv_mib is not None else None
+        delta_kv_look = max(0, cur_kv_look - prev_kv_lookups) if cur_kv_look is not None else None
+        if cur_kv_mib is not None:
+            prev_kv_ram_mib = cur_kv_mib
+        if cur_kv_look is not None:
+            prev_kv_lookups = cur_kv_look
+        last_turn_ctx = (target_d, prompt, combined_out, needles)
+
         wall_dec_s = (t_end - t_first) if (t_first and t_end > t_first) else max(t_end - t_start, 1e-6)
         rec = {
+            "kind": "depth",
             "phase": args.phase,
             "label": args.label,
             "mode": args.mode,
@@ -512,6 +551,8 @@ def main() -> int:
             "needles_total": 3,
             "needle_detail": {f"b{b:03d}": bool(h) for (b, _, _), h in zip(needles, needle_hits)},
             "mem_avail_gib": read_mem_avail_gib(),
+            "delta_kv_stream_ram_mib": delta_kv_mib,
+            "delta_kv_stream_lookups": delta_kv_look,
             **eng,
         }
         js = json.dumps(rec, ensure_ascii=False)
@@ -520,6 +561,132 @@ def main() -> int:
             Path(args.out_jsonl).parent.mkdir(parents=True, exist_ok=True)
             with open(args.out_jsonl, "a", encoding="utf-8") as outf:
                 outf.write(js + "\n")
+
+    if args.followup_turn and last_turn_ctx is not None:
+        target_d, base_prompt, base_reply, needles = last_turn_ctx
+        b0, _, c0 = needles[0]
+        b2, _, c2 = needles[2]
+        followup_user = (
+            f"Follow-up audit on the exact repository above: re-confirm `SENTINEL_TOKEN[{b0:03d}]` and "
+            f"`SENTINEL_TOKEN[{b2:03d}]` verbatim, and compute `(MODULE_BUDGET_NS[{b0:03d}] + "
+            f"MODULE_BUDGET_NS[{b2:03d}])` as a single integer."
+        )
+        eng_log_path = ""
+        srv_before = 0
+        eng_before = 0
+        if args.srv_log and os.path.exists(args.srv_log):
+            try:
+                with open(args.srv_log, "r", encoding="utf-8", errors="replace") as sf:
+                    stxt = sf.read()
+                    srv_before = len(stxt.encode("utf-8"))
+                    m_el = re.search(r"\[server\] engine log:\s*(\S+)", stxt)
+                    if m_el and os.path.exists(m_el.group(1)):
+                        eng_log_path = m_el.group(1)
+                        eng_before = os.path.getsize(eng_log_path)
+            except OSError:
+                pass
+        f_payload = json.dumps({
+            "model": model_id,
+            "messages": [
+                {"role": "user", "content": base_prompt},
+                {"role": "assistant", "content": base_reply},
+                {"role": "user", "content": followup_user},
+            ],
+            "temperature": args.temperature,
+            "top_p": 0.95,
+            "seed": args.seed,
+            "max_tokens": args.followup_max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": False},
+        }).encode("utf-8")
+        f_req = urllib.request.Request(
+            f"http://127.0.0.1:{args.port}/v1/chat/completions",
+            data=f_payload,
+            headers={"Content-Type": "application/json"},
+        )
+        t_start = time.perf_counter()
+        t_first = None
+        f_pieces: list[str] = []
+        f_usage: dict = {}
+        with urllib.request.urlopen(f_req, timeout=args.timeout) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data: "):
+                    continue
+                data_str = line[6:]
+                if data_str == "[DONE]":
+                    break
+                obj = json.loads(data_str)
+                if obj.get("usage"):
+                    f_usage = obj["usage"]
+                choices = obj.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    rc = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    cc = delta.get("content") or ""
+                    if (rc or cc) and t_first is None:
+                        t_first = time.perf_counter()
+                    if rc:
+                        f_pieces.append(rc)
+                    if cc:
+                        f_pieces.append(cc)
+        t_end = time.perf_counter()
+        time.sleep(0.5)
+        f_out = "".join(f_pieces)
+        expected_sum = str((1000 + b0 * 137) + (1000 + b2 * 137))
+        f_hits = [int(c0 in f_out), int(c2 in f_out), int(expected_sum in f_out.replace(",", ""))]
+        new_log = ""
+        full_head = ""
+        for lpath, off in ((eng_log_path, eng_before), (args.srv_log, srv_before)):
+            if not lpath or not os.path.exists(lpath):
+                continue
+            try:
+                with open(lpath, "rb") as lf:
+                    win_start = max(0, off - 524288)
+                    lf.seek(win_start)
+                    full_head += lf.read(max(0, off - win_start)).decode("utf-8", errors="replace") + "\n"
+                    lf.seek(off)
+                    new_log += lf.read().decode("utf-8", errors="replace") + "\n"
+            except OSError:
+                pass
+        f_eng = parse_log_metrics(
+            full_head, new_log, live_slots_tracker,
+            cached_init_slots=session_init_slots,
+            cached_init_gib=session_init_gib,
+            cached_draft_head=session_draft_head,
+        )
+        cur_kv_mib = f_eng.get("kv_stream_ram_mib")
+        cur_kv_look = f_eng.get("kv_stream_lookups")
+        delta_kv_mib = round(max(0.0, cur_kv_mib - prev_kv_ram_mib), 2) if cur_kv_mib is not None else None
+        delta_kv_look = max(0, cur_kv_look - prev_kv_lookups) if cur_kv_look is not None else None
+        comp_toks = f_usage.get("completion_tokens") or f_eng.get("gen_tokens") or 0
+        prompt_toks = f_usage.get("prompt_tokens") or f_eng.get("prompt_tokens") or target_d
+        wall_dec_s = (t_end - t_first) if (t_first and t_end > t_first) else max(t_end - t_start, 1e-6)
+        f_rec = {
+            "kind": "followup",
+            "phase": args.phase,
+            "label": args.label,
+            "mode": args.mode,
+            "model_id": model_id,
+            "target_depth": target_d,
+            "actual_prompt_tokens": prompt_toks,
+            "temperature": args.temperature,
+            "ttft_s": round((t_first - t_start) if t_first else (t_end - t_start), 2),
+            "wall_tps": round(comp_toks / wall_dec_s, 1) if comp_toks > 0 else 0.0,
+            "needles_hit": sum(f_hits),
+            "needles_total": 3,
+            "needle_detail": {f"b{b0:03d}": bool(f_hits[0]), f"b{b2:03d}": bool(f_hits[1]), "budget_sum": bool(f_hits[2])},
+            "mem_avail_gib": read_mem_avail_gib(),
+            "delta_kv_stream_ram_mib": delta_kv_mib,
+            "delta_kv_stream_lookups": delta_kv_look,
+            **f_eng,
+        }
+        f_js = json.dumps(f_rec, ensure_ascii=False)
+        print(f_js, flush=True)
+        if args.out_jsonl:
+            with open(args.out_jsonl, "a", encoding="utf-8") as outf:
+                outf.write(f_js + "\n")
 
     return 0
 
