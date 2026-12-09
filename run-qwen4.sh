@@ -9,7 +9,7 @@ PY="$BASALT_DIR/.venv/bin/python"
 
 usage() {
   cat <<'EOF'
-Usage: ./run-qwen4.sh [--build <v15|v14|v13|v12|bin>] [MODE] [extra basalt serve args...]
+Usage: ./run-qwen4.sh [--build <v16|v15|v14|v13|bin>] [MODE] [extra basalt serve args...]
 
 Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs, all defaulting to
 `--ple-io direct` + `--ple-row-cache 4194304` [~544 MiB] + shared Q8_0 Engram table):
@@ -31,7 +31,8 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs, 
      gsq-512k                 512K unrotated nvfp4 KV + fp32 QSA indexer (-0.61% 14K PPL, saves 1,210 MiB vs k8v4) + DFlash2 (qwen4-gsq-512k.json)
      gsq-dual | gsq-hermes    2 concurrent slots up to 256K int8 KV + Direct Q8_0 PLE (qwen4-gsq-dual.json)
 
-  5. Zero-file CLI diagnostic overlays:
+  5. Zero-file CLI diagnostic & dual-slot NVFP4 overlays:
+     iq4-dual-nvfp4 | q5-dual-nvfp4 | gsq-dual-nvfp4 2-slot 256K + `--kv nvfp4 --qsa-idx fp32` (saves 1,205 MiB KV VRAM + shared solo graphs)
      iq4-nvfp4 | q5-nvfp4 | gsq-nvfp4               256K + `--kv nvfp4 --qsa-idx fp32` (1,755 MiB @ 256K, near-zero PPL delta)
      iq4-nvfp4-fp8 | q5-nvfp4-fp8 | gsq-nvfp4-fp8   256K + `--kv nvfp4 --qsa-idx fp8` (1,530 MiB @ 256K, max VRAM slot density)
      iq4-512k-fp8 | q5-512k-fp8 | gsq-512k-fp8      512K + `--kv nvfp4 --qsa-idx fp8` (3,060 MiB @ 512K, saves extra 450 MiB)
@@ -43,7 +44,7 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (9 JSON configs, 
      iq4-nomtp | q5-nomtp | gsq-nomtp 256K + `--spec 0 --suffix-draft 0` (pure AR baseline)
 
 Wrapper flags:
-  --build <v15|v14|v13|bin>     Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
+  --build <v16|v15|v14|bin>     Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
 
 Common CLI override flags (passed directly to `basalt serve`, overriding JSON values):
   --port 8081                   Bind alternate port
@@ -61,13 +62,15 @@ Common CLI override flags (passed directly to `basalt serve`, overriding JSON va
   --debug                       Verbose request and raw output logging
 
 Environment variables:
-  BASALT_BUILD=v15              Same as --build v15
+  BASALT_BUILD=v16              Same as --build v16
   PORT=8081                     Shortcut for --port 8081
   HOST=127.0.0.1                Shortcut for --host 127.0.0.1
   BASALT_MODEL=/path/to.basalt  Run the chosen preset with a different .basalt trunk file
   BASALT_PLE_MODEL=/path|self   Override `ple-model` (`self` removes `ple-model` to use trunk's built-in table)
   BASALT_NVFP4_ROT=0|1          Opt-in Hadamard rotation on `--kv nvfp4` (`1` = rotated A/B, default `0` = unrotated)
   BASALT_QSA_IDX_FP8=0|1        Override `--qsa-idx auto` pooled-key storage (`1` = FP8 E4M3, `0` = FP32)
+  BASALT_HC_FUSED=0|1           Toggle sm_89 `hc_fused_a3b` Hyper-Connections fusion (`1` = default on, `0` = legacy 3-kernel)
+  BASALT_HC_FFN=0|1             Toggle Half-1 FFN `hc_fused_a3b` IEEE `q8_1` (`1` = default on with 40-layer `dec_moe_glue`)
   LOG_FILE=/path/to.log         Tee stdout/stderr to a log file
 
 Examples:
@@ -116,6 +119,8 @@ resolve_bin_dir() {
   br="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
   if [[ "$br" =~ ^iter/(v[0-9A-Za-z._-]+)$ ]] && [[ -x "$BASALT_DIR/build-${BASH_REMATCH[1]}/basalt" ]]; then
     echo "$BASALT_DIR/build-${BASH_REMATCH[1]}"
+  elif [[ -x "$BASALT_DIR/build-v16/basalt" ]]; then
+    echo "$BASALT_DIR/build-v16"
   elif [[ -x "$BASALT_DIR/build-v15/basalt" ]]; then
     echo "$BASALT_DIR/build-v15"
   elif [[ -x "$BASALT_DIR/build-v14/basalt" ]]; then
@@ -133,7 +138,7 @@ BIN_DIR="$(resolve_bin_dir "$BUILD_SEL")"
 BIN="$BIN_DIR/basalt"
 if [[ ! -x "$BIN" ]]; then
   echo "ERROR: Engine binary not found or not executable: $BIN" >&2
-  echo "       Run './build-basalt.sh ${BUILD_SEL:-v15}' first or check './build-basalt.sh --list'." >&2
+  echo "       Run './build-basalt.sh ${BUILD_SEL:-v16}' first or check './build-basalt.sh --list'." >&2
   exit 1
 fi
 
@@ -170,6 +175,10 @@ case "$MODE" in
     ;;
   iq4-dual|hermes|dual)
     CFG="$CFG_DIR/qwen4-iq4-dual.json"
+    ;;
+  iq4-dual-nvfp4|hermes-nvfp4|dual-nvfp4)
+    CFG="$CFG_DIR/qwen4-iq4-dual.json"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32)
     ;;
   iq4-lowram|iq4-direct)
     CFG="$CFG_DIR/qwen4-iq4-256k.json"
@@ -228,6 +237,10 @@ case "$MODE" in
   q5-dual|q5-hermes)
     CFG="$CFG_DIR/qwen4-q5-dual.json"
     ;;
+  q5-dual-nvfp4|q5-hermes-nvfp4)
+    CFG="$CFG_DIR/qwen4-q5-dual.json"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32)
+    ;;
   q5-mtp)
     CFG="$CFG_DIR/qwen4-q5-256k.json"
     MODE_OVERRIDES+=(--drafter mtp)
@@ -272,6 +285,10 @@ case "$MODE" in
     ;;
   gsq-dual|gsq-hermes|iq3-dual)
     CFG="$CFG_DIR/qwen4-gsq-dual.json"
+    ;;
+  gsq-dual-nvfp4|gsq-hermes-nvfp4|iq3-dual-nvfp4)
+    CFG="$CFG_DIR/qwen4-gsq-dual.json"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32)
     ;;
   gsq-mtp)
     CFG="$CFG_DIR/qwen4-gsq-256k.json"

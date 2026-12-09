@@ -41,10 +41,10 @@ Four orthogonal capability defense stages:
 Usage:
   chmod +x tests/test-capability-guard.py
   ./tests/test-capability-guard.py --self-test
-  ./tests/test-capability-guard.py --build v15 --tier gsq
-  ./tests/test-capability-guard.py --build v15 --tier gsq --quick
+  ./tests/test-capability-guard.py --build v16 --tier gsq
+  ./tests/test-capability-guard.py --build v16 --tier gsq --quick
   # Historical backtracking against pristine upstream 620095845f86 on an embedded-PLE IQ4 pack:
-  ./tests/test-capability-guard.py --build v15 --tier iq4 \
+  ./tests/test-capability-guard.py --build v16 --tier iq4 \
     --ref-engine Basalt-Ada/build-v0-upstream/basalt \
     --ref-model /mnt/storage/doot/models/basalt/tmp_iq4_embedded_q8ple.basalt \
     --ref-embedded-ple --skip-stage3 --skip-stage4
@@ -1372,7 +1372,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Standalone capability & historical backtracking guard suite for Basalt-Ada.")
     ap.add_argument("--self-test", action="store_true", help="Run offline math, NaN-injection & gate unit tests and exit.")
     ap.add_argument("--root", default="", help="Path to basalt-ada workspace root (auto-detected by default).")
-    ap.add_argument("--build", default="v15", help="Candidate Basalt-Ada build selector or binary path (default: v15).")
+    ap.add_argument("--build", default="v16", help="Candidate Basalt-Ada build selector or binary path (default: v16).")
     ap.add_argument("--tier", choices=("gsq", "iq4", "q5"), default="gsq", help="Model tier to audit (default: gsq).")
     ap.add_argument("--ref-engine", default="", help="Optional historical/upstream engine binary or build selector (e.g. v0-upstream, v12, v14).")
     ap.add_argument("--ref-model", default="", help="Optional embedded-PLE .basalt path for historical --ref-engine builds pre-patch/0016.")
