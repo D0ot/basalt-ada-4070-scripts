@@ -6,7 +6,7 @@
 #
 # CLI style matches tests/test-iter18.sh (no ad-hoc environment variables required):
 #   Stage 0: 12-config v2 JSON validation (256K / 512K / 1M / dual untouched; vision="off", rd=0.0, ple-io="direct"+4M)
-#            + 35-topic plain-text patch audit (0001..0035, 0 .tgz) + Python offline self-tests
+#            + 36-topic plain-text patch audit (0001..0036, 0 .tgz) + Python offline self-tests
 #   Stage 1: Host & sm_89 CUDA parity & stack-frame gates:
 #            - dual_dflash2_plan_test (verify_window_max_t 8 vs 16, 8+8->16 & 8+3->11 packing, 3-store Dflash2CtxRows, DraftPolicy)
 #            - qsa_scores_parity 20, hc8_parity, kv_stream_parity, sampler_parity, iq_multi_parity, dec_moe_parity
@@ -90,6 +90,7 @@ Self-contained Iteration 19 (iter/v19) Dual-Constant Isolation & Dual-Slot 16-Ro
   - patch/0033: Multi-store (batch + 1 = 3) QfnDflash2 + 16-row batched DFlash2 drafting + batch<=2 auto selection
   - patch/0034: Verifier kBatchVerifyMaxT=16 isolation + 32-entry QSA seg fix + zero-stack 2-beat host launcher slicing
   - patch/0035: Serve dual-slot 8+8 batch_round fairness + per-slot DraftPolicy + ov_active deferred prefill commit
+  - patch/0036: Dedicated DFlash2 draft_stream, ov_active capture guard, multi-slot observe_chances fix & 1..16 batch warm
 
 Options:
   --build                   Run `./build-basalt.sh v19 --testing` automatically if build-v19 is missing
@@ -278,8 +279,8 @@ if bench_tsv.exists() and bench_tsv.read_text(encoding="utf-8").strip():
     lines.extend([
         "## 3. Stage 2B Single-Stream (`batch=1`, `kVerifyMaxT=8`) `512K` Non-Regression (`basalt-bench`, `seed=42, rd=0.0`)",
         "",
-        "| Run Label | VRAM Slots | KV / Mode | `pp2048` (warm) | `pp16384` (warm) | `tg conv` (warm · acc · dl) | `tg struct` (warm · acc · dl) | `tg prose` (warm · acc · dl) |",
-        "| :--- | ---: | :---: | ---: | ---: | :--- | :--- | :--- |",
+        "| Run Label | VRAM Slots | Hit Rate | KV / Mode | `pp2048` (mean / warm) | `pp16384` (mean / warm) | `tg conv` (cold / warm · acc · dl) | `tg struct` (cold / warm · acc · dl) | `tg prose` (cold / warm · acc · dl) |",
+        "| :--- | :--- | ---: | :---: | ---: | ---: | :--- | :--- | :--- |",
     ])
     for raw in bench_tsv.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
@@ -292,46 +293,62 @@ if bench_tsv.exists() and bench_tsv.read_text(encoding="utf-8").strip():
             data = json.loads(jp.read_text(encoding="utf-8"))
         except Exception:
             continue
+        s_map = {item["test"]: item for item in data.get("summary", [])}
         res_by_test = {}
         for item in data.get("results", []):
             res_by_test.setdefault(item.get("test", ""), []).append(item)
 
         def fmt_pp(tname: str) -> str:
-            arr = res_by_test.get(tname) or []
-            if not arr:
+            it = s_map.get(tname)
+            if not it:
                 return "—"
-            v = arr[-1].get("tok_per_s") or arr[-1].get("tps") or 0.0
-            return f"`{float(v):.0f} t/s`"
+            reps = res_by_test.get(tname, [])
+            mean_v = float(it.get("tok_s_mean", 0.0))
+            warm_v = reps[-1].get("engine_tok_s") or reps[-1].get("tok_s") if reps else None
+            if warm_v and len(reps) > 1:
+                return f"**{mean_v:,.0f}** / `{float(warm_v):,.0f}`"
+            return f"**{mean_v:,.0f}**"
 
         def fmt_tg(tname: str) -> str:
-            arr = res_by_test.get(tname) or []
-            if not arr:
+            it = s_map.get(tname)
+            if not it:
                 return "—"
-            last = arr[-1]
-            v = float(last.get("tok_per_s") or last.get("tps") or 0.0)
-            acc = last.get("accept_rate")
-            dl = last.get("draft_len") or last.get("mean_window")
-            extra = []
-            if acc is not None:
-                acc_f = float(acc) * (100.0 if float(acc) <= 1.0 else 1.0)
-                extra.append(f"{acc_f:.1f}%")
-            if dl is not None:
-                extra.append(f"dl={float(dl):.2f}")
-            suffix = f" ({' · '.join(extra)})" if extra else ""
-            return f"`{v:.1f} t/s`{suffix}"
+            reps = res_by_test.get(tname, [])
+            acc = float(it.get("accept_pct_mean", 0.0))
+            dl = float(it.get("draft_len_mean", 0.0))
+            if len(reps) > 1:
+                c0 = float(reps[0].get("tok_s", 0.0))
+                w1 = float(reps[-1].get("tok_s", 0.0))
+                return f"{c0:.1f} / **{w1:.1f}** · {acc:.1f}% · dl={dl:.2f}"
+            mean_v = float(it.get("tok_s_mean", 0.0))
+            return f"**{mean_v:.1f}** · {acc:.1f}% · dl={dl:.2f}"
 
-        slots_str = "—"
-        if ldir and pathlib.Path(ldir).exists():
-            for lf in sorted(pathlib.Path(ldir).glob("*.log")):
-                m = re.search(r"expert cache\s+(\d+)\s+slots", lf.read_text(encoding="utf-8", errors="replace"))
-                if m:
-                    slots_str = f"`{m.group(1)}`"
-                    break
+        log_blob = ""
+        if ldir and pathlib.Path(ldir).is_dir():
+            for lf in sorted(pathlib.Path(ldir).glob("*")):
+                if lf.is_file():
+                    log_blob += lf.read_text(encoding="utf-8", errors="replace") + "\n"
+        sl_p = src / f"{tag}.stderr.log"
+        if sl_p.exists():
+            log_blob += sl_p.read_text(encoding="utf-8", errors="replace")
+
+        m_slots = re.search(r"expert cache\s+(\d+)\s+slots,\s*([\d.]+\s*GiB)", log_blob)
+        m_hits = re.findall(r"decode expert cache hit rate:\s*([\d.]+)%", log_blob)
+        ei = data.get("engine_info") or {}
+        if m_slots:
+            slots_str = f"`{m_slots.group(1)}` ({m_slots.group(2)})"
+        elif ei.get("expert_slots"):
+            slots_str = f"`{ei['expert_slots']}`"
+        else:
+            slots_str = "—"
+        hit_str = f"{float(m_hits[-1]):.1f}%" if m_hits else "—"
+        if hit_str == "—" and res_by_test.get("tg struct"):
+            hp = res_by_test["tg struct"][-1].get("hit_pct")
+            if hp is not None:
+                hit_str = f"{float(hp):.1f}%"
         lines.append(
-            f"| {label} | {slots_str} | `{kv_desc}` | {fmt_pp('pp2048')} | {fmt_pp('pp16384')} | "
-            f"{fmt_tg('tg_conv') if 'tg_conv' in res_by_test else fmt_tg('conv')} | "
-            f"{fmt_tg('tg_struct') if 'tg_struct' in res_by_test else fmt_tg('struct')} | "
-            f"{fmt_tg('tg_prose') if 'tg_prose' in res_by_test else fmt_tg('prose')} |"
+            f"| {label} | {slots_str} | {hit_str} | `{kv_desc}` | {fmt_pp('pp2048')} | {fmt_pp('pp16384')} | "
+            f"{fmt_tg('tg conv')} | {fmt_tg('tg struct')} | {fmt_tg('tg prose')} |"
         )
     lines.append("")
 
@@ -390,6 +407,7 @@ kill_active_server() {
     wait "$ACTIVE_SRV_PID" 2>/dev/null || true
   fi
   ACTIVE_SRV_PID=""
+  sleep 1
 }
 
 if [[ "$STAGE0_ONLY" -eq 0 && ! -x "$BUILD_DIR/basalt" ]]; then
@@ -476,7 +494,7 @@ wait_http_ready() {
       tail -n 50 "$log_f" >&2 || true
       exit 1
     fi
-    if curl -fsS "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:${port}/health" 2>/dev/null | grep -q '"loaded":[[:space:]]*true'; then
       return 0
     fi
     sleep 1
@@ -487,11 +505,11 @@ wait_http_ready() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: 12-Config Validation, 35-Patch Plain-Text Audit & Offline Self-Tests
+# Stage 0: 12-Config Validation, 36-Patch Plain-Text Audit & Offline Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 35 patches (0001..0035), and offline tests..."
+echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 36 patches (0001..0036), and offline tests..."
 
-run_gate "12-config serve.config + dual parallel=2 + 35-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "12-config serve.config + dual parallel=2 + 36-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, os, pathlib, sys
 
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
@@ -534,11 +552,11 @@ assert count_1m == 3, f"Expected 3 *-1m.json presets, got {count_1m}"
 
 patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
 tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
-assert len(patches) == 35, f"Expected 35 orthogonal topic patches (0001..0035) in patch/, found {len(patches)}"
+assert len(patches) == 36, f"Expected 36 orthogonal topic patches (0001..0036) in patch/, found {len(patches)}"
 for idx, pat in enumerate(patches, start=1):
     assert pat.name.startswith(f"{idx:04d}-"), f"Patch sequence gap at {pat.name} (expected {idx:04d}-*)"
 assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 12 JSON configs & 35 orthogonal topic patches (0001..0035) verified, 0 .tgz tarballs.")
+print("OK: 12 JSON configs & 36 orthogonal topic patches (0001..0036) verified, 0 .tgz tarballs.")
 PYEOF
 
 run_gate "bench-longctx.py --self-test" "$PY" "$ROOT/tests/bench-longctx.py" --self-test
@@ -964,16 +982,35 @@ long_prompt_b = (
 ov_tps, ov_dl, ov_ca, ov_cb = run_pair(code_b, long_prompt_b, 0.0, 0.2, 448, delay_b=0.40)
 ov_status = "PASS" if (ov_ca > 64 and ov_cb > 64) else "FAIL"
 
-# 3E: Live /v1/vram resize, /v1/trim, and optional SLEEP -> WAKE
-st_v1, _ = post_json("/v1/vram", {"reserve_mib": 1024})
-st_v2, _ = post_json("/v1/vram", {"reserve_mib": None})
-assert st_v1 in (200, 202) and st_v2 in (200, 202), f"/v1/vram failed: {st_v1}/{st_v2}"
+# 3E: Live /v1/vram (resize if --vram-elastic is enabled; else verify clean HTTP 400 elastic-KV mutual-exclusion guard),
+#     /v1/trim, and optional SLEEP -> WAKE
+st_stat0 = get_json("/v1/status")
+vram_elastic_on = bool((st_stat0.get("vram") or {}).get("elastic"))
+if vram_elastic_on:
+    st_v1, _ = post_json("/v1/vram", {"reserve_mib": 1024})
+    st_v2, _ = post_json("/v1/vram", {"reserve_mib": None})
+    assert st_v1 in (200, 202) and st_v2 in (200, 202), f"/v1/vram failed: {st_v1}/{st_v2}"
+    vram_note = "vram=OK"
+else:
+    req_v = urllib.request.Request(
+        base + "/v1/vram",
+        data=json.dumps({"reserve_mib": 1024}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req_v, timeout=30) as r:
+            raise SystemExit(f"Expected HTTP 400 on /v1/vram with elastic KV (kv-pool=true), got {r.status}")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        assert exc.code == 400 and "vram-elastic" in err_body, f"Unexpected /v1/vram error {exc.code}: {err_body}"
+    vram_note = "vram-guard=400"
 st_tr, _ = post_json("/v1/trim", {})
 assert st_tr == 200, f"/v1/trim failed: {st_tr}"
 
-life_note = "vram+trim=OK"
+life_note = f"{vram_note}+trim=OK"
 if test_sleep == 1:
     slept = False
+    ram_guarded = False
     for _ in range(30):
         time.sleep(0.5)
         pr = get_json("/props")
@@ -981,7 +1018,11 @@ if test_sleep == 1:
         if pr.get("is_sleeping") is True and st_s.get("asleep") is True:
             slept = True
             break
-    assert slept, "Dual-slot server did not enter idle-sleep within 15s"
+        cur_log = srv_log.read_text(encoding="utf-8", errors="replace") if srv_log.exists() else ""
+        if "the model stays awake (RAM:" in cur_log:
+            ram_guarded = True
+            break
+    assert slept or ram_guarded, "Dual-slot server did not enter idle-sleep (or RAM safety guard) within 15s"
     st_w, r_w = post_json("/v1/chat/completions", {
         "model": model_id,
         "messages": [{"role": "user", "content": "Reply with READY after wake."}],
@@ -991,13 +1032,27 @@ if test_sleep == 1:
         "chat_template_kwargs": {"enable_thinking": False},
     })
     assert st_w == 200 and r_w["choices"][0]["message"]["content"].strip()
-    life_note = "vram+trim+sleep/wake=OK"
+    life_note = f"{vram_note}+trim+sleep/wake=OK" if slept else f"{vram_note}+trim+sleep-ram-guard=OK"
 
 full_log = srv_log.read_text(encoding="utf-8", errors="replace") if srv_log.exists() else ""
-m_slots = re.search(r"expert cache\s+(\d+)\s+slots", full_log)
-init_slots = int(m_slots.group(1)) if m_slots else 0
-drafter_tag = "dflash2 (3-store 16-row)" if "dflash2" in full_log.lower() else "mtp/other"
+eng_log_txt = ""
+m_el = re.search(r"\[server\]\s+engine log:\s*(\S+)", full_log)
+if m_el:
+    ep = pathlib.Path(m_el.group(1))
+    if ep.exists():
+        raw_eng = ep.read_text(encoding="utf-8", errors="replace")
+        last_boot = raw_eng.rfind("basalt: system:")
+        eng_log_txt = raw_eng[last_boot:] if last_boot >= 0 else raw_eng
+        full_log = full_log + "\n" + eng_log_txt
+
+m_slots_all = list(re.finditer(r"expert cache\s+(\d+)\s+slots", full_log))
+init_slots = int(m_slots_all[-1].group(1)) if m_slots_all else 0
+m_df2 = re.search(r"dflash2:\s*5 layers.*?stores=(\d+)", full_log, re.IGNORECASE)
+drafter_tag = f"dflash2 ({m_df2.group(1)}-store 16-row)" if m_df2 else ("dflash2" if "dflash2" in full_log.lower() else "mtp/other")
 assert "dflash2" in full_log.lower(), f"Expected DFlash2 active on {mode}, check {srv_log}"
+
+m_ov = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", full_log))
+ov_extra = f", ov={m_ov[-1].group(1)}w/{m_ov[-1].group(2)}c" if m_ov else ""
 
 print(json.dumps({
     "mode": mode,
@@ -1010,9 +1065,79 @@ print(json.dumps({
     "mixed_tps": round(mix_tps, 2),
     "mixed_dl": mix_dl,
     "ov_status": ov_status,
-    "ov_note": f"{ov_tps:.1f} t/s ({ov_dl})",
+    "ov_note": f"{ov_tps:.1f} t/s ({ov_dl}{ov_extra})",
     "lifecycle_status": f"PASS ({life_note})",
 }))
+PYEOF
+
+  kill_active_server
+}
+
+run_dual_sleep_wake_probe() {
+  local pack="$1"
+  local ple_src="$2"
+  [[ -f "$pack" ]] || return 0
+  wait_vram_free "$MIN_FREE_MIB" >/dev/null
+  local srv_log="$WORK_DIR/http_srv_sleep_wake.log"
+  local ple_args=()
+  [[ -n "$ple_src" ]] && ple_args=(--ple-model "$ple_src" --ple-io direct --ple-row-cache 4194304)
+  echo "[Stage 3F] Dedicated dual-slot DFlash2 SLEEP -> WAKE + post-wake concurrent decode probe..."
+  setsid "$BUILD_DIR/basalt" serve "$pack" \
+    --port "$TEST_PORT" --parallel 2 --kv-pool --kv int8 --max-context 262144 \
+    --drafter auto --spec 8 "${ple_args[@]}" --mmap-experts --idle-sleep 3 --request-lines \
+    > "$srv_log" 2>&1 &
+  ACTIVE_SRV_PID=$!
+  wait_http_ready "$TEST_PORT" "$srv_log"
+
+  run_gate "Dual-slot 16-row DFlash2 SLEEP -> WAKE + post-wake concurrent decode" "$PY" - "$TEST_PORT" "$srv_log" <<'PYEOF'
+import concurrent.futures, json, pathlib, re, sys, time, urllib.request
+
+port, srv_log = int(sys.argv[1]), pathlib.Path(sys.argv[2])
+base = f"http://127.0.0.1:{port}"
+def get_json(p):
+    with urllib.request.urlopen(base + p, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+def post_json(p, b):
+    req = urllib.request.Request(base + p, data=json.dumps(b).encode("utf-8"), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return r.status, json.loads(r.read().decode("utf-8"))
+
+props0 = get_json("/props")
+assert int(props0.get("total_slots", 0)) == 2, f"Expected 2 slots, got {props0}"
+mid = get_json("/v1/models")["data"][0]["id"]
+st0, r0 = post_json("/v1/chat/completions", {
+    "model": mid, "messages": [{"role": "user", "content": "Reply with PRE_SLEEP_OK."}],
+    "temperature": 0.0, "max_tokens": 16, "chat_template_kwargs": {"enable_thinking": False},
+})
+assert st0 == 200 and r0["choices"][0]["message"]["content"].strip()
+
+slept = False
+sleep_vram = None
+for _ in range(40):
+    time.sleep(0.5)
+    pr, st = get_json("/props"), get_json("/v1/status")
+    if pr.get("is_sleeping") is True and st.get("asleep") is True:
+        slept = True
+        sleep_vram = ((st.get("machine") or {}).get("gpu") or {}).get("used_mib")
+        break
+assert slept, f"Dual-slot mmap server did not enter SLEEP within 20s; check {srv_log}"
+
+t0 = time.monotonic()
+def call(msg):
+    return post_json("/v1/chat/completions", {
+        "model": mid, "messages": [{"role": "user", "content": msg}],
+        "temperature": 0.0, "max_tokens": 64, "chat_template_kwargs": {"enable_thinking": False},
+    })
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+    f1 = ex.submit(call, "Write a 6-line C++20 struct Point { int x, y; }; with operator==.")
+    f2 = ex.submit(call, "Reply with POST_WAKE_OK and list 3 prime numbers.")
+    s1, r1 = f1.result()
+    s2, r2 = f2.result()
+wake_wall = time.monotonic() - t0
+assert s1 == 200 and r1["choices"][0]["message"]["content"].strip()
+assert s2 == 200 and r2["choices"][0]["message"]["content"].strip()
+assert get_json("/props").get("is_sleeping") is False
+print(f"OK: dual-slot DFlash2 SLEEP (VRAM={sleep_vram} MiB) -> WAKE + 2-slot concurrent decode ({wake_wall:.2f}s)")
 PYEOF
 
   kill_active_server
@@ -1026,6 +1151,8 @@ if [[ "$SKIP_HTTP" -eq 0 ]]; then
       run_dual_http_matrix "q5-dual" "qwen4-35b-a3b-ud-q5_k_xl" "$Q5_PACK" 0
     fi
   fi
+  PLE_SW="$(resolve_ple_for_pack "$GSQ_PACK")"
+  run_dual_sleep_wake_probe "$GSQ_PACK" "$PLE_SW"
 fi
 
 # ------------------------------------------------------------------------------

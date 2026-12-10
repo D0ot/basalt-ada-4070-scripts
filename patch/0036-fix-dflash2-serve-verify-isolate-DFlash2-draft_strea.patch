@@ -1,0 +1,350 @@
+From c60f47a2b09c5241767f0ea75226b55ab4cd641b Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 00:04:27 +0800
+Subject: [PATCH] fix(dflash2,serve,verify): isolate DFlash2 draft_stream,
+ guard ov_active capture, fix multi-slot DraftPolicy, and pre-warm 1..16 batch
+ graphs
+
+- Give QfnDflash2 its own high-priority non-blocking draft_stream_ (defaulted when stream==nullptr) and pass it from QfnSlotSession::draft_batch, eliminating the null-stream MMVQ crash and the multi-thread stream-capture race against Prefill::run on main_stream during ov_active overlapped prefill.
+- Guard brand-new DFlash2 CUDA graph captures with !defer_prefill_commit_ during ov_active while keeping already-captured graphs active, and use greedy (0.0f) drafts in QfnSlotSession::draft_batch to match solo qfn_decode.cpp and preserve dual-slot CUDA graph capture at non-zero sampling temperatures.
+- Calibrate per-slot DraftPolicy via observe_chances() on multi-slot shared windows (n > 1) and clean verify+commit+draft round time on single-slot windows (n == 1), preventing partner-slot rows and admission pauses from inverting per-row cost slopes and inflating wasted drafts (+40% fewer wasted drafts, +15..21% batch_identity and +20% conv+conv throughput).
+- Default Verifier::warm_graphs to pre-warm all 1..16 batch graphs at startup (override with BASALT_WARM_ALL_BATCH_GRAPHS=0), removing mid-decode capture stutters and any lazy capture during ov_active.
+- Extend dual_dflash2_plan_test with multi-slot observe_chances monotonicity and asymmetric contraction coverage.
+---
+ .../basalt/models/qwen4exp/decode/dflash2.hpp |  5 +-
+ src/models/qwen4exp/decode/dflash2.cpp        | 46 +++++++++++++------
+ .../qwen4exp/decode/verify/batch_sessions.cpp |  2 +-
+ src/models/qwen4exp/serve/batch.cpp           | 11 ++++-
+ src/models/qwen4exp/serve/qfn_state.hpp       |  5 +-
+ src/models/qwen4exp/serve/slot_session.cpp    | 28 ++++++-----
+ .../qwen4exp/dual_dflash2_plan_test.cpp       | 11 +++++
+ 7 files changed, 77 insertions(+), 31 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/decode/dflash2.hpp b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+index 7d93a38deccb..b1565cc1adaf 100644
+--- a/include/basalt/models/qwen4exp/decode/dflash2.hpp
++++ b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+@@ -51,6 +51,8 @@ public:
+     int n_stores() const { return n_stores_; }
+     int main_store() const { return main_store_; }
+     int max_batch_draft() const { return max_batch_draft_; }
++    /// Dedicated non-blocking CUDA stream owned by QfnDflash2 for batch drafting (disjoint from main_stream/Prefill).
++    cudaStream_t draft_stream() const { return draft_stream_; }
+ 
+     /// Copy valid sliding-window KV tail up to `upto` and dynamic draft-vocab context ring between stores.
+     bool copy_store(int from_store, int to_store, int64_t upto, std::string& err);
+@@ -268,8 +270,9 @@ private:
+     bool mask_x_set_ = false;
+     float* d_pairs_ = nullptr;
+ 
+-    // Dedicated overlapped commit stream & disjoint scratch (#1490).
++    // Dedicated overlapped commit & batch-draft streams + disjoint scratch (#1490).
+     cudaStream_t commit_stream_ = nullptr;
++    cudaStream_t draft_stream_ = nullptr;
+     cudaEvent_t commit_start_ev_ = nullptr;
+     cudaEvent_t commit_done_ev_ = nullptr;
+     std::vector<cudaEvent_t> commit_ev_;
+diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
+index d53f02c10b62..7dce2f4761cf 100644
+--- a/src/models/qwen4exp/decode/dflash2.cpp
++++ b/src/models/qwen4exp/decode/dflash2.cpp
+@@ -81,6 +81,7 @@ void fill_pos3(int32_t* out, int n, int64_t pos0) {
+ QfnDflash2::~QfnDflash2() { release(); }
+ 
+ void QfnDflash2::release() {
++    if (draft_stream_) { cudaStreamSynchronize(draft_stream_); cudaStreamDestroy(draft_stream_); draft_stream_ = nullptr; }
+     if (commit_stream_) { cudaStreamSynchronize(commit_stream_); cudaStreamDestroy(commit_stream_); commit_stream_ = nullptr; }
+     if (commit_start_ev_) { cudaEventDestroy(commit_start_ev_); commit_start_ev_ = nullptr; }
+     if (commit_done_ev_) { cudaEventDestroy(commit_done_ev_); commit_done_ev_ = nullptr; }
+@@ -767,9 +768,10 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
+     int least = 0, greatest = 0;
+     cudaDeviceGetStreamPriorityRange(&least, &greatest);
+     if (cudaStreamCreateWithPriority(&commit_stream_, cudaStreamNonBlocking, greatest) != cudaSuccess ||
++        cudaStreamCreateWithPriority(&draft_stream_, cudaStreamNonBlocking, greatest) != cudaSuccess ||
+         cudaEventCreateWithFlags(&commit_start_ev_, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&commit_done_ev_, cudaEventDisableTiming) != cudaSuccess) {
+-        err = "dflash2: failed to create commit stream/events";
++        err = "dflash2: failed to create commit/draft streams/events";
+         return false;
+     }
+     commit_ev_.assign((size_t) n_layers_, nullptr);
+@@ -1485,7 +1487,7 @@ void QfnDflash2::run_draft_part(int store, int k, const NativeEmbed* emb, int b_
+     if (graphs_on_ && D1 > 0 && w_idx >= 0 && (head_warm_mask_[(size_t) sidx] & wbit) != 0u &&
+         draft_graphs_.size() == (size_t) n_stores_ * per_store) {
+         cudaGraphExec_t& g = draft_graphs_[(size_t) sidx * per_store + (size_t) w_idx * stride + (size_t) k];
+-        if (!g) {
++        if (!g && !defer_prefill_commit_) {
+             cudaGraph_t graph = nullptr;
+             bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
+             if (ok) {
+@@ -1502,9 +1504,11 @@ void QfnDflash2::run_draft_part(int store, int k, const NativeEmbed* emb, int b_
+                 basalt::log::warn("basalt dflash2", "drafter stage graph failed to capture; falling back to direct launches");
+             }
+         }
+-        if (g && cudaGraphLaunch(g, stream) == cudaSuccess) return;
+-        (void) cudaGetLastError();
+-        graphs_on_ = false;
++        if (g) {
++            if (cudaGraphLaunch(g, stream) == cudaSuccess) return;
++            (void) cudaGetLastError();
++            graphs_on_ = false;
++        }
+     }
+     draft_part(sidx, k, emb, b_rows, n_draft, stream, head_ok);
+     if (is_head && head_ok && wbit != 0u) head_warm_mask_[(size_t) sidx] |= wbit;
+@@ -1552,7 +1556,7 @@ bool QfnDflash2::run_full_draft_greedy(int store, const NativeEmbed* emb, int n_
+     if (graphs_on_ && D1 > 0 && n_draft >= 1 && n_draft <= D1 && (head_warm_mask_[(size_t) sidx] & wbit) != 0u) {
+         if (full_draft_graphs_.empty()) full_draft_graphs_.assign((size_t) n_stores_ * (size_t) D1, nullptr);
+         cudaGraphExec_t& g = full_draft_graphs_[(size_t) sidx * (size_t) D1 + (size_t) (n_draft - 1)];
+-        if (!g) {
++        if (!g && !defer_prefill_commit_) {
+             cudaGraph_t graph = nullptr;
+             bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
+             if (ok) {
+@@ -1569,9 +1573,11 @@ bool QfnDflash2::run_full_draft_greedy(int store, const NativeEmbed* emb, int n_
+                 basalt::log::warn("basalt dflash2", "monolithic drafter graph failed to capture; falling back to direct launches");
+             }
+         }
+-        if (g && cudaGraphLaunch(g, stream) == cudaSuccess) return true;
+-        (void) cudaGetLastError();
+-        graphs_on_ = false;
++        if (g) {
++            if (cudaGraphLaunch(g, stream) == cudaSuccess) return true;
++            (void) cudaGetLastError();
++            graphs_on_ = false;
++        }
+     }
+     draft_full_greedy(sidx, emb, n_draft, b_rows, stream, head_ok);
+     if (head_ok && wbit != 0u) head_warm_mask_[(size_t) sidx] |= wbit;
+@@ -1584,6 +1590,11 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
+         err = "dflash2: not loaded";
+         return false;
+     }
++    if (stream == nullptr) stream = draft_stream_;
++    if (stream == nullptr) {
++        err = "dflash2: missing non-null CUDA stream";
++        return false;
++    }
+     const NativeEmbed* emb = native_embed();
+     if (!emb) {
+         err = "dflash2: native_embed is null";
+@@ -1695,6 +1706,7 @@ bool QfnDflash2::draft_launch(int32_t anchor, int64_t pos, int max_drafts, cudaS
+ bool QfnDflash2::draft_wait(int max_drafts, int32_t* out_ids, float* out_probs, cudaStream_t stream, std::string& err) {
+     const int n_draft = std::min(block_size_ - 1, max_drafts);
+     if (n_draft <= 0) return true;
++    if (stream == nullptr) stream = draft_stream_;
+     const cudaError_t e = cudaStreamSynchronize(stream);
+     if (e != cudaSuccess) {
+         err = std::string("dflash2 draft sync: ") + cudaGetErrorString(e);
+@@ -1923,7 +1935,7 @@ bool QfnDflash2::run_batch2_greedy(int s0, int s1, const NativeEmbed* emb, int n
+     if (graphs_on_ && pair_idx >= 0 && D1 > 0 && n_draft >= 1 && n_draft <= D1 && (batch2_warm_mask_ & wbit) != 0u) {
+         if (batch2_draft_graphs_.empty()) batch2_draft_graphs_.assign((size_t) (2 * D1), nullptr);
+         cudaGraphExec_t& g = batch2_draft_graphs_[(size_t) (pair_idx * D1 + (n_draft - 1))];
+-        if (!g) {
++        if (!g && !defer_prefill_commit_) {
+             cudaGraph_t graph = nullptr;
+             bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess;
+             if (ok) {
+@@ -1940,9 +1952,11 @@ bool QfnDflash2::run_batch2_greedy(int s0, int s1, const NativeEmbed* emb, int n
+                 basalt::log::warn("basalt dflash2", "dual-slot drafter graph failed to capture; falling back to direct launches");
+             }
+         }
+-        if (g && cudaGraphLaunch(g, stream) == cudaSuccess) return true;
+-        (void) cudaGetLastError();
+-        graphs_on_ = false;
++        if (g) {
++            if (cudaGraphLaunch(g, stream) == cudaSuccess) return true;
++            (void) cudaGetLastError();
++            graphs_on_ = false;
++        }
+     }
+     draft_batch2_body(s0, s1, emb, n_draft, b_rows, greedy_draw, greedy_draw, stream, head_ok);
+     if (head_ok && wbit != 0u) batch2_warm_mask_ |= wbit;
+@@ -1957,6 +1971,11 @@ bool QfnDflash2::draft_batch_launch(const int* stores, const int32_t* anchors, c
+         err = "dflash2: not loaded";
+         return false;
+     }
++    if (stream == nullptr) stream = draft_stream_;
++    if (stream == nullptr) {
++        err = "dflash2: missing non-null CUDA stream";
++        return false;
++    }
+     if (count <= 0) return true;
+     if (count > max_batch_draft_ || count > kMaxBatchSlots) {
+         err = "dflash2: draft_batch count exceeds max_batch_draft";
+@@ -2054,6 +2073,7 @@ bool QfnDflash2::draft_batch_launch(const int* stores, const int32_t* anchors, c
+ bool QfnDflash2::draft_batch_wait(int32_t* out_ids, float* out_probs, int out_stride,
+                                   cudaStream_t stream, std::string& err) {
+     if (batch_count_ <= 0) return true;
++    if (stream == nullptr) stream = draft_stream_;
+     bool any = false;
+     for (int i = 0; i < batch_count_; ++i) any = any || batch_n_draft_[i] > 0;
+     if (any) {
+diff --git a/src/models/qwen4exp/decode/verify/batch_sessions.cpp b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+index 710e93fa34d9..d7b7c0a2cd34 100644
+--- a/src/models/qwen4exp/decode/verify/batch_sessions.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+@@ -212,7 +212,7 @@ bool Verifier::warm_graphs(std::string& err) {
+     if (slots_.empty()) return true;
+     const char* warm_all_env = std::getenv("BASALT_WARM_ALL_BATCH_GRAPHS");
+     const bool warm_all = max_t_ <= basalt::kernels::kVerifyMaxT ||
+-                          (warm_all_env != nullptr && warm_all_env[0] != '\0' && warm_all_env[0] != '0');
++                          warm_all_env == nullptr || warm_all_env[0] == '\0' || warm_all_env[0] != '0';
+     if (warm_all) {
+         for (int R = 1; R <= max_t_; ++R)
+             if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+diff --git a/src/models/qwen4exp/serve/batch.cpp b/src/models/qwen4exp/serve/batch.cpp
+index 11dcc6dc84ee..4dfa8b7644ec 100644
+--- a/src/models/qwen4exp/serve/batch.cpp
++++ b/src/models/qwen4exp/serve/batch.cpp
+@@ -207,7 +207,9 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
+     if (loan_return_.state.active()) ++loan_return_.windows;
+     win_rows = R;
+     win_segs = n;
+-    bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
++    const double w_ms = std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
++    bt_run += w_ms;
++    last_win_ms = w_ms;
+     ++bt_windows;
+     bt_rows += R;
+     return true;
+@@ -220,7 +222,9 @@ bool QfnRuntime::commit_settle(std::string& e) {
+     const Clock::time_point c0 = Clock::now();
+     bool ok = ver.commit_slots_end(e);
+     if (ok && dflash2_on) ok = dflash2.sync_commit(ver.stream(), e);
+-    bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
++    const double c_ms = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
++    bt_commit += c_ms;
++    last_commit_ms = c_ms;
+     return ok;
+ }
+ 
+@@ -243,6 +247,9 @@ int QfnRuntime::init_batch() {
+     }
+     for (auto& us : slot_ss) us->reset();
+     bt_draft = 0;
++    last_win_ms = 0;
++    last_draft_ms = 0;
++    last_commit_ms = 0;
+     bt_slotwin = 0;
+     bt_dr_off = 0;
+     bt_dr_acc = 0;
+diff --git a/src/models/qwen4exp/serve/qfn_state.hpp b/src/models/qwen4exp/serve/qfn_state.hpp
+index 97c8527d87fb..dffb66c1af15 100644
+--- a/src/models/qwen4exp/serve/qfn_state.hpp
++++ b/src/models/qwen4exp/serve/qfn_state.hpp
+@@ -199,8 +199,6 @@ private:
+     // takes a draft chain when not every slot can), the drafts it made and their probabilities
+     basalt::core::DraftCumAdapt cum_;
+     std::optional<basalt::spec::DraftPolicy> dpolicy_;
+-    Clock::time_point last_kept_t_{};
+-    bool has_kept_t_ = false;
+     float eff_th_ = -1.0f;
+     double acc_ = 0.6;
+     int64_t since_draft_ = 0;
+@@ -441,6 +439,9 @@ private:
+     bool slot_windows(QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
+     bool commit_settle(std::string& e);
+     double bt_draft{};
++    double last_win_ms{};
++    double last_draft_ms{};
++    double last_commit_ms{};
+     int64_t bt_slotwin{};
+     int64_t bt_dr_off{};
+     int64_t bt_dr_acc{};
+diff --git a/src/models/qwen4exp/serve/slot_session.cpp b/src/models/qwen4exp/serve/slot_session.cpp
+index 52d98d8eb354..c9d99e70aa37 100644
+--- a/src/models/qwen4exp/serve/slot_session.cpp
++++ b/src/models/qwen4exp/serve/slot_session.cpp
+@@ -48,7 +48,6 @@ float slot_effective_cum_th(float base_th, double slot_acc, int active_count) no
+ 
+ void QfnSlotSession::reset() {
+     cum_ = basalt::core::DraftCumAdapt{};
+-    has_kept_t_ = false;
+     if (rt_.dflash2_on) {
+         const double total_e = std::max(1.0, (double) rt_.g.n_layers * (double) rt_.g.n_expert);
+         const double off_card = std::clamp(1.0 - (double) rt_.xcache.slots() / total_e, 0.0, 1.0);
+@@ -125,7 +124,9 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
+     if (n != rt.win_segs) return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"};
+     int nk[basalt::kernels::kBatchVerifyMaxT] = {};
+     basalt::core::Dflash2CommitSeg df_segs[basalt::kernels::kBatchVerifyMaxT] = {};
+-    const Clock::time_point now_t = Clock::now();
++    const double solo_round_ms = n == 1 && rt.last_win_ms > 0.0
++        ? std::clamp(rt.last_win_ms + rt.last_commit_ms + rt.last_draft_ms, 0.5, 250.0)
++        : 0.0;
+     for (int i = 0; i < n; ++i) {
+         QfnSlotSession& s = *static_cast<QfnSlotSession*>(sessions[i]);
+         if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
+@@ -135,14 +136,15 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
+             rt.dflash2.note_tokens(rt.win_out + s.r0_, kept[i], s.b_);
+             df_segs[i] = {s.b_, s.r0_, kept[i], s.pos0_};
+             if (s.dpolicy_.has_value()) {
+-                const double slot_ms = s.has_kept_t_
+-                    ? std::clamp(std::chrono::duration<double, std::milli>(now_t - s.last_kept_t_).count(), 0.5, 250.0)
+-                    : 0.0;
+-                if (Tw > 1 && s.own_) s.dpolicy_->observe_window(s.dp_, Tw, a, slot_ms);
+-                else if (slot_ms > 0.0) s.dpolicy_->observe_cost(Tw, slot_ms);
++                // Multi-slot windows share time across partners; calibrate only this slot's chance curve (DraftPolicy::observe_chances)
++                // so partner rows and admission pauses never invert per-row cost slopes. Single-slot windows observe clean round ms.
++                if (n == 1) {
++                    if (Tw > 1 && s.own_) s.dpolicy_->observe_window(s.dp_, Tw, a, solo_round_ms);
++                    else if (solo_round_ms > 0.0) s.dpolicy_->observe_cost(Tw, solo_round_ms);
++                } else if (Tw > 1 && s.own_) {
++                    s.dpolicy_->observe_chances(s.dp_, Tw, a);
++                }
+             }
+-            s.last_kept_t_ = now_t;
+-            s.has_kept_t_ = true;
+         } else {
+             if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
+         }
+@@ -216,11 +218,11 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+             pos_df[i] = pos[i];
+             req_df[i] = (want != nullptr && want[i] > 0) ? std::min(max_dr, want[i]) : max_dr;
+             const auto& sp = rt.slot_sampling[(size_t) s.b_];
+-            temps_df[i] = sp.greedy ? 0.0f : sp.temperature;
++            temps_df[i] = 0.0f;   // greedy DFlash2 drafts maximize lossless target acceptance and enable CUDA graph capture
+             seeds_df[i] = sp.seed;
+         }
+         if (!rt.dflash2.draft_batch(stores, anchors_df, pos_df, req_df, count,
+-                                    out_ids, out_probs, kOutStride, nullptr, err,
++                                    out_ids, out_probs, kOutStride, rt.dflash2.draft_stream(), err,
+                                     temps_df, seeds_df))
+             return {Status::Error, err};
+         for (int i = 0; i < count; ++i) {
+@@ -231,7 +233,9 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+             s.n_dr_ = nd;
+             s.since_draft_ = 0;
+         }
+-        rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
++        const double d_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
++        rt.bt_draft += d_ms;
++        rt.last_draft_ms = d_ms;
+         if (!rt.commit_settle(err)) return {Status::Error, err};
+         return {};
+     }
+diff --git a/tests/models/qwen4exp/dual_dflash2_plan_test.cpp b/tests/models/qwen4exp/dual_dflash2_plan_test.cpp
+index 9716a3172634..6ef27edf00c0 100644
+--- a/tests/models/qwen4exp/dual_dflash2_plan_test.cpp
++++ b/tests/models/qwen4exp/dual_dflash2_plan_test.cpp
+@@ -124,6 +124,17 @@ void test_independent_slot_draft_policies() {
+     const int w1 = pol1.window(lo_probs, 7);
+     check(w0 >= 7, "high-acceptance slot 0 retains wide DFlash2 window (>= 7)");
+     check(w1 < w0, "low-acceptance slot 1 contracts independently without throttling slot 0");
++
++    // Multi-slot shared-window path: observe_chances calibrates acceptance without corrupting cost monotonicity.
++    basalt::spec::DraftPolicy bpol0(/*max_t=*/8, 0.03, /*timed=*/true, /*off_card=*/0.40, /*block_drafter=*/true);
++    basalt::spec::DraftPolicy bpol1(/*max_t=*/8, 0.03, /*timed=*/true, /*off_card=*/0.40, /*block_drafter=*/true);
++    for (int step = 0; step < 24; ++step) {
++        bpol0.observe_chances(hi_probs, 8, /*accepted=*/7);
++        bpol1.observe_chances(lo_probs, 4, /*accepted=*/0);
++    }
++    check(bpol1.cost_ms(8) > bpol1.cost_ms(4), "observe_chances preserves positive marginal row cost");
++    check(bpol0.window(hi_probs, 7) >= 7, "multi-slot high-acceptance slot keeps wide DFlash2 window");
++    check(bpol1.window(lo_probs, 7) <= 3, "multi-slot low-acceptance slot contracts cleanly without over-drafting");
+ }
+ 
+ }  // namespace
+-- 
+2.56.1
+

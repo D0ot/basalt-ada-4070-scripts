@@ -111,7 +111,9 @@ resolve_bin_dir() {
   local sel="$1"
   if [[ -n "$sel" ]]; then
     sel="${sel#iter/}"
-    if [[ "$sel" == "bin" ]]; then
+    if [[ "$sel" == /* ]]; then
+      echo "$sel"
+    elif [[ "$sel" == "bin" ]]; then
       echo "$BASALT_DIR/bin"
     elif [[ "$sel" == build-* ]]; then
       echo "$BASALT_DIR/$sel"
