@@ -1,0 +1,82 @@
+From ee303709d516ecca3e69f65b31fc2043e7b6f2a2 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 21:04:27 +0800
+Subject: [PATCH] fix(serve): defer adapt_fast during async loan return and add
+ BASALT_ASYNC_LOAN_RETURN toggle
+
+- Defer starting new adaptive rounds in QfnRequest::tier_before and QfnRuntime::next_batch_window while loan_return_.state.active() is true, preventing adapt_stream H2D copies and landed_words writes from contending with bulk loan-return copies on the copy engine and stalling Window 4 on landed_need (~45-49 ms -> ~14-17 ms on RTX 4070, 16K 32-tok decode +9%..+25% with zero prefill regression).
+- Add BASALT_ASYNC_LOAN_RETURN=0|1 (default 1; accepts 0/false/off/no to disable) in QfnRuntime::capture_windows to allow runtime A/B switching between async TTFT loan return and synchronous refill without rebuilding.
+---
+ src/models/qwen4exp/serve/batch.cpp      |  2 +-
+ src/models/qwen4exp/serve/qfn_decode.cpp |  6 +++++-
+ src/models/qwen4exp/serve/verify.cpp     | 15 ++++++++++++++-
+ 3 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/src/models/qwen4exp/serve/batch.cpp b/src/models/qwen4exp/serve/batch.cpp
+index e4f559e8cd55..8e7a953feb3b 100644
+--- a/src/models/qwen4exp/serve/batch.cpp
++++ b/src/models/qwen4exp/serve/batch.cpp
+@@ -78,7 +78,7 @@ bool QfnRuntime::next_batch_window() {
+                         }
+                     acted = true;
+                 }
+-            } else if (ba_win % o.adapt_every == 0) {
++            } else if (ba_win % o.adapt_every == 0 && !loan_return_.state.active()) {
+                 const int64_t np0 = xq_noplace;
+                 ok = xq_round();
+                 ba_swaps += (int64_t) xq.size();
+diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
+index a73bc9465764..8511d9780be4 100644
+--- a/src/models/qwen4exp/serve/qfn_decode.cpp
++++ b/src/models/qwen4exp/serve/qfn_decode.cpp
+@@ -249,9 +249,13 @@ inline void QfnRequest::tier_before(int T, int e0, bool from_sfx) {
+     // window then holds that draft and the ones the chain made after it
+         try_pair = pair_req && pair_hint && !held.on && !first_window && !from_sfx && e0 == 0 &&
+                               p + T + runtime_.S_mtp + 64 < runtime_.o.max_context;
+-        // the window's adaptive step, decided before it runs (the window changes none of its inputs)
++        // the window's adaptive step, decided before it runs (the window changes none of its inputs).
++        // Defer starting a new adaptive round while async loan return is streaming lent slots back so
++        // adapt_stream's H2D copies and landed_words signals do not contend with loan-return transfers
++        // on the copy engine and stall a decode window waiting on landed_need.
+         adapt_ok = true;
+         do_adapt = !runtime_.drive.d.usage.empty() && ((runtime_.rounds + 1) % runtime_.o.adapt_every) == 0 &&
++                              !runtime_.loan_return_.state.active() &&
+                               (runtime_.adapt_fast ? runtime_.xq_stage == 0
+                                           : (runtime_.pending.empty() && !copy_live && !runtime_.src.exchanges_staged()));
+     adapt_early = false;
+diff --git a/src/models/qwen4exp/serve/verify.cpp b/src/models/qwen4exp/serve/verify.cpp
+index 0cc9fdd9f4b1..c7392d4e65b4 100644
+--- a/src/models/qwen4exp/serve/verify.cpp
++++ b/src/models/qwen4exp/serve/verify.cpp
+@@ -5,6 +5,9 @@
+ #include "basalt/core/load_progress.hpp"
+ #include "basalt/core/elastic_kv.hpp"
+ 
++#include <cstdlib>
++#include <string_view>
++
+ namespace basalt::models::qwen4exp::serve {
+ 
+ basalt::core::Verifier & QfnRuntime::stage_ver(int st) {
+@@ -281,7 +284,17 @@ int QfnRuntime::capture_windows() {
+ 
+     kv_short = false;   // the last kv_fit refused: the cells would take the cache below its floor
+     kv_keep_routed = false;
+-    loan_return_ready_ = o.serve && !o.diag_batch_check;
++    // BASALT_ASYNC_LOAN_RETURN (default 1): stream lent prompt-workspace slots back asynchronously during
++    // early decode windows; set to 0/false/off/no to force synchronous refill before decode begins.
++    bool async_loan_env = true;
++    if (const char* e = std::getenv("BASALT_ASYNC_LOAN_RETURN"); e != nullptr && *e != '\0') {
++        const std::string_view v(e);
++        async_loan_env = !(v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF" || v == "no" || v == "NO");
++    }
++    loan_return_ready_ = o.serve && !o.diag_batch_check && async_loan_env;
++    if (o.serve && !o.diag_batch_check && !async_loan_env) {
++        basalt::log::info("basalt batch", "async loan return: disabled via BASALT_ASYNC_LOAN_RETURN (using sync refill)");
++    }
+     return 0;
+ }
+ 
+-- 
+2.56.1
+

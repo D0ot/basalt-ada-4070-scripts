@@ -77,6 +77,7 @@ Environment variables:
   BASALT_QSA_IDX_FP8=0|1        Override `--qsa-idx auto` pooled-key storage (`1` = FP8 E4M3, `0` = FP32)
   BASALT_HC_FUSED=0|1           Toggle persistent `hc_fused_a3b` (auto: on for sm_90+ or >=96-SM sm_89; 46-SM 4070 defaults to `hc8_gr` inline-q8)
   BASALT_HC_FFN=0|1             Toggle Half-1 FFN `hc_fused_a3b` IEEE `q8_1` (`1` = default on with 40-layer `dec_moe_glue`)
+  BASALT_ASYNC_LOAN_RETURN=0|1  Toggle async TTFT loan return (`1` = default async, `0` = sync refill before decode)
   LOG_FILE=/path/to.log         Tee stdout/stderr to a log file
 
 Examples:
