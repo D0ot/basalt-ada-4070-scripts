@@ -13,7 +13,7 @@
 | **短块非流式 MMQ 分组（`T < 6,144`，`pp2048` / 多轮追问）** | 每 16 专家组执行 `16` 次 `gather_native` 权重搬运 + `2` 次 `cudaMemsetAsync` 清尾 | **原地指针表 `MMQ`（`mmq::point_group`，每组仅 `1` 次 16 线程写指针启动，`0 B` 权重拷贝）全覆盖 `GSQ / IQ4 / Q5` 所有 MMQ 层** |
 | **控制向量网格上限（`cvec.cu`）** | `dim3(hc, T)`（`grid.y = T` 在 `T >= 65,536` 时撞上 CUDA `65,535` 限制） | **`dim3(T, hc)`（`T` 走 `grid.x`，原生支持 `>= 65,536` 行超长预填充块）** |
 | **单卡 `sm_89` 线程栈红线** | `<= 384 B`（峰值 `376 B` 位于 `v2_kernel<21, true>`，`v17` 新核 `0 B`） | **`<= 384 B`（`IQ3_S` `NP=28` 的 `load_raw` 限制为 `#pragma unroll 4`；4 个 `v18` 新增核全部 `0 B`）** |
-| **配置预设与补丁卫生** | 12 套配置（`*-1m.json` 锁定 `--kv-resident 131072`），27 枚纯文本补丁 | **配置零改动；29 枚纯文本补丁 `0001..0030`（`0` `.tgz`），从 `620095845f86` 重放 `0 B` 差异** |
+| **配置预设与补丁卫生** | 12 套配置（`*-1m.json` 锁定 `--kv-resident 131072`），27 枚纯文本补丁 | **配置零改动；31 枚纯文本补丁 `0001..0031`（`0` `.tgz`），从 `620095845f86` 重放 `0 B` 差异** |
 
 ## 2. 提交与补丁架构拆解（`0028..0029`）
 
@@ -52,9 +52,9 @@
 
 1. **全编译单元与 CUDA 主机/设备模板实例化零警告检查（`-Wall -Wextra -Werror`）**：
    - 全部修改后的 C++20 编译单元（`layout.cpp`, `qsa.cpp`, `expert_fused.cpp`, `expert_mmq.cpp`, `experts.cpp`, `qsa_topk_parity.cpp`, `qsa_scores_parity.cpp`, `prefill_fused_iq_test.cpp`）以及 CUDA 核模板（`moe_fused_iq.cu` 全部 26 个 `v1/v2` `GU=true/false` 模板实例、`moe_fused.cu`、`qsa_topk_part.cu`、`cvec.cu` 与 `qsa_select.cu` 新增 `block_scores_bf16_kernel`）均通过 `g++ -std=c++20 -Wall -Wextra -Werror` 严格类型与启动配置检查。
-2. **基线锚点 `620095845f86` 全量 29 枚纯文本补丁零字节重放审计**：
-   - 从上游分叉锚点 `620095845f86` 依次执行 `git am --3way patch/0001..0030-*.patch`（`0` `.tgz`），重放分支与 `iter/v18` 对比 **`git diff iter/v18 | wc -c == 0`（`REPLAY_DIFF_BYTES = 0`）**。
-3. **Stage 0 离线自检（`110/110` Python 单测 + 12 套配置与 29 枚补丁审计）**：
+2. **基线锚点 `620095845f86` 全量 31 枚纯文本补丁零字节重放审计**：
+   - 从上游分叉锚点 `620095845f86` 依次执行 `git am --3way patch/0001..0031-*.patch`（`0` `.tgz`），重放分支与 `iter/v18` 对比 **`git diff iter/v18 | wc -c == 0`（`REPLAY_DIFF_BYTES = 0`）**。
+3. **Stage 0 离线自检（`110/110` Python 单测 + 12 套配置与 31 枚补丁审计）**：
    - 12 套 `configs/qwen4-*.json`（3 套 `*-1m.json` 全部维持 `max-context = 1048576`、`kv = "nvfp4"`、`qsa-idx = "fp32"`、`kv-resident = 131072`、`ple-io = "direct"`、`ple-row-cache = 4194304`）、`bench-longctx.py --self-test` 以及 `110` 项 `tools.convert` + `serve.tests` 单元测试全部一次通过。
 
 ## 4. 本地工作站编译与实机验收步骤（`RTX 4070 12 GB @ 11,901 MHz`）
