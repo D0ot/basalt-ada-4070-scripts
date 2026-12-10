@@ -1,0 +1,946 @@
+From b4a1c2b10f3ff257f86504f5723a64de4f932215 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 04:20:23 +0000
+Subject: [PATCH 34/35] perf(verify,qwen4exp): isolate 16-row segmented batch
+ verifier with zero-stack 2-beat host slicing
+
+---
+ .../basalt/models/qwen4exp/decode/verify.hpp  | 14 +--
+ .../qwen4exp/kernels/verify_kernels.hpp       |  4 +-
+ src/kernels/cuda/native_bf16.cu               |  8 ++
+ src/kernels/cuda/native_mmvq.cu               | 10 ++
+ .../qwen4exp/decode/expert_dispatch.cpp       | 92 ++++++++++++++-----
+ .../qwen4exp/decode/verify/batch_capture.cpp  |  2 +-
+ .../decode/verify/batch_execution.cpp         |  6 +-
+ .../qwen4exp/decode/verify/batch_sessions.cpp | 27 ++++--
+ src/models/qwen4exp/decode/verify/capture.cpp |  4 +
+ .../qwen4exp/decode/verify/execution.cpp      |  5 +-
+ .../qwen4exp/decode/verify/expert_plan.cpp    |  3 +-
+ .../qwen4exp/decode/verify/lifecycle.cpp      |  4 +-
+ .../qwen4exp/decode/verify/record_head.cpp    |  2 +-
+ .../qwen4exp/decode/verify/record_inputs.cpp  |  2 +-
+ .../qwen4exp/decode/verify/record_layer.cpp   |  9 +-
+ .../qwen4exp/decode/verify/record_moe.cpp     |  2 +-
+ src/models/qwen4exp/kernels/dense_tc.cu       | 21 +++++
+ src/models/qwen4exp/kernels/fused_gr.cu       | 10 ++
+ src/models/qwen4exp/kernels/hc_fused.cu       | 24 +++++
+ src/models/qwen4exp/kernels/ple.cu            |  2 +-
+ src/models/qwen4exp/kernels/q5k_head.cu       | 14 ++-
+ src/models/qwen4exp/kernels/q6k_head.cu       | 35 ++++++-
+ src/models/qwen4exp/kernels/q80_vhead.cu      | 22 ++++-
+ src/models/qwen4exp/kernels/shared_expert.cu  |  8 +-
+ src/models/qwen4exp/load/cache_size.cpp       |  2 +-
+ src/models/qwen4exp/serve/verify.cpp          | 13 +--
+ 26 files changed, 273 insertions(+), 72 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/decode/verify.hpp b/include/basalt/models/qwen4exp/decode/verify.hpp
+index 84abfdbf10d79d8e3a4c4b526bb0e61413c0893d..b389dc2e03890e508ddbe97325618a612c251475 100644
+--- a/include/basalt/models/qwen4exp/decode/verify.hpp
++++ b/include/basalt/models/qwen4exp/decode/verify.hpp
+@@ -149,7 +149,7 @@ public:
+     /// verifier refuses every later window.  True when the streams finished.
+     bool release_gpu_waits(int timeout_ms);
+ 
+-    /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).
++    /// `max_t` <= kBatchVerifyMaxT (solo graphs stay capped at kVerifyMaxT).  `head` may be null.
+     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
+               const NativeHead* head, int max_t, std::string& err);
+     /// The device arena init carves for windows of up to max_t rows with this head: what a start that sizes its expert
+@@ -485,10 +485,12 @@ private:
+     /// slots the rows are is data (the staged segment tables), so a membership change re-records nothing.
+     std::map<uint64_t, cudaGraphExec_t> exec_bm_;
+     std::map<int, cudaGraphExec_t> commit_bm_;
+-    int last_rows_[8] = {};                ///< the slot of each row of the last batch window
+-    const int32_t* bh_d_ = nullptr;        ///< set_batch_history
++    int last_rows_[basalt::kernels::kBatchVerifyMaxT] = {};                ///< the slot of each row of the last batch window
++    const int32_t* bh_d_ = nullptr;                                        ///< set_batch_history
+     int bh_len_ = 0;
+-    int last_nseg_ = 0, last_seg_slot_[8] = {}, last_seg_len_[8] = {};   ///< its segments
++    int last_nseg_ = 0;
++    int last_seg_slot_[basalt::kernels::kBatchVerifyMaxT] = {};
++    int last_seg_len_[basalt::kernels::kBatchVerifyMaxT] = {};   ///< its segments
+     std::chrono::steady_clock::time_point commit_t0_;   ///< commit_slots_begin
+     std::vector<int> commit_next_keep_;                 ///< its counts, for the next stage
+     uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? (1ull << 63) : 0ull); }
+@@ -520,7 +522,7 @@ private:
+     bool batch_dm_ = false;                ///< a batch window runs the device-planned tail
+     bool batch_stream_ = false;            ///< a slot's QSA K/V is streamed: batch windows resolve before attending
+     void* arena_b_ = nullptr;
+-    int64_t last_pos_b_[8] = {};
++    int64_t last_pos_b_[basalt::kernels::kBatchVerifyMaxT] = {};
+     bool capture_batch(int R, std::string& err);
+     void collect_profile();   // --profile: add the last window's stamps to prof_sum_
+     bool capture_commit_batch(int R, std::string& err);
+@@ -584,7 +586,7 @@ private:
+     int max_t_ = 0;
+     int last_t_ = 0;
+     int64_t last_pos0_ = 0;
+-    int32_t last_tokens_[8] = {};
++    int32_t last_tokens_[basalt::kernels::kBatchVerifyMaxT] = {};
+     int64_t n_vocab_ = 0;
+     cudaStream_t cs_ = nullptr;
+     cudaStream_t sh_cs_ = nullptr;
+diff --git a/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp b/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp
+index 02d4cf2d6a3ef23baea9452579a494184bb7f58c..ff4b79152593e3df7aefd589d313ad5e7a10f830 100644
+--- a/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp
++++ b/include/basalt/models/qwen4exp/kernels/verify_kernels.hpp
+@@ -20,8 +20,10 @@
+ 
+ namespace basalt::kernels {
+ 
+-inline constexpr int kVerifyMaxT = 8;   // Flash-Next's verify window (at most kDecMaxT)
++inline constexpr int kVerifyMaxT = 8;        // single-stream verify window (at most kDecMaxT)
++inline constexpr int kBatchVerifyMaxT = 16;  // segmented batch verify window (up to 2 x 8-token DFlash2 slots)
+ static_assert(kVerifyMaxT <= kDecMaxT, "the verify window fits the GDN window kernels");
++static_assert(kBatchVerifyMaxT <= kDecMaxT, "the segmented batch verify window fits the GDN window kernels");
+ 
+ /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
+ /// `history` is NOT written.  Bitwise `fused_gdn_conv_l2` per token.
+diff --git a/src/kernels/cuda/native_bf16.cu b/src/kernels/cuda/native_bf16.cu
+index a2fd31124ed3d808eecefa8316d21042053d075f..292641a4693c241ff72bafab1f28ab98e55fa1dc 100644
+--- a/src/kernels/cuda/native_bf16.cu
++++ b/src/kernels/cuda/native_bf16.cu
+@@ -139,6 +139,14 @@ int mmvf_block_size(int64_t n_in) {
+ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
++    if (n_tok > 8 && n_tok <= 16 && x != nullptr && y != nullptr && ldx > 0 && ldy > 0) {
++        for (int t0 = 0; t0 < n_tok; t0 += 8) {
++            const int chunk = n_tok - t0 < 8 ? n_tok - t0 : 8;
++            bf16_gemv_fp32_mmvf_multi(x + (size_t) t0 * ldx, ldx, w, y + (size_t) t0 * ldy, ldy,
++                                      n_in, n_out, chunk, stream);
++        }
++        return;
++    }
+     if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
+         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
+diff --git a/src/kernels/cuda/native_mmvq.cu b/src/kernels/cuda/native_mmvq.cu
+index b7a7604a487a0aaae840a161aa379727e18666c0..cadf3882e09acebaf0e3c7e147e655def9abb45b 100644
+--- a/src/kernels/cuda/native_mmvq.cu
++++ b/src/kernels/cuda/native_mmvq.cu
+@@ -2672,6 +2672,16 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
+ 
+ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                  int n_in, int n_out, int ncols, void* stream) {
++    if (ncols > MAX_NCOLS && ncols <= 2 * MAX_NCOLS && n_in > 0 && n_in % Q8K == 0 &&
++        x_q8_1 != nullptr && y != nullptr) {
++        const std::size_t x_col_bytes = std::size_t(n_in / Q8K) * sizeof(Q81Block);
++        for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS) {
++            const int nc = ncols - c0 < MAX_NCOLS ? ncols - c0 : MAX_NCOLS;
++            native_mmvq(ggml_type, weights, static_cast<const uint8_t*>(x_q8_1) + std::size_t(c0) * x_col_bytes,
++                        y + std::size_t(c0) * std::size_t(n_out), n_in, n_out, nc, stream);
++        }
++        return;
++    }
+     switch (ggml_type) {
+     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+diff --git a/src/models/qwen4exp/decode/expert_dispatch.cpp b/src/models/qwen4exp/decode/expert_dispatch.cpp
+index e4e174af2bb4a7fa75ded5d22d715228d2443d0a..288869e34c38bf787af4d3bcb1dd24ead6c49036 100644
+--- a/src/models/qwen4exp/decode/expert_dispatch.cpp
++++ b/src/models/qwen4exp/decode/expert_dispatch.cpp
+@@ -1,6 +1,7 @@
+ // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
+ #include "basalt/core/expert_source.hpp"
+ #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
++#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/core/load_progress.hpp"
+ #include "basalt/core/peer_experts.hpp"
+@@ -87,7 +88,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                                 float* out) {
+     using namespace basalt::kernels::cpu;
+     if (d.failed) return;
+-    if (n_tok < 1 || n_tok > MAXT) {
++    if (n_tok < 1 || n_tok > basalt::kernels::kBatchVerifyMaxT) {
+         d.failed = true;
+         d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
+         d.fail_layer = d.layers;
+@@ -100,12 +101,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+         return;
+     }
+     const int64_t Hn = basalt::core::active_geometry().n_embd;
+-    if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) MAXT);
++    const size_t tok_cap = (size_t) std::max<int64_t>(n_tok, MAXT);
++    if (d.act_multi.size() < tok_cap) d.act_multi.resize(tok_cap);
+     const ExpertLayout& lay = expert_layout();
+     const bool native = lay.native;
+-    if (native && d.nact_multi.size() < (size_t) MAXT * kNativeActBytes) d.nact_multi.resize((size_t) MAXT * kNativeActBytes);
++    if (native && d.nact_multi.size() < tok_cap * kNativeActBytes) d.nact_multi.resize(tok_cap * kNativeActBytes);
+     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
+-    if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (MAXT * k));
++    if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) std::max<int64_t>(n_tok * k, MAXT * k));
+     const auto c0 = std::chrono::steady_clock::now();
+     if (!d.usage.empty())
+         for (int64_t i = 0; i < n_tok * k; ++i)
+@@ -167,33 +169,46 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+             for (int64_t i = i0; i < n; ++i)
+                 if (first_of[i] == i0) kind[i] = kd;
+             if (kd != 0) continue;                 // the VRAM groups first; the PCIe groups below
+-            P.ptr[groups] = ptr;
+-            P.start[groups] = entries;
++            const int gcap = native ? kMaxWindowEntries : MAXT;
++            int gcnt = 0;
+             for (int64_t i = i0; i < n; ++i)
+                 if (first_of[i] == i0) {
++                    if (gcnt == 0) {
++                        P.ptr[groups] = ptr;
++                        P.start[groups] = entries;
++                        ++groups;
++                    }
+                     P.dst[entries] = (int32_t) i;
+                     P.tok[entries] = (int32_t) (i / k);
+                     ++entries;
++                    if (++gcnt == gcap) gcnt = 0;
+                 }
+-            ++groups;
+         }
+         P.start[groups] = entries;
++        int groups2 = 0;
+         for (int q = 0; q < fetches; ++q) {       // the PCIe groups: the arena alias, entries after the VRAM ones
+             const int64_t i0 = pcie_i0[q];
+-            P.ptr2[q] = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
+-            P.start2[q] = entries;
++            const unsigned long long p2 = (unsigned long long) d.src->device_alias(d.layers, ids[i0]);
++            const int gcap = native ? kMaxWindowEntries : MAXT;
++            int gcnt = 0;
+             for (int64_t i = i0; i < n; ++i)
+                 if (first_of[i] == i0) {
++                    if (gcnt == 0) {
++                        P.ptr2[groups2] = p2;
++                        P.start2[groups2] = entries;
++                        ++groups2;
++                    }
+                     P.dst[entries] = (int32_t) i;
+                     P.tok[entries] = (int32_t) (i / k);
+                     ++entries;
++                    if (++gcnt == gcap) gcnt = 0;
+                 }
+             ++d.pcie_experts;
+         }
+-        P.start2[fetches] = entries;
++        P.start2[groups2] = entries;
+         P.counts[0] = groups;
+         P.counts[1] = entries;
+-        P.counts[2] = fetches;
++        P.counts[2] = groups2;
+         std::atomic_thread_fence(std::memory_order_seq_cst);
+         if (P.publish) P.publish(P.ctx);
+         if (P.staged) P.staged(P.ctx);
+@@ -226,11 +241,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+     ExpertSource::SsdBatch ssd_batch;
+     int32_t ssd_experts[kMaxWindowEntries];
+     int n_ssd = 0;
++    int n_ssd_jobs = 0;
+     int njobs = 0;
++    int n_cpu_jobs = 0;
+     int n_ram_jobs = 0;
+     ExpertJobMulti ram_jobs[kMaxWindowEntries];
+     ExpertJobMulti ssd_jobs[kMaxWindowEntries];
+     int16_t ssd_job_of_idx[kMaxWindowEntries];
++    int16_t ssd_next_job[kMaxWindowEntries];
++    std::vector<uint8_t> seen_miss((size_t) d.n_expert, 0);
+     if (direct_ssd && any_cpu) {
+         for (int64_t t = 0; t < n_tok; ++t) {
+             for (int64_t j = 0; j < k; ++j) {
+@@ -269,20 +288,37 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                         nj.blob = b != nullptr ? b : rb;
+                         nj.nt = 0;
+                     } else {
+-                        jo = (int16_t) (kMaxWindowEntries + n_ssd);
+-                        ssd_experts[n_ssd] = (int32_t) e;
+-                        ssd_job_of_idx[n_ssd] = (int16_t) n_ssd;
+-                        ExpertJobMulti& nj = ssd_jobs[n_ssd++];
++                        int ssd_idx = -1;
++                        if (seen_miss[(size_t) e]) {
++                            for (int si = 0; si < n_ssd; ++si)
++                                if (ssd_experts[si] == (int32_t) e) { ssd_idx = si; break; }
++                        }
++                        const int jid = n_ssd_jobs++;
++                        ssd_next_job[jid] = -1;
++                        if (ssd_idx < 0) {
++                            ssd_idx = n_ssd++;
++                            ssd_experts[ssd_idx] = (int32_t) e;
++                            ssd_job_of_idx[ssd_idx] = (int16_t) jid;
++                        } else {
++                            int tail = ssd_job_of_idx[ssd_idx];
++                            while (ssd_next_job[tail] >= 0) tail = ssd_next_job[tail];
++                            ssd_next_job[tail] = (int16_t) jid;
++                        }
++                        jo = (int16_t) (kMaxWindowEntries + jid);
++                        ExpertJobMulti& nj = ssd_jobs[jid];
+                         nj.blob = nullptr;
+                         nj.nt = 0;
+                     }
+-                    ++njobs;
++                    if (!seen_miss[(size_t) e]) {
++                        seen_miss[(size_t) e] = 1;
++                        ++njobs;
++                    }
+                 }
+                 ExpertJobMulti& jb = jo < kMaxWindowEntries ? ram_jobs[jo] : ssd_jobs[jo - kMaxWindowEntries];
+                 jb.act[jb.nt] = &d.act_multi[(size_t) t];
+                 jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
+                 jb.out[jb.nt] = row;
+-                ++jb.nt;
++                if (++jb.nt == MAXT) jo = -1;
+                 ++d.multi_entries;
+             }
+         }
+@@ -342,16 +378,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                         ++d.missing;
+                         return;
+                     }
+-                    jo = (int16_t) njobs++;
++                    jo = (int16_t) n_cpu_jobs++;
+                     ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
+                     nj.blob = b;
+                     nj.nt = 0;
++                    if (!seen_miss[(size_t) e]) {
++                        seen_miss[(size_t) e] = 1;
++                        ++njobs;
++                    }
+                 }
+                 ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
+                 jb.act[jb.nt] = &d.act_multi[(size_t) t];
+                 jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
+                 jb.out[jb.nt] = row;
+-                ++jb.nt;
++                if (++jb.nt == MAXT) jo = -1;
+                 ++d.multi_entries;
+             }
+     }
+@@ -364,7 +404,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+             int done_ssd = 0;
+             int32_t ready_idx[16];
+             const uint8_t* ready_blob[16];
+-            ExpertJobMulti run_buf[16];
++            ExpertJobMulti run_buf[32];
+             while (done_ssd < n_ssd) {
+                 const int got = d.src->poll_ssd_batch(ssd_batch, true, ready_idx, ready_blob, 16);
+                 if (got <= 0) break;
+@@ -380,17 +420,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                         d.src->release_ssd_batch(ssd_batch);
+                         return;
+                     }
+-                    ExpertJobMulti jb = ssd_jobs[ssd_job_of_idx[idx]];
+-                    jb.blob = ready_blob[r];
+-                    run_buf[nb++] = jb;
++                    for (int jid = ssd_job_of_idx[idx]; jid >= 0; jid = ssd_next_job[jid]) {
++                        ExpertJobMulti jb = ssd_jobs[jid];
++                        jb.blob = ready_blob[r];
++                        run_buf[nb++] = jb;
++                    }
+                 }
+                 if (nb > 0) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], run_buf, nb);
+                 done_ssd += got;
+             }
+             d.src->release_ssd_batch(ssd_batch);
+         }
+-    } else if (njobs > 0) {
+-        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
++    } else if (n_cpu_jobs > 0) {
++        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), n_cpu_jobs);
+     }
+     if (d.peer != nullptr && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
+         std::string perr;
+diff --git a/src/models/qwen4exp/decode/verify/batch_capture.cpp b/src/models/qwen4exp/decode/verify/batch_capture.cpp
+index 6d9f88f82272f9f2eeb09ae8db6290e57a6fb636..a7d876d6211fdb5dfd1167f5ecc5ca919cb8e61a 100644
+--- a/src/models/qwen4exp/decode/verify/batch_capture.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_capture.cpp
+@@ -84,7 +84,7 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
+         copy_i32_from_mapped(commitb_, m_commitb_, (int64_t) slots_.size() * CB, cs_);
+         copy_i32_from_mapped((int32_t*) segb_, (const int32_t*) m_segb_, (int64_t) R * 8, cs_);
+         copy_i32_from_mapped((int32_t*) segf_, (const int32_t*) m_segf_, (int64_t) std::min<int64_t>(R, segf_cap_) * 8, cs_);
+-        copy_i32_from_mapped((int32_t*) d_qrows_, (const int32_t*) m_qseg_, (int64_t) (kQsaSegMaxRows + 8) * 4, cs_);
++        copy_i32_from_mapped((int32_t*) d_qrows_, (const int32_t*) m_qseg_, (int64_t) (2 * kQsaSegMaxRows) * 4, cs_);
+         int64_t qsa_index = 0, gdn_index = 0;
+         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+         {   // every segment's GDN layers in one launch (the keep counts come from the table)
+diff --git a/src/models/qwen4exp/decode/verify/batch_execution.cpp b/src/models/qwen4exp/decode/verify/batch_execution.cpp
+index 2e00c581e2bb45ba8fc7079a048ef683b6e367e1..ed4048baeae57dad09a1deeab6388aa1c264e431 100644
+--- a/src/models/qwen4exp/decode/verify/batch_execution.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_execution.cpp
+@@ -29,7 +29,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
+                            std::string& err) {
+     using namespace basalt::kernels;
+     int R = 0;
+-    for (int s = 0; s < S && s < 9; ++s) R += lens != nullptr ? lens[s] : 1;
++    for (int s = 0; s < S && s <= kBatchVerifyMaxT; ++s) R += lens != nullptr ? lens[s] : 1;
+     if (S < 1 || S > max_t_ || R < S || R > max_t_) {
+         err = "verify: batch rows out of range (init_slots)";
+         return false;
+@@ -58,10 +58,10 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
+     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+     const bool do_ple = ss_->ple.ready() && ple_stage();
+-    uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
++    uint32_t ple_rows[kBatchVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
+     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
+     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
+-    for (int t = 0; t < kQsaSegMaxRows + 8; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
++    for (int t = 0; t < 2 * kQsaSegMaxRows; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
+     for (int sg = 0, r0 = 0; sg < S; ++sg) {
+         const int n = lens != nullptr ? lens[sg] : 1;
+         const SessionState& sx = *slots_[(size_t) slots[sg]];
+diff --git a/src/models/qwen4exp/decode/verify/batch_sessions.cpp b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+index 5711e2b7cc0397bb2a4c2664eb3d7bd675ad79e7..710e93fa34d947e7d1ba377fd8b20357b96553c1 100644
+--- a/src/models/qwen4exp/decode/verify/batch_sessions.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+@@ -56,11 +56,11 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
+     }
+     for (int i = 0; i < segf_cap_; ++i) { h_segf_[i] = basalt::kernels::SegRow{}; h_segf_[i].j = 1; }
+     using namespace basalt::kernels;
+-    if (!mapped((size_t) (basalt::kernels::kQsaSegMaxRows + 8) * sizeof(QsaSeg), (void**) &h_qseg_, (void**) &m_qseg_)) {
++    if (!mapped((size_t) (2 * basalt::kernels::kQsaSegMaxRows) * sizeof(QsaSeg), (void**) &h_qseg_, (void**) &m_qseg_)) {
+         err = "verify: the batch QSA table staging failed";
+         return false;
+     }
+-    std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + 8, QsaSeg{});
++    std::fill_n(h_qseg_, 2 * basalt::kernels::kQsaSegMaxRows, QsaSeg{});
+     // the QSA chain's segment kernels run unrotated INT8 K/V (resident or streamed), resident FP16, or resident
+     // unrotated NVFP4; every slot in a batch must share one K/V format
+     if (!(qsa_dec_fused_supported(s))) {
+@@ -102,7 +102,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
+     const uint64_t b = (a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4 + 255) & ~255ull;
+     const uint64_t b1 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
+     const uint64_t b2 = (b1 + (uint64_t) segf_cap_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
+-    const uint64_t b3 = (b2 + (uint64_t) (basalt::kernels::kQsaSegMaxRows + 8) * sizeof(QsaSeg) + 255) & ~255ull;
++    const uint64_t b3 = (b2 + (uint64_t) (2 * basalt::kernels::kQsaSegMaxRows) * sizeof(QsaSeg) + 255) & ~255ull;
+     const uint64_t HSb = (uint64_t) NG_HIST * (uint64_t) ple_hc_dim() * sizeof(float);
+     const uint64_t b4 = (b3 + (uint64_t) S * sizeof(float*) + 255) & ~255ull;
+     const uint64_t b5 = (b4 + (uint64_t) max_t_ * HSb + 255) & ~255ull;
+@@ -197,7 +197,8 @@ bool Verifier::warm_session(SessionState* s, std::string& err) {
+     if (!bind_session(s, err)) return false;
+     refresh_ar();
+     bool ok = capture_commit(err);
+-    for (int T = 1; ok && T <= max_t_; ++T) ok = capture(T, err);
++    const int solo_max = std::min(max_t_, basalt::kernels::kVerifyMaxT);
++    for (int T = 1; ok && T <= solo_max; ++T) ok = capture(T, err);
+     std::string e2;
+     if (!bind_session(home, e2) && ok) { err = e2; return false; }
+     return ok;
+@@ -205,11 +206,23 @@ bool Verifier::warm_session(SessionState* s, std::string& err) {
+ 
+ bool Verifier::warm_graphs(std::string& err) {
+     refresh_ar();
+-    for (int T = 1; T <= max_t_; ++T)
++    const int solo_max = std::min(max_t_, basalt::kernels::kVerifyMaxT);
++    for (int T = 1; T <= solo_max; ++T)
+         if (!capture(T, err)) return false;
+     if (slots_.empty()) return true;
+-    for (int R = 1; R <= max_t_; ++R)
+-        if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
++    const char* warm_all_env = std::getenv("BASALT_WARM_ALL_BATCH_GRAPHS");
++    const bool warm_all = max_t_ <= basalt::kernels::kVerifyMaxT ||
++                          (warm_all_env != nullptr && warm_all_env[0] != '\0' && warm_all_env[0] != '0');
++    if (warm_all) {
++        for (int R = 1; R <= max_t_; ++R)
++            if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
++    } else {
++        const int warm_r[] = {1, 2, 4, 8, 12, max_t_};
++        for (int R : warm_r) {
++            if (R < 1 || R > max_t_) continue;
++            if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
++        }
++    }
+     return true;
+ }
+ 
+diff --git a/src/models/qwen4exp/decode/verify/capture.cpp b/src/models/qwen4exp/decode/verify/capture.cpp
+index f37509a4b194e99ad4975f4ba8066f2681ed54c9..0b6d79bda02dc6da61eaa9d1b033bf032b72c0dd 100644
+--- a/src/models/qwen4exp/decode/verify/capture.cpp
++++ b/src/models/qwen4exp/decode/verify/capture.cpp
+@@ -28,6 +28,10 @@ void Verifier::refresh_ar() {
+ }
+ 
+ bool Verifier::capture(int T, std::string& err) {
++    if (T < 1 || T > basalt::kernels::kVerifyMaxT) {
++        err = "verify: solo capture width out of range";
++        return false;
++    }
+     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
+     bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];
+     if (exec_t != nullptr && !stale_t) return true;
+diff --git a/src/models/qwen4exp/decode/verify/execution.cpp b/src/models/qwen4exp/decode/verify/execution.cpp
+index a7234ddaa17c9e44d57236e6444e6b3359d642f5..4662b643e8ff7d86bdd45f6c4c8e7355a0bf6cd1 100644
+--- a/src/models/qwen4exp/decode/verify/execution.cpp
++++ b/src/models/qwen4exp/decode/verify/execution.cpp
+@@ -88,7 +88,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
+     using namespace basalt::kernels;
+     const OnDevice on_device(device_);
+     last_batch_ = false;
+-    if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
++    if (T < 1 || T > std::min(max_t_, basalt::kernels::kVerifyMaxT)) {
++        err = "verify: window size out of range";
++        return false;
++    }
+     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
+     if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
+     const ModelGeometry& g = *g_;
+diff --git a/src/models/qwen4exp/decode/verify/expert_plan.cpp b/src/models/qwen4exp/decode/verify/expert_plan.cpp
+index ef4a828eb32d988650799031ad6cae92ec9d572c..b728d74b8aa9e0bcb72d4750080550d910b1c762 100644
+--- a/src/models/qwen4exp/decode/verify/expert_plan.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_plan.cpp
+@@ -181,7 +181,8 @@ unsigned int* Verifier::landed_words() const { return dm_ != nullptr && dm_->lan
+ 
+ bool Verifier::landed_ok() const {
+     if (landed_words() == nullptr || !landed_glue_) return false;
+-    for (int t = 1; t <= max_t_; ++t)
++    const int solo_max = std::min(max_t_, basalt::kernels::kVerifyMaxT);
++    for (int t = 1; t <= solo_max; ++t)
+         if ((ar_off_ ? exec_nr_[t] : exec_[t]) == nullptr || (ar_off_ ? stale_nr_[t] : stale_[t])) return false;
+     return true;
+ }
+diff --git a/src/models/qwen4exp/decode/verify/lifecycle.cpp b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+index 0993242766a72e7bda01608f95577b5e524276c0..8f1f81f71d9c92b1889131f6de6c33eec36773b9 100644
+--- a/src/models/qwen4exp/decode/verify/lifecycle.cpp
++++ b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+@@ -225,8 +225,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+     max_t_ = max_t;
+     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
+     sampling_.temperature = 0.0f;
+-    if (max_t < 2 || max_t > basalt::kernels::kVerifyMaxT || max_t > basalt::kernels::cpu::MAXT) {
+-        err = "verify: the window must hold 2.." + std::to_string(basalt::kernels::kVerifyMaxT) + " tokens";
++    if (max_t < 2 || max_t > basalt::kernels::kBatchVerifyMaxT) {
++        err = "verify: the window must hold 2.." + std::to_string(basalt::kernels::kBatchVerifyMaxT) + " tokens";
+         return false;
+     }
+     if (hits.d_res == nullptr || hits.cache_base == nullptr || hits.blob <= 0) {
+diff --git a/src/models/qwen4exp/decode/verify/record_head.cpp b/src/models/qwen4exp/decode/verify/record_head.cpp
+index 28c1e45287ebff665c40db7a33a97da24945f2ec..b691af4071708fa5bad8a508dbeeda7ed6dd8a80 100644
+--- a/src/models/qwen4exp/decode/verify/record_head.cpp
++++ b/src/models/qwen4exp/decode/verify/record_head.cpp
+@@ -33,7 +33,7 @@ bool Verifier::WindowRecorder::head() {
+                                  v_.xq_ != nullptr && v_.head_ != nullptr && v_.head_->loaded();
+         const size_t xq_row_bytes = (size_t) (N / 32) * 36;
+         if (fuse_head_gr) {
+-            FusedGrArgs fa[kFusedGrMaxT];
++            FusedGrArgs fa[kBatchVerifyMaxT];
+             for (int t = 0; t < T; ++t) {
+                 FusedGrArgs& a = fa[t];
+                 a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
+diff --git a/src/models/qwen4exp/decode/verify/record_inputs.cpp b/src/models/qwen4exp/decode/verify/record_inputs.cpp
+index b18727c1fd1cc99cf891dc4a227fad7c660a9ec9..23e7ff105d91192d728811c62f7304f6f90b58f5 100644
+--- a/src/models/qwen4exp/decode/verify/record_inputs.cpp
++++ b/src/models/qwen4exp/decode/verify/record_inputs.cpp
+@@ -62,7 +62,7 @@ bool Verifier::WindowRecorder::inputs() {
+     if (v_.batch_rec_) {   // the segment tables: which slot each row is
+         copy_i32_from_mapped((int32_t*) v_.segb_, (const int32_t*) v_.m_segb_, (int64_t) T * 8, cs);
+         copy_i32_from_mapped((int32_t*) v_.segf_, (const int32_t*) v_.m_segf_, (int64_t) std::min(T, v_.segf_cap_) * 8, cs);
+-        copy_i32_from_mapped((int32_t*) v_.d_qrows_, (const int32_t*) v_.m_qseg_, (int64_t) (kQsaSegMaxRows + 8) * 4, cs);
++        copy_i32_from_mapped((int32_t*) v_.d_qrows_, (const int32_t*) v_.m_qseg_, (int64_t) (2 * kQsaSegMaxRows) * 4, cs);
+         if (ple_on) ple_hist_gather(v_.ple_work_, v_.d_ple_slots_, v_.segb_, HS, T, cs);
+     }
+     // per-row positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
+diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
+index 5a96f3c9af765b256018ea5602a6b83c9dca436d..7d345d0e83d710917acb3a840e19ff492c9f05ec 100644
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -100,7 +100,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+     }
+     const size_t xq_row_bytes = (size_t) (N / 32) * 36;
+     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, void* xq_out = nullptr, bool xq_ieee = false) {
+-        FusedGrArgs fa[kFusedGrMaxT];
++        static_assert(kBatchVerifyMaxT <= 2 * kFusedGrMaxT, "batch verify window fits 2-beat fused_gr_read_multi");
++        FusedGrArgs fa[kBatchVerifyMaxT];
+         for (int t = 0; t < T; ++t) {
+             FusedGrArgs& a = fa[t];
+             a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
+@@ -266,7 +267,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+         PdlScope ps(pdl);   // after the out projection's kernel
+         if (dec_hc_ffn) {
+             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
+-            if (router_multi && NE == 512) {
++            if (router_multi && NE == 512 && n <= kVerifyMaxT) {
+                 h.w_router = (const uint16_t*) w_router->data;
+                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
+                 if (glue_on) {   // the ring's block starts with the read and follows its counts
+@@ -358,8 +359,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+         ra.peer_cap = 0;
+         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
+         PdlScope pr(false);   // after the router's kernel: a plain launch
+-        if (glue_on) {   // counted when hc_fused_read runs the 512-expert router concurrently; direct after standalone router on NE=256
+-            const bool counted_pub = dec_hc_ffn && NE == 512;
++        if (glue_on) {   // counted when hc_fused_read runs the 512-expert router concurrently; direct after standalone router
++            const bool counted_pub = routed;
+             glue_ring = ra;
+             glue_ring.mode = 2; glue_ring.kinds = true;
+             glue_ring.pub_ctr = counted_pub ? (v_.dm_->pub + 4 * r) : nullptr;
+diff --git a/src/models/qwen4exp/decode/verify/record_moe.cpp b/src/models/qwen4exp/decode/verify/record_moe.cpp
+index b124c7eb2344e89686a745b81f9e8ff95efd2e5c..a49843ee6d33feb11e710ca8456fd1ef66beea8d 100644
+--- a/src/models/qwen4exp/decode/verify/record_moe.cpp
++++ b/src/models/qwen4exp/decode/verify/record_moe.cpp
+@@ -115,7 +115,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
+                 ga.landed_stop = v_.dm_->m_w + 60;
+             }
+             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
+-        } else if (v_.dm_->vram >= 0) {
++        } else if (v_.dm_->vram >= 0 && n <= kVerifyMaxT) {
+             v_.landed_glue_ = false;
+             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
+                          (int) cap);
+diff --git a/src/models/qwen4exp/kernels/dense_tc.cu b/src/models/qwen4exp/kernels/dense_tc.cu
+index f74be699b052173869a13f8dff58768b1f537cc2..14ebd3cbd551a0698c83f8a9960dbc4a3dbdbe1d 100644
+--- a/src/models/qwen4exp/kernels/dense_tc.cu
++++ b/src/models/qwen4exp/kernels/dense_tc.cu
+@@ -1307,6 +1307,15 @@ bool dense_tc_type_on(int t) noexcept {
+ 
+ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+ #if BASALT_CUDA_CC >= 80
++    if (ncols > kMaxCols && ncols <= 2 * kMaxCols && n_in > 0 && n_in % 32 == 0 && x != nullptr && y != nullptr) {
++        const size_t x_col_bytes = (size_t) (n_in / 32) * 36;
++        for (int c0 = 0; c0 < ncols; c0 += kMaxCols) {
++            const int nc = ncols - c0 < kMaxCols ? ncols - c0 : kMaxCols;
++            dense_tc(type, w, static_cast<const uint8_t*>(x) + (size_t) c0 * x_col_bytes,
++                     y + (size_t) c0 * n_out, n_in, n_out, nc, stream);
++        }
++        return;
++    }
+     if (!dense_tc_supported(type, n_in, n_out, w) || ncols < 1 || ncols > kMaxCols || n_out < 1 || ((uintptr_t) w & 3) != 0 ||
+         ((uintptr_t) x & 3) != 0) {
+         basalt::log::error("basalt", "dense_tc: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out, ncols);
+@@ -1353,6 +1362,18 @@ bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
+ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
+                    const void* x_q8_1, int n_in, int ncols, void* stream) {
+ #if BASALT_CUDA_CC >= 80
++    if (ncols > kMaxCols && ncols <= 2 * kMaxCols && n_in > 0 && n_in % 32 == 0 &&
++        x_q8_1 != nullptr && y0 != nullptr && y1 != nullptr) {
++        const size_t x_col_bytes = (size_t) (n_in / 32) * 36;
++        for (int c0 = 0; c0 < ncols; c0 += kMaxCols) {
++            const int nc = ncols - c0 < kMaxCols ? ncols - c0 : kMaxCols;
++            dense_tc_pair(t0, w0, y0 + (size_t) c0 * n_out0, n_out0,
++                          t1, w1, y1 + (size_t) c0 * n_out1, n_out1,
++                          static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
++                          n_in, nc, stream);
++        }
++        return;
++    }
+     if (!dense_tc_pair_supported(t0, t1, n_in) || ncols < 1 || ncols > kMaxCols || n_out0 < 1 || n_out1 < 1 ||
+         ((uintptr_t) w0 & 15) != 0 || ((uintptr_t) w1 & 15) != 0 || ((uintptr_t) x_q8_1 & 3) != 0) {
+         basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
+diff --git a/src/models/qwen4exp/kernels/fused_gr.cu b/src/models/qwen4exp/kernels/fused_gr.cu
+index 9928c3c4eb43aee7677139cf75d86e6437dd0974..a0397f264d9895ee5a73a1498fe6e1837f048487 100644
+--- a/src/models/qwen4exp/kernels/fused_gr.cu
++++ b/src/models/qwen4exp/kernels/fused_gr.cu
+@@ -793,6 +793,16 @@ std::atomic<int> g_variant[64];
+ 
+ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
+                          int stamp_i0) {
++    if (n_tok > kFusedGrMaxT && n_tok <= 2 * kFusedGrMaxT && a != nullptr && xn_scratch != nullptr) {
++        const auto& geo = basalt::core::active_geometry();
++        const size_t xn_stride = (size_t) geo.hc * (size_t) geo.n_embd;
++        for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
++            const int chunk = std::min(kFusedGrMaxT, n_tok - t0);
++            fused_gr_read_multi(a + t0, chunk, xn_scratch + (size_t) t0 * xn_stride, stream,
++                                t0 == 0 ? stamp_buf : nullptr, stamp_i0);
++        }
++        return;
++    }
+     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
+         basalt::log::error("basalt", "fused_gr_read_multi: invalid arguments");
+         std::exit(1);
+diff --git a/src/models/qwen4exp/kernels/hc_fused.cu b/src/models/qwen4exp/kernels/hc_fused.cu
+index c8a2f3c94374fdf233016472dd00b51a042afff2..f2ff4581345805883902b85702ab401fb12ff75b 100644
+--- a/src/models/qwen4exp/kernels/hc_fused.cu
++++ b/src/models/qwen4exp/kernels/hc_fused.cu
+@@ -1704,6 +1704,30 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
+         std::exit(1);
+     }
+     const DevInfo& d = dev_info();
++    if (d.ok && a.T > MAXT && a.T <= 2 * MAXT && a.w_router == nullptr && a.pub_ctr == nullptr &&
++        a.w_gate_sh == nullptr && a.xq_sh == nullptr) {
++        const size_t xq_row_bytes = (size_t) (N / 32) * 36;
++        for (int t0 = 0; t0 < a.T; t0 += MAXT) {
++            HcFusedArgs sub = a;
++            sub.T = std::min(MAXT, a.T - t0);
++            sub.R = a.R + (size_t) t0 * HC * N;
++            sub.R_out = a.R_out + (size_t) t0 * HC * N;
++            if (a.bo_prev != nullptr) sub.bo_prev = a.bo_prev + (size_t) t0 * N;
++            if (a.inj_prev != nullptr) sub.inj_prev = a.inj_prev + (size_t) t0 * HC;
++            if (a.lo != nullptr) sub.lo = a.lo + (size_t) t0 * LR;
++            if (a.rs != nullptr) sub.rs = a.rs + (size_t) t0 * HC;
++            if (a.inject_out != nullptr) sub.inject_out = a.inject_out + (size_t) t0 * HC;
++            if (a.mixed != nullptr) sub.mixed = a.mixed + (size_t) t0 * N;
++            if (a.xn != nullptr) sub.xn = a.xn + (size_t) t0 * HC * N;
++            if (a.xq != nullptr) sub.xq = static_cast<uint8_t*>(a.xq) + (size_t) t0 * xq_row_bytes;
++            if (t0 + sub.T < a.T) {
++                sub.next_early = false;
++                for (int r = 0; r < 4; ++r) { sub.pf[r] = nullptr; sub.pf_bytes[r] = 0; }
++            }
++            HC_FUSED_READ(sub, stream);
++        }
++        return;
++    }
+     if (!d.ok || a.T < 1 || a.T > MAXT || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
+         !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
+         (a.w_router && (!a.logits || !a.ids || !a.weights)) || (a.apply && a.inj_prev == a.inject_out) ||
+diff --git a/src/models/qwen4exp/kernels/ple.cu b/src/models/qwen4exp/kernels/ple.cu
+index a7e8a9dd057a70050469e20c1132b556a52e6fed..ad171655677de7b46abf22e3cb855832f7af5f9d 100644
+--- a/src/models/qwen4exp/kernels/ple.cu
++++ b/src/models/qwen4exp/kernels/ple.cu
+@@ -200,7 +200,7 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
+ }
+ 
+ void ple_key_rows(const float* emb, int T, const PleWeights& w, float* key, void* q8_1, void* stream) {
+-    if (!emb || !key || !stream || T < 1 || T > 8) throw std::invalid_argument("ple_key_rows: null input or rows outside 1..8");
++    if (!emb || !key || !stream || T < 1 || T > 16) throw std::invalid_argument("ple_key_rows: null input or rows outside 1..16");
+     const int n_embd = ple_n_embd(), hc_dim = ple_hc_dim();
+     if (w.key_bf16 != nullptr) {
+         bf16_gemv_fp32_mmvf_multi(emb, n_embd, w.key_bf16, key, hc_dim, n_embd, hc_dim, T, stream);
+diff --git a/src/models/qwen4exp/kernels/q5k_head.cu b/src/models/qwen4exp/kernels/q5k_head.cu
+index de9d23a4eb14262994ba5fd28c50b30014c26b26..51de4bf6b21c997f7a71f40f383e5f4c1dcf7a9c 100644
+--- a/src/models/qwen4exp/kernels/q5k_head.cu
++++ b/src/models/qwen4exp/kernels/q5k_head.cu
+@@ -371,8 +371,9 @@ void launch_nc(const void* w, const void* x, float* y, int n_in, int n_out, cuda
+ }  // namespace
+ 
+ bool q5k_head_supported(int n_in, int ncols) {
+-    return n_in > 0 && n_in % QK == 0 && n_in / QK <= 64 && ncols >= 1 && ncols <= 8 &&
+-           (size_t) ncols * (n_in / Q8K) * XS * sizeof(int4) <= 96 * 1024;
++    const int chunk = ncols < 8 ? ncols : 8;
++    return n_in > 0 && n_in % QK == 0 && n_in / QK <= 64 && ncols >= 1 && ncols <= 16 &&
++           (size_t) chunk * (n_in / Q8K) * XS * sizeof(int4) <= 96 * 1024;
+ }
+ 
+ size_t q5k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }
+@@ -421,6 +422,15 @@ void q5k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
+         basalt::log::error("basalt", "q5k_head_mmvq: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
+         std::exit(1);
+     }
++    if (ncols > 8) {
++        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
++        for (int c0 = 0; c0 < ncols; c0 += 8) {
++            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
++            q5k_head_mmvq(weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
++                          y + (size_t) c0 * n_out, n_in, n_out, nc, stream);
++        }
++        return;
++    }
+     const auto s = (cudaStream_t) stream;
+     switch (ncols) {
+         case 1: launch_nc<1>(weights, x_q8_1, y, n_in, n_out, s); break;
+diff --git a/src/models/qwen4exp/kernels/q6k_head.cu b/src/models/qwen4exp/kernels/q6k_head.cu
+index 0b98ec51e11f4f9adc276c8683aba96e46bf35c8..9f5e03a0a306b585ddd106592cd44c7bdc961114 100644
+--- a/src/models/qwen4exp/kernels/q6k_head.cu
++++ b/src/models/qwen4exp/kernels/q6k_head.cu
+@@ -882,7 +882,7 @@ void launch_vhead_bpr(const void* proxy, const void* weights, const void* x_q8_1
+ 
+ }  // namespace
+ 
+-bool q6k_head_supported(int n_in, int ncols) { return (n_in == 2048 || n_in == 2560) && ncols >= 1 && ncols <= 8; }
++bool q6k_head_supported(int n_in, int ncols) { return (n_in == 2048 || n_in == 2560) && ncols >= 1 && ncols <= 16; }
+ 
+ size_t q6k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }
+ 
+@@ -905,6 +905,16 @@ bool q6k_head_mmvq_rows_multi(const void* weights, const int32_t* rows, const vo
+                               int n_rows, int ncols, void* stream) {
+     if (!q6k_head_supported(n_in, ncols) || n_rows <= 0 || !weights || !rows || !x_q8_1 || !y || !stream)
+         return false;
++    if (ncols > 8) {
++        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
++        for (int c0 = 0; c0 < ncols; c0 += 8) {
++            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
++            if (!q6k_head_mmvq_rows_multi(weights, rows, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
++                                          y + (size_t) c0 * n_rows, n_in, n_rows, nc, stream))
++                return false;
++        }
++        return true;
++    }
+     const auto s = (cudaStream_t) stream;
+     if (n_in == 2048) launch_rows_mapped_bpr<8>(weights, rows, x_q8_1, y, n_rows, ncols, s);
+     else launch_rows_mapped_bpr<10>(weights, rows, x_q8_1, y, n_rows, ncols, s);
+@@ -921,6 +931,15 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
+         basalt::log::error("basalt", "q6k_head_mmvq: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
+         std::exit(1);
+     }
++    if (ncols > 8) {
++        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
++        for (int c0 = 0; c0 < ncols; c0 += 8) {
++            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
++            q6k_head_mmvq(weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
++                          y + (size_t) c0 * n_out, n_in, n_out, nc, stream);
++        }
++        return;
++    }
+     const auto s = (cudaStream_t) stream;
+     if (n_in == 2048) launch_mmvq_bpr<8>(weights, x_q8_1, y, n_out, ncols, s);
+     else launch_mmvq_bpr<10>(weights, x_q8_1, y, n_out, ncols, s);
+@@ -1018,15 +1037,25 @@ void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream,
+ size_t q6k_vhead_scratch_bytes() { return sizeof(VScratch); }
+ 
+ bool q6k_vhead_supported(int n_in, int n_out, int ncols) {
+-    return (n_in == 2048 || n_in == 2560) && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 && ncols <= 8;
++    return (n_in == 2048 || n_in == 2560) && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 && ncols <= 16;
+ }
+ 
+ void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                void* scratch, void* stream, const int* col_from) {
+-    if (!q6k_vhead_supported(n_in, n_out, ncols) || !proxy || !weights || !x_q8_1 || !y || !scratch) {
++    if (!q6k_vhead_supported(n_in, n_out, ncols) || (ncols > 8 && col_from != nullptr) ||
++        !proxy || !weights || !x_q8_1 || !y || !scratch) {
+         basalt::log::error("basalt", "q6k_vhead: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
+         std::exit(1);
+     }
++    if (ncols > 8) {
++        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
++        for (int c0 = 0; c0 < ncols; c0 += 8) {
++            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
++            q6k_vhead(proxy, weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
++                      y + (size_t) c0 * n_out, n_in, n_out, nc, scratch, stream, nullptr);
++        }
++        return;
++    }
+     const auto s = (cudaStream_t) stream;
+     VScratch* vs = (VScratch*) scratch;
+     if (n_in == 2048) launch_vhead_bpr<8>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+diff --git a/src/models/qwen4exp/kernels/q80_vhead.cu b/src/models/qwen4exp/kernels/q80_vhead.cu
+index b445400697a81f0bfe67a0dba928774f18fabaf2..37b67db967882d1470e58a2c4ca8beaed9616283 100644
+--- a/src/models/qwen4exp/kernels/q80_vhead.cu
++++ b/src/models/qwen4exp/kernels/q80_vhead.cu
+@@ -819,6 +819,15 @@ void q80p_unpack(void* rows, int64_t n, void* stream, int n_in) {
+ }
+ 
+ void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
++    if (ncols > 8 && ncols <= 16 && (n_in == 2048 || n_in == 2560) && x_q8_1 != nullptr && y != nullptr) {
++        const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(Q81Block);
++        for (int c0 = 0; c0 < ncols; c0 += 8) {
++            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
++            dispatch(weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
++                     y + (size_t) c0 * n_out, n_in, n_out, nc, nullptr, nullptr, stream, "q80p_mmvq", n_out);
++        }
++        return;
++    }
+     dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out);
+ }
+ 
+@@ -879,7 +888,18 @@ void q80p_vhead(const void* weights, const void* x_q8_1, float* y, int n_in, int
+         basalt::log::error("basalt", "q80p_vhead: no list length");
+         std::exit(1);
+     }
+-    dispatch(weights, x_q8_1, y, n_in, n_out, ncols, k, scratch, stream, "q80p_vhead", n_screen < 0 ? n_out : n_screen,
++    const int n_scr = n_screen < 0 ? n_out : n_screen;
++    if (ncols > 8 && ncols <= 16 && link_pub == nullptr && link_sub == nullptr &&
++        (n_in == 2048 || n_in == 2560) && x_q8_1 != nullptr && y != nullptr) {
++        const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(Q81Block);
++        for (int c0 = 0; c0 < ncols; c0 += 8) {
++            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
++            dispatch(weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
++                     y + (size_t) c0 * n_out, n_in, n_out, nc, k, scratch, stream, "q80p_vhead", n_scr);
++        }
++        return;
++    }
++    dispatch(weights, x_q8_1, y, n_in, n_out, ncols, k, scratch, stream, "q80p_vhead", n_scr,
+              link_pub, link_sub);
+ }
+ 
+diff --git a/src/models/qwen4exp/kernels/shared_expert.cu b/src/models/qwen4exp/kernels/shared_expert.cu
+index 9ba05ef3e66575728ecf761f5552caf8e9a7160d..07e56e36c41dbf1c5f0c0a6178eb3abdccf9b26c 100644
+--- a/src/models/qwen4exp/kernels/shared_expert.cu
++++ b/src/models/qwen4exp/kernels/shared_expert.cu
+@@ -187,9 +187,9 @@ void shared_expert_proj_rows(int n_tok, const NativeSharedWeights& nw, float* ga
+ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
+                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
+                          int64_t n_ff, void* stream, bool defer_gate_scale) {
+-    if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
++    if (n_tok < 1 || n_tok > 16 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
+         n_embd <= 0 || n_ff <= 0 || n_embd > INT_MAX || n_ff > INT_MAX)
+-        throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
++        throw std::invalid_argument("shared_expert_multi: needs 1..16 tokens, native weights, scratch and a stream");
+     cudaStream_t cs = (cudaStream_t) stream;
+     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+     shared_expert_proj_rows(n_tok, nw, gate, up, out, (int) n_embd, (int) n_ff, stream, nullptr, nullptr);
+@@ -217,10 +217,10 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
+ 
+ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
+                               int64_t n_embd, int64_t n_ff, void* stream, void* stream2, void* join) {
+-    if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
++    if (n_tok < 1 || n_tok > 16 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
+         n_embd <= 0 || n_ff <= 0 || n_embd > INT_MAX || n_ff > INT_MAX ||
+         (stream2 != nullptr && join == nullptr))
+-        throw std::invalid_argument("shared_expert_multi_rows: needs 1..8 tokens, native weights, rows and a stream");
++        throw std::invalid_argument("shared_expert_multi_rows: needs 1..16 tokens, native weights, rows and a stream");
+     shared_expert_proj_rows(n_tok, nw, gate, up, out, (int) n_embd, (int) n_ff, stream, stream2, join);
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + cudaGetErrorString(e));
+diff --git a/src/models/qwen4exp/load/cache_size.cpp b/src/models/qwen4exp/load/cache_size.cpp
+index 31b7e6fce6233a19253c7e921a2dbeeddfbdbae8..f8d2915922f96ba63d572fbfb955d8a93009e480 100644
+--- a/src/models/qwen4exp/load/cache_size.cpp
++++ b/src/models/qwen4exp/load/cache_size.cpp
+@@ -105,7 +105,7 @@ int cache_size(Context& context) {
+         // window rows, and beside it the streams, the plan and the batch slots' window state, come out of the reserve too,
+         // so the free VRAM after loading is the reserve itself
+         constexpr int64_t kWindowStateMib = 40;
+-        const int win_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
++        const int win_t = verify_window_max_t(o, (int) g.n_expert_used);
+         if (o.serve)
+             context.window_arena_planned =
+                 basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr, win_t);
+diff --git a/src/models/qwen4exp/serve/verify.cpp b/src/models/qwen4exp/serve/verify.cpp
+index c7392d4e65b4d5d38081c123ccb2785dfe776eeb..236dbdba56adbf0f7d6741bd5d734330a6075aff 100644
+--- a/src/models/qwen4exp/serve/verify.cpp
++++ b/src/models/qwen4exp/serve/verify.cpp
+@@ -57,12 +57,13 @@ int QfnRuntime::init_verify() {
+ 
+     pair_snap = nullptr;
+ 
++    const int win_t = verify_window_max_t(o, (int) g.n_expert_used);
+     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
+     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
+     pipe_on = pipe_want && n_stages == 2;
+ 
+     if (n_stages > 1) {
+-        const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
++        const size_t hb = (size_t) win_t *
+                           (size_t) basalt::core::Verifier::handoff_floats(g) * sizeof(float);
+         std::vector<float*> hand((size_t) n_stages - 1, nullptr);
+         for (float*& h : hand) {
+@@ -89,7 +90,7 @@ int QfnRuntime::init_verify() {
+         for (int st = 1; st < n_stages; ++st) {
+             bool ok_s = false;
+             if (split_same) {
+-                ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err);
++                ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_t, err);
+             } else {
+                 GpuStage& gs = *stages[(size_t) st - 1];
+                 const basalt::core::OnDevice on(gs.dev);
+@@ -101,7 +102,7 @@ int QfnRuntime::init_verify() {
+                 vs.slot_off = gs.cache.slot_offsets();
+                 vs.n_slots = gs.cache.slots();
+                 if (!fixed_experts(vs, gs.dev)) return 1;
+-                ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, std::max({o.spec, o.batch, 2}), err);
++                ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, win_t, err);
+                 split_drive.cache_base[st] = gs.cache.device_slot(0);
+                 split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
+                 split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
+@@ -140,7 +141,7 @@ int QfnRuntime::init_verify() {
+             vs.slot_off = gs.cache.slot_offsets();
+             vs.n_slots = gs.cache.slots();
+             if (!fixed_experts(vs, gs.dev)) return 1;
+-            if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
++            if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, win_t, err)) {
+                 basalt::log::error("basalt serve", "pipelined windows, stage 2: %s", err.c_str());
+                 return 1;
+             }
+@@ -163,7 +164,7 @@ int QfnRuntime::init_verify() {
+     ver.set_cpu_warm(drive.d.pool, drive.d.src);
+     ver.set_dflash2(dflash2_on ? &dflash2 : nullptr);
+     sp.set_dflash2(dflash2_on ? &dflash2 : nullptr);
+-    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err) ||
++    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_t, err) ||
+         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err))) {
+         basalt::log::error("basalt serve", "%s", err.c_str());
+         return 1;
+@@ -171,7 +172,7 @@ int QfnRuntime::init_verify() {
+     if (window_arena_planned != 0 && ver.arena_held() != window_arena_planned)
+         basalt::log::warn("basalt serve", "verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
+                           (double) ver.arena_held() / 1048576.0, (double) window_arena_planned / 1048576.0);
+-    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
++    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_t, err)) {
+         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
+         return 1;
+     }
+-- 
+2.39.5
+

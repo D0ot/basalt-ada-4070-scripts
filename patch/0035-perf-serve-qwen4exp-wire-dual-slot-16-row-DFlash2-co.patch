@@ -1,0 +1,650 @@
+From b3f7eaa0bcdabc720592aa09a276cc402bbc61c4 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 04:41:00 +0000
+Subject: [PATCH 35/35] perf(serve,qwen4exp): wire dual-slot 16-row DFlash2
+ concurrent decoding and per-slot DraftPolicy lifecycle
+
+---
+ CMakeLists.txt                                |   4 +
+ src/models/qwen4exp/serve/batch.cpp           |  25 +++-
+ src/models/qwen4exp/serve/conversation.cpp    |   4 +
+ src/models/qwen4exp/serve/prompt_read.cpp     |   2 +
+ src/models/qwen4exp/serve/qfn_finish.cpp      |  14 +-
+ src/models/qwen4exp/serve/qfn_restore.cpp     |  21 ++-
+ src/models/qwen4exp/serve/qfn_state.hpp       |   9 +-
+ src/models/qwen4exp/serve/slot_session.cpp    | 100 +++++++++++--
+ src/models/qwen4exp/serve/slots.cpp           |  19 ++-
+ src/models/qwen4exp/serve/tier_profile.cpp    |   4 +-
+ src/program/serve/batch_round.cpp             |   2 +-
+ .../qwen4exp/dual_dflash2_plan_test.cpp       | 138 ++++++++++++++++++
+ 12 files changed, 305 insertions(+), 37 deletions(-)
+ create mode 100644 tests/models/qwen4exp/dual_dflash2_plan_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3c78d75d113f6725c9d0ea6ed0ab5b37d23ce6ec..baf038d4b4186e9bfc21e28e0b7246869ce4bb6e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1510,6 +1510,10 @@ basalt_gpu_test(NAME qsa_parity COMMAND qsa_parity --selftest)
+ 
+ # the QSA top-k the engine dispatches against the original kernel: identical ids on both sides of the register
+ # kernel's reach, with tied and with equal scores (synthetic, no model)
++add_executable(dual_dflash2_plan_test tests/models/qwen4exp/dual_dflash2_plan_test.cpp src/spec/draft_policy.cpp)
++target_include_directories(dual_dflash2_plan_test PRIVATE include src)
++add_test(NAME dual_dflash2_plan_test COMMAND dual_dflash2_plan_test)
++
+ add_executable(qsa_scores_parity tests/models/qwen4exp/kernels/qsa_scores_parity.cpp)
+ target_include_directories(qsa_scores_parity PRIVATE ${_gpu_include_directories})
+ target_link_libraries(qsa_scores_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+diff --git a/src/models/qwen4exp/serve/batch.cpp b/src/models/qwen4exp/serve/batch.cpp
+index 8e7a953feb3bb67c19dd98a622028c56163b76af..11dcc6dc84ee0e3b758829b41ff205b4f138b0f8 100644
+--- a/src/models/qwen4exp/serve/batch.cpp
++++ b/src/models/qwen4exp/serve/batch.cpp
+@@ -17,7 +17,7 @@ uint64_t QfnRuntime::row_hash(int t) {
+ 
+ // one round of the active slots (the shared rounds): an idle slot is not touched, so it keeps the conversation it holds
+ bool QfnRuntime::next_batch_window() {
+-    constexpr int MR = basalt::kernels::kVerifyMaxT;
++    const int MR = std::min(basalt::kernels::kBatchVerifyMaxT, std::max(ver.max_t(), basalt::kernels::kVerifyMaxT));
+     if (loan_return_.residency_pending) {
+         std::string lerr;
+         if (!finish_loan_return(true, lerr)) { std::printf("ERR %s\n", lerr.c_str()); return false; }
+@@ -153,16 +153,17 @@ bool QfnRuntime::next_batch_window() {
+ // One window of the slots' segments on the verifier: segment i is reqs[i] in slot ss[i]'s state.  The last window's
+ // commit lands first; each row's pick goes to win_out.
+ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
+-    constexpr int MR = basalt::kernels::kVerifyMaxT;
++    constexpr int MR = basalt::kernels::kBatchVerifyMaxT;
++    const int row_lim = std::min(MR, ver.max_t());
+     if (!commit_settle(e)) return false;
+     int slots[MR] = {}, lens[MR] = {};
+     int64_t pos[MR] = {};
+     int32_t tok[MR] = {};
+     int R = 0, pen_h = 0;
+-    if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
++    if (n < 1 || n > row_lim) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
+     for (int i = 0; i < n; ++i) {
+         const basalt::model::DecodeRequest& r = reqs[i];
+-        if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
++        if (r.n_tokens < 1 || R + r.n_tokens > row_lim) { e = "a batch window of more than " + std::to_string(row_lim) + " rows"; return false; }
+         QfnSlotSession& s = *ss[i];
+         slots[i] = s.b_;
+         lens[i] = r.n_tokens;
+@@ -217,7 +218,8 @@ bool QfnRuntime::commit_settle(std::string& e) {
+     if (!commit_open) return true;
+     commit_open = false;
+     const Clock::time_point c0 = Clock::now();
+-    const bool ok = ver.commit_slots_end(e);
++    bool ok = ver.commit_slots_end(e);
++    if (ok && dflash2_on) ok = dflash2.sync_commit(ver.stream(), e);
+     bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
+     return ok;
+ }
+@@ -229,10 +231,17 @@ int QfnRuntime::init_batch() {
+     for (int b = 0; b < (int) bs.size(); ++b) slot_ss.push_back(std::make_unique<QfnSlotSession>(*this, b));
+     kv_wait.assign(bs.size(), 0);
+     commit_open = false;
+-    // the real MTP drafts in the batch windows (a draft K/V per slot); the scripted test drive keeps its own
+-    batch_spec = mtp_on && mtp.main_store() > 0 && o.batch > 0;
++    // the real DFlash2 or MTP drafts in the batch windows (a draft K/V store per slot); the scripted test drive keeps its own
++    batch_spec = o.batch > 0 && ((mtp_on && mtp.main_store() > 0) || (dflash2_on && dflash2.main_store() > 0));
+     S_all = S;
+-    bpolicy.emplace(S, 0.03, false);   // the lookup-or-MTP choice, costs per row
++    if (dflash2_on) {
++        const double total_e = std::max(1.0, (double) g.n_layers * (double) g.n_expert);
++        const double off_card = std::clamp(1.0 - (double) xcache.slots() / total_e, 0.0, 1.0);
++        bpolicy.emplace(S, 0.03, true, off_card, true);
++    } else {
++        bpolicy.emplace(S, 0.03, false);   // the lookup-or-MTP choice, costs per row
++    }
++    for (auto& us : slot_ss) us->reset();
+     bt_draft = 0;
+     bt_slotwin = 0;
+     bt_dr_off = 0;
+diff --git a/src/models/qwen4exp/serve/conversation.cpp b/src/models/qwen4exp/serve/conversation.cpp
+index a2487937d2ecd598575a9476aa52e5765bf0704b..24dff6a7b720253e3fa4d08ae03520b5f7b6c4bf 100644
+--- a/src/models/qwen4exp/serve/conversation.cpp
++++ b/src/models/qwen4exp/serve/conversation.cpp
+@@ -566,6 +566,10 @@ int QfnRuntime::init_conversations() {
+         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
+         const bool batched = mtp_on && !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
+         if (!e.empty() || (mtp_on && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
++        if (dflash2_on) {
++            dflash2.note_tokens(nxt.data(), (int) T);
++            if (ov_active && !dflash2.flush_deferred_prefill(ver.stream(), e)) return false;
++        }
+         // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
+         const int64_t done = p0 + T;
+         pp_reached = done;
+diff --git a/src/models/qwen4exp/serve/prompt_read.cpp b/src/models/qwen4exp/serve/prompt_read.cpp
+index 92e70ca1f9182fbd154fc692c862247eb567f3ee..6eacabbe8fcb81395cb126098b873843e4b11198 100644
+--- a/src/models/qwen4exp/serve/prompt_read.cpp
++++ b/src/models/qwen4exp/serve/prompt_read.cpp
+@@ -62,6 +62,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
+         };
+         runtime_.sp.should_stop = [&] { return abort_read.load() || (orig_stop && orig_stop()); };
+         runtime_.ov_active = true;
++        if (runtime_.dflash2_on) runtime_.dflash2.set_defer_prefill_commit(true);
+         std::thread th([&] {
+             const basalt::core::OnDevice on(0);
+             ok = runtime_.sp.run(ids.data() + a0, b0 - a0, a0, terr);
+@@ -121,6 +122,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
+             }
+         }
+         th.join();
++        if (runtime_.dflash2_on) runtime_.dflash2.set_defer_prefill_commit(false);
+         runtime_.ov_active = false;
+         basalt::log::info("basalt batch", "overlapped prompt read: %lld windows (%.1f ms avg, %.0f ms max) beside "
+                              "%lld chunk jobs run between windows (%.1f ms avg, %.0f ms max)",
+diff --git a/src/models/qwen4exp/serve/qfn_finish.cpp b/src/models/qwen4exp/serve/qfn_finish.cpp
+index e891457f6314a5d7748852c479f3af541dfc1674..f0fbcec00ac8aae94d71727217f187384d749ca9 100644
+--- a/src/models/qwen4exp/serve/qfn_finish.cpp
++++ b/src/models/qwen4exp/serve/qfn_finish.cpp
+@@ -59,7 +59,14 @@ bool QfnRequest::tiers_settle() {
+ 
+ // the draft layer's cell for the prompt's last token (it pairs with the first generated one)
+ bool QfnRequest::admit_draft() {
+-    return !runtime_.batch_spec || runtime_.mtp.prefill(runtime_.ver.final_R_all(), &x, 1, p - 1, runtime_.err);
++    if (!runtime_.batch_spec) return true;
++    if (runtime_.dflash2_on) {
++        runtime_.dflash2.note_tokens(&x, 1);
++        if (!runtime_.dflash2.commit_verify(1, p - 1, runtime_.ver.stream(), runtime_.err))
++            return false;
++        return runtime_.dflash2.sync_commit(runtime_.ver.stream(), runtime_.err);
++    }
++    return runtime_.mtp.prefill(runtime_.ver.final_R_all(), &x, 1, p - 1, runtime_.err);
+ }
+ 
+ void QfnRequest::slot_state_back(int slot) {
+@@ -70,7 +77,10 @@ void QfnRequest::slot_state_back(int slot) {
+ }
+ 
+ bool QfnRequest::slot_draft_keep(int slot) {
+-    return !runtime_.batch_spec || runtime_.mtp.copy_store(runtime_.mtp.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
++    if (!runtime_.batch_spec) return true;
++    return runtime_.dflash2_on
++        ? runtime_.dflash2.copy_store(runtime_.dflash2.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err)
++        : runtime_.mtp.copy_store(runtime_.mtp.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
+ }
+ 
+ void QfnRequest::slot_set_sampling(int slot) {
+diff --git a/src/models/qwen4exp/serve/qfn_restore.cpp b/src/models/qwen4exp/serve/qfn_restore.cpp
+index 1b3c6d052cfa198828fc01527ce5ce4c227ebe4c..3a9ab83854cfd41200d8efb4e5c48995564a2262 100644
+--- a/src/models/qwen4exp/serve/qfn_restore.cpp
++++ b/src/models/qwen4exp/serve/qfn_restore.cpp
+@@ -8,9 +8,14 @@ bool QfnRequest::cvec_wanted() const { return basalt::kernels::cvec().loaded() ?
+ void QfnRequest::set_cvec() { if (basalt::kernels::cvec().loaded()) basalt::kernels::cvec_set_enabled(want_cvec); }
+ void QfnRequest::select_view() { rview = &(runtime_.rviews[(size_t) std::max(slot_b, 0)]); }
+ bool QfnRequest::slot_draft_in(int slot) {
+-    if (runtime_.batch_spec && !runtime_.mtp.copy_store(slot, runtime_.mtp.main_store(), (int64_t) runtime_.live.size(), runtime_.err)) {
+-        runtime_.err.clear();
+-        return false;
++    if (runtime_.batch_spec) {
++        const bool ok = runtime_.dflash2_on
++            ? runtime_.dflash2.copy_store(slot, runtime_.dflash2.main_store(), (int64_t) runtime_.live.size(), runtime_.err)
++            : runtime_.mtp.copy_store(slot, runtime_.mtp.main_store(), (int64_t) runtime_.live.size(), runtime_.err);
++        if (!ok) {
++            runtime_.err.clear();
++            return false;
++        }
+     }
+     return true;
+ }
+@@ -38,11 +43,13 @@ bool QfnRequest::restore_begin() {
+ 
+ void QfnRequest::slot_draft_out() {
+         // this request drafts on the main sequence: the solo conversation's draft K/V waits in slot 0's store (the
+-        // solo session's) until the request ends, unless that store holds slot 0's own cached conversation
++        // solo session's) until the request ends, unless that store holds slot 0's own active or cached conversation
+         if (runtime_.batch_spec && !runtime_.solo_draft_in0 && runtime_.live_ok && !runtime_.live.empty() &&
+-            !runtime_.bs[0].cached) {
+-            if (runtime_.mtp.copy_store(runtime_.mtp.main_store(), 0, (int64_t) runtime_.live.size(), runtime_.err))
+-                runtime_.solo_draft_in0 = true;
++            !runtime_.bs[0].active && !runtime_.bs[0].cached) {
++            const bool ok = runtime_.dflash2_on
++                ? runtime_.dflash2.copy_store(runtime_.dflash2.main_store(), 0, (int64_t) runtime_.live.size(), runtime_.err)
++                : runtime_.mtp.copy_store(runtime_.mtp.main_store(), 0, (int64_t) runtime_.live.size(), runtime_.err);
++            if (ok) runtime_.solo_draft_in0 = true;
+             runtime_.err.clear();
+         }
+ }
+diff --git a/src/models/qwen4exp/serve/qfn_state.hpp b/src/models/qwen4exp/serve/qfn_state.hpp
+index fb38df47063a45a6698a8838af9978d17d3d4017..97c8527d87fb0b4c5e845dde155d883c3ada7c99 100644
+--- a/src/models/qwen4exp/serve/qfn_state.hpp
++++ b/src/models/qwen4exp/serve/qfn_state.hpp
+@@ -198,6 +198,9 @@ private:
+     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
+     // takes a draft chain when not every slot can), the drafts it made and their probabilities
+     basalt::core::DraftCumAdapt cum_;
++    std::optional<basalt::spec::DraftPolicy> dpolicy_;
++    Clock::time_point last_kept_t_{};
++    bool has_kept_t_ = false;
+     float eff_th_ = -1.0f;
+     double acc_ = 0.6;
+     int64_t since_draft_ = 0;
+@@ -308,7 +311,7 @@ private:
+     // tokens that row's pick follows, -1 padded in front.  Allocated once at the cap for the widest window; a
+     // request without penalties gets a null buffer and takes the byte-for-byte neutral path (no upload, no buffer
+     // handed to the sampler).
+-    static constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap* (size_t) basalt::kernels::kVerifyMaxT;
++    static constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap * (size_t) basalt::kernels::kBatchVerifyMaxT;
+     int32_t* d_hist{};
+     std::vector<int32_t> hist_stage{};
+     int hist_dev{};
+@@ -410,7 +413,7 @@ private:
+     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
+     int64_t chunk_full{};
+     int64_t kKvGrowCells{};
+-    static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifyMaxT + 64;   // a decoding session's next window
++    static constexpr int64_t kKvWindowCells = 2 * basalt::kernels::kBatchVerifyMaxT + 64;   // a decoding session's next window
+     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
+     int64_t kv_moves{};
+     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
+@@ -430,7 +433,7 @@ private:
+     // commit while it runs beside the drafts, and the slots whose next cells wait for a prompt read beside them
+     std::vector<std::unique_ptr<QfnSlotSession>> slot_ss{};
+     basalt::model::BatchShared slot_shared{};
+-    int32_t win_out[basalt::kernels::kVerifyMaxT] = {};
++    int32_t win_out[basalt::kernels::kBatchVerifyMaxT] = {};
+     int win_rows{};
+     int win_segs{};
+     bool commit_open{};
+diff --git a/src/models/qwen4exp/serve/slot_session.cpp b/src/models/qwen4exp/serve/slot_session.cpp
+index 13904aa22788537ef5cc1409c91c3129e3569d09..52d98d8eb354e89eb9e37d42892f763bffb12750 100644
+--- a/src/models/qwen4exp/serve/slot_session.cpp
++++ b/src/models/qwen4exp/serve/slot_session.cpp
+@@ -48,13 +48,21 @@ float slot_effective_cum_th(float base_th, double slot_acc, int active_count) no
+ 
+ void QfnSlotSession::reset() {
+     cum_ = basalt::core::DraftCumAdapt{};
++    has_kept_t_ = false;
++    if (rt_.dflash2_on) {
++        const double total_e = std::max(1.0, (double) rt_.g.n_layers * (double) rt_.g.n_expert);
++        const double off_card = std::clamp(1.0 - (double) rt_.xcache.slots() / total_e, 0.0, 1.0);
++        dpolicy_.emplace(rt_.S, 0.03, true, off_card, true);
++    } else {
++        dpolicy_.reset();
++    }
+     eff_th_ = -1.0f;
+     acc_ = 0.6;
+     since_draft_ = 0;
+     n_dr_ = 0;
+ }
+ 
+-int QfnSlotSession::batch_rows() const { return std::min(basalt::kernels::kVerifyMaxT, rt_.ver.max_t()); }
++int QfnSlotSession::batch_rows() const { return std::min(basalt::kernels::kBatchVerifyMaxT, rt_.ver.max_t()); }
+ int QfnSlotSession::max_window() const { return rt_.batch_spec ? rt_.S : 1; }
+ int64_t QfnSlotSession::batch_context() const { return rt_.slot_cap[(size_t) b_]; }
+ basalt::model::BatchShared& QfnSlotSession::batch_shared() { return rt_.slot_shared; }
+@@ -64,8 +72,8 @@ cudaStream_t QfnSlotSession::batch_stream() const { return rt_.ver.stream(); }
+ bool QfnSlotSession::batch_reserve(const basalt::model::DecodeRequest&, std::string& err) { return rt_.commit_settle(err); }
+ 
+ bool QfnSlotSession::batch_forward(const basalt::model::BatchView& v, std::string& err) {
+-    QfnSlotSession* ss[basalt::kernels::kVerifyMaxT] = {};
+-    if (v.n > basalt::kernels::kVerifyMaxT) { err = "a batch of more slots than the verifier's window"; return false; }
++    QfnSlotSession* ss[basalt::kernels::kBatchVerifyMaxT] = {};
++    if (v.n > basalt::kernels::kBatchVerifyMaxT) { err = "a batch of more slots than the verifier's window"; return false; }
+     for (int i = 0; i < v.n; ++i) ss[i] = static_cast<QfnSlotSession*>(v.ss[i]);   // the driver checked they are this model's
+     return rt_.slot_windows(ss, v.reqs, v.n, err);
+ }
+@@ -93,11 +101,12 @@ Result QfnSlotSession::decode_window(const basalt::model::DecodeRequest& r) {
+ // The prompt through the slot's own windows, each kept whole: exact and slow, for the batch check (a served prompt is read
+ // by the runtime's prompt path and copied into the slot).
+ Result QfnSlotSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
+-    std::vector<int32_t> picks((size_t) batch_rows());
++    const int step_cap = std::min(batch_rows(), basalt::kernels::kVerifyMaxT);
++    std::vector<int32_t> picks((size_t) step_cap);
+     for (int at = 0; at < r.n_tokens;) {
+         basalt::model::DecodeRequest d;
+         d.tokens = r.tokens + at;
+-        d.n_tokens = std::min(batch_rows(), r.n_tokens - at);
++        d.n_tokens = std::min(step_cap, r.n_tokens - at);
+         d.pos = r.pos + at;
+         d.row_tokens = picks.data();
+         basalt::model::ModelSession* self = this;
+@@ -114,13 +123,29 @@ Result QfnSlotSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
+ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) {
+     QfnRuntime& rt = rt_;
+     if (n != rt.win_segs) return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"};
+-    int nk[basalt::kernels::kVerifyMaxT] = {};
++    int nk[basalt::kernels::kBatchVerifyMaxT] = {};
++    basalt::core::Dflash2CommitSeg df_segs[basalt::kernels::kBatchVerifyMaxT] = {};
++    const Clock::time_point now_t = Clock::now();
+     for (int i = 0; i < n; ++i) {
+         QfnSlotSession& s = *static_cast<QfnSlotSession*>(sessions[i]);
+         if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
+         nk[i] = s.kept_ = kept[i];
+         const int a = kept[i] - 1, Tw = s.rows_;
+-        if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
++        if (rt.dflash2_on) {
++            rt.dflash2.note_tokens(rt.win_out + s.r0_, kept[i], s.b_);
++            df_segs[i] = {s.b_, s.r0_, kept[i], s.pos0_};
++            if (s.dpolicy_.has_value()) {
++                const double slot_ms = s.has_kept_t_
++                    ? std::clamp(std::chrono::duration<double, std::milli>(now_t - s.last_kept_t_).count(), 0.5, 250.0)
++                    : 0.0;
++                if (Tw > 1 && s.own_) s.dpolicy_->observe_window(s.dp_, Tw, a, slot_ms);
++                else if (slot_ms > 0.0) s.dpolicy_->observe_cost(Tw, slot_ms);
++            }
++            s.last_kept_t_ = now_t;
++            s.has_kept_t_ = true;
++        } else {
++            if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
++        }
+         if (Tw > 1) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
+         rt.bt_slotwin += 1;
+         rt.bt_tokens += kept[i];
+@@ -133,10 +158,16 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
+     std::string err;
+     const Clock::time_point c0 = Clock::now();
+     if (rt.batch_spec) {
++        if (rt.dflash2_on && !rt.dflash2.commit_verify_segs(df_segs, n, nullptr, err))
++            return {Status::Error, err};
+         if (!rt.ver.commit_slots_begin(nk, err)) return {Status::Error, err};
+         rt.commit_open = true;
+-    } else if (!rt.ver.commit_slots(nk, err)) {
+-        return {Status::Error, err};
++    } else {
++        if (rt.dflash2_on && rt.dflash2.main_store() > 0 &&
++            (!rt.dflash2.commit_verify_segs(df_segs, n, nullptr, err) ||
++             !rt.dflash2.sync_commit(rt.ver.stream(), err)))
++            return {Status::Error, err};
++        if (!rt.ver.commit_slots(nk, err)) return {Status::Error, err};
+     }
+     rt.bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
+     return {};
+@@ -151,7 +182,7 @@ Result QfnSlotSession::draft_begin(int32_t anchor, int64_t pos, int n) {
+ // commit.  When not every slot can verify drafts (the window holds as many rows as slots), the slots likeliest to use
+ // them draft and the others only advance their draft K/V.
+ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t*, const int64_t* pos, const int* want, int count) {
+-    constexpr int MR = basalt::kernels::kVerifyMaxT;
++    constexpr int MR = basalt::kernels::kBatchVerifyMaxT;
+     QfnRuntime& rt = rt_;
+     if (!rt.batch_spec) return {Status::NotImplemented, "qwen4exp: the slots draft nothing"};
+     if (count < 1 || count > MR) return {Status::Error, "qwen4exp: drafts for more slots than a window holds"};
+@@ -162,12 +193,55 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+     }
+     const Clock::time_point d0 = Clock::now();
+     std::string err;
++    if (rt.dflash2_on) {
++        const int max_dr = std::min(rt.S_mtp - 1, rt.dflash2.max_drafts());
++        if (max_dr <= 0 || count > basalt::core::QfnDflash2::kMaxBatchSlots) {
++            for (int i = 0; i < count; ++i) ss[i]->n_dr_ = 0;
++            if (!rt.commit_settle(err)) return {Status::Error, err};
++            return {};
++        }
++        constexpr int kOutStride = basalt::spec::DraftPolicy::kMaxT;
++        int stores[basalt::core::QfnDflash2::kMaxBatchSlots] = {};
++        int32_t anchors_df[basalt::core::QfnDflash2::kMaxBatchSlots] = {};
++        int64_t pos_df[basalt::core::QfnDflash2::kMaxBatchSlots] = {};
++        int req_df[basalt::core::QfnDflash2::kMaxBatchSlots] = {};
++        float temps_df[basalt::core::QfnDflash2::kMaxBatchSlots] = {};
++        uint64_t seeds_df[basalt::core::QfnDflash2::kMaxBatchSlots] = {};
++        int32_t out_ids[basalt::core::QfnDflash2::kMaxBatchSlots * kOutStride] = {};
++        float out_probs[basalt::core::QfnDflash2::kMaxBatchSlots * kOutStride] = {};
++        for (int i = 0; i < count; ++i) {
++            QfnSlotSession& s = *ss[i];
++            stores[i] = s.b_;
++            anchors_df[i] = rt.win_out[s.r0_ + s.kept_ - 1];
++            pos_df[i] = pos[i];
++            req_df[i] = (want != nullptr && want[i] > 0) ? std::min(max_dr, want[i]) : max_dr;
++            const auto& sp = rt.slot_sampling[(size_t) s.b_];
++            temps_df[i] = sp.greedy ? 0.0f : sp.temperature;
++            seeds_df[i] = sp.seed;
++        }
++        if (!rt.dflash2.draft_batch(stores, anchors_df, pos_df, req_df, count,
++                                    out_ids, out_probs, kOutStride, nullptr, err,
++                                    temps_df, seeds_df))
++            return {Status::Error, err};
++        for (int i = 0; i < count; ++i) {
++            QfnSlotSession& s = *ss[i];
++            const int nd = req_df[i];
++            std::copy(out_ids + i * kOutStride, out_ids + i * kOutStride + nd, s.dr_);
++            std::copy(out_probs + i * kOutStride, out_probs + i * kOutStride + nd, s.dp_);
++            s.n_dr_ = nd;
++            s.since_draft_ = 0;
++        }
++        rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
++        if (!rt.commit_settle(err)) return {Status::Error, err};
++        return {};
++    }
+     int ord[MR];
+     for (int i = 0; i < count; ++i) ord[i] = i;
+     sort_small(ord, count, [&](int x1, int x2) {
+         return ss[x1]->acc_ + 0.05 * (double) ss[x1]->since_draft_ > ss[x2]->acc_ + 0.05 * (double) ss[x2]->since_draft_;
+     });
+-    const int nfull = std::min(count, MR - count);
++    const int mtp_cap = std::min(MR, basalt::kernels::kVerifyMaxT);
++    const int nfull = std::max(0, std::min(count, mtp_cap - count));
+     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
+     if (Rw == nullptr) return {Status::Error, err};
+     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
+@@ -214,6 +288,10 @@ Result QfnSlotSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
+ 
+ // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
+ int QfnSlotSession::own_window(const float* chance, int n) const {
++    if (rt_.dflash2_on && dpolicy_.has_value()) {
++        const int max_dr = std::min({n, rt_.S_mtp - 1, rt_.dflash2.max_drafts()});
++        return max_dr > 0 ? std::clamp(dpolicy_->window(chance, max_dr), 1, 1 + max_dr) : 1;
++    }
+     const float th = eff_th_ > 0.0f ? eff_th_ : cum_.th();
+     int T = 1;
+     while (T < rt_.S_mtp && T - 1 < n && basalt::core::draft_keep(chance, T - 1, th)) ++T;
+diff --git a/src/models/qwen4exp/serve/slots.cpp b/src/models/qwen4exp/serve/slots.cpp
+index 075af2f3a23a9294ed1cabbfcca50d7ffcd31d0c..2a1e0e21b474512ca5599361378e45a7552d3885 100644
+--- a/src/models/qwen4exp/serve/slots.cpp
++++ b/src/models/qwen4exp/serve/slots.cpp
+@@ -58,7 +58,11 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
+         }
+         if (!sync_device("batch admission: device sync failed", e)) return false;
+     }
+-    if (batch_spec && !mtp.copy_store(mtp.main_store(), b, upto, e)) return false;   // the draft layer's K/V
++    if (batch_spec) {   // the draft layer's K/V and dynamic context vocabulary
++        const bool ok = dflash2_on ? dflash2.copy_store(dflash2.main_store(), b, upto, e)
++                                   : mtp.copy_store(mtp.main_store(), b, upto, e);
++        if (!ok) return false;
++    }
+     return true;
+ }
+ 
+@@ -125,7 +129,11 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
+         if (!sync_device("batch slot restore: device sync failed", e)) return false;
+     }
+     if (held) slot_held = SlotHeld{};
+-    if (batch_spec && !mtp.copy_store(b, mtp.main_store(), upto, e)) return false;
++    if (batch_spec) {
++        const bool ok = dflash2_on ? dflash2.copy_store(b, dflash2.main_store(), upto, e)
++                                   : mtp.copy_store(b, mtp.main_store(), upto, e);
++        if (!ok) return false;
++    }
+     return true;
+ }
+ 
+@@ -135,8 +143,11 @@ void QfnRuntime::solo_draft_back(bool keep) {
+     if (!solo_draft_in0) return;
+     solo_draft_in0 = false;
+     std::string e;
+-    if (keep && live_ok && !live.empty() && !mtp.copy_store(0, mtp.main_store(), (int64_t) live.size(), e))
+-        basalt::log::warn("basalt serve", "the solo conversation's draft K/V: %s", e.c_str());
++    if (keep && live_ok && !live.empty()) {
++        const bool ok = dflash2_on ? dflash2.copy_store(0, dflash2.main_store(), (int64_t) live.size(), e)
++                                   : mtp.copy_store(0, mtp.main_store(), (int64_t) live.size(), e);
++        if (!ok) basalt::log::warn("basalt serve", "the solo conversation's draft K/V: %s", e.c_str());
++    }
+ }
+ 
+ }  // namespace basalt::models::qwen4exp::serve
+diff --git a/src/models/qwen4exp/serve/tier_profile.cpp b/src/models/qwen4exp/serve/tier_profile.cpp
+index b2fd4d6a343375e6f39b09cfb9a9a5ff87a399af..7b34eab25f50700b61749b0b603bdca701c1d9cd 100644
+--- a/src/models/qwen4exp/serve/tier_profile.cpp
++++ b/src/models/qwen4exp/serve/tier_profile.cpp
+@@ -268,7 +268,9 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
+         (*policy) = basalt::spec::DraftPolicy(S, 0.03, false);
+     }
+     policy_temp = -1.0f;
+-    (*bpolicy) = basalt::spec::DraftPolicy(S, 0.03, false);
++    (*bpolicy) = dflash2_on ? (*policy) : basalt::spec::DraftPolicy(S, 0.03, false);
++    for (auto& us : slot_ss)
++        if (us) us->reset();
+     // a request after this reads its whole prompt
+     ckd_finish();
+     live.clear();
+diff --git a/src/program/serve/batch_round.cpp b/src/program/serve/batch_round.cpp
+index ece358942873beab1e98ea14e00268cb2d5677f7..bdb4da4b7bea0598c21fb049df198cc2f756946f 100644
+--- a/src/program/serve/batch_round.cpp
++++ b/src/program/serve/batch_round.cpp
+@@ -367,7 +367,7 @@ bool Runtime::batch_round() {
+     constexpr int kShortSpecCap = 16;
+     constexpr int kLongSpecCap = 96;
+     const int n_act = (int) act.size();
+-    const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 2 ? 5 : cap;
++    const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 2 ? std::max(5, cap / n_act) : cap;
+     int spec_cap = cap, per_slot_cap = std::min(cap, slot_cap_by_n);
+     std::vector<SlotWin> wins(act.size());
+     bool confident = false;
+diff --git a/tests/models/qwen4exp/dual_dflash2_plan_test.cpp b/tests/models/qwen4exp/dual_dflash2_plan_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9716a3172634edd77e312183ede856d047ce3d27
+--- /dev/null
++++ b/tests/models/qwen4exp/dual_dflash2_plan_test.cpp
+@@ -0,0 +1,138 @@
++// tests/models/qwen4exp/dual_dflash2_plan_test.cpp - offline C++20 verification of iter/v19 dual-constant
++// isolation (kVerifyMaxT = 8 solo vs kBatchVerifyMaxT = 16 dual-slot DFlash2), 2x8 batch_round fair-share planning,
++// per-store Dflash2CtxRows dynamic draft-vocabulary isolation, and independent per-slot DraftPolicy calibration.
++#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
++#include "basalt/models/qwen4exp/options.hpp"
++#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
++#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
++#include "basalt/spec/draft_policy.hpp"
++#include "program/serve/batch_plan.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++namespace {
++
++void check(bool cond, const char* msg) {
++    if (!cond) {
++        std::fprintf(stderr, "FAIL: %s\n", msg);
++        std::exit(1);
++    }
++}
++
++void test_dual_constant_window_sizing() {
++    using basalt::models::qwen4exp::Options;
++    using basalt::models::qwen4exp::verify_window_max_t;
++    check(basalt::kernels::kVerifyMaxT == 8, "kVerifyMaxT stays 8 for single-stream");
++    check(basalt::kernels::kBatchVerifyMaxT == 16, "kBatchVerifyMaxT is 16 for dual-slot DFlash2");
++    check(basalt::kernels::kQsaSegMaxRows == 16, "kQsaSegMaxRows covers 16-row segmented QSA windows");
++
++    {
++        Options o;
++        o.spec = 8;
++        o.batch = 0;
++        o.dflash2 = true;
++        check(verify_window_max_t(o, 8) == 8, "solo batch=0 DFlash2 stays at 8");
++        o.batch = 1;
++        check(verify_window_max_t(o, 8) == 8, "solo batch=1 DFlash2 stays at 8");
++    }
++    {
++        Options o;
++        o.spec = 8;
++        o.batch = 2;
++        o.dflash2 = true;
++        check(verify_window_max_t(o, 8) == 16, "dual-slot batch=2 DFlash2 K=8 unlocks 16-row batch verifier");
++    }
++    {
++        Options o;
++        o.spec = 8;
++        o.batch = 2;
++        o.dflash2 = false;
++        check(verify_window_max_t(o, 8) == 8, "dual-slot MTP stays at 8");
++        o.dflash2 = true;
++        check(verify_window_max_t(o, 10) == 8, "K=10 model stays at 8 (10*16 > 128 kDmCap)");
++        o.batch = 4;
++        check(verify_window_max_t(o, 8) == 8, "batch=4 stays at 8");
++    }
++}
++
++void test_batch_round_dual_8x2_shares() {
++    using basalt::program::serve::batch_fair_shares;
++    using basalt::program::serve::batch_groups;
++
++    auto slot_cap = [](int cap, int n_act) {
++        return n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 2 ? std::max(5, cap / n_act) : cap;
++    };
++    check(slot_cap(8, 2) == 5, "MTP cap=8 n_act=2 preserves legacy 5-row slot cap");
++    check(slot_cap(16, 2) == 8, "DFlash2 cap=16 n_act=2 unlocks full 8-row slot cap per slot");
++
++    const std::vector<int> want_full = {8, 8};
++    const std::vector<int> shares_full = batch_fair_shares(want_full, 16);
++    check(shares_full.size() == 2 && shares_full[0] == 8 && shares_full[1] == 8, "8+8 fair shares both get 8");
++    const auto groups_full = batch_groups(shares_full, 16);
++    check(groups_full.size() == 1 && groups_full[0].size() == 2, "8+8 packs into 1 unified 16-row verify window");
++
++    const std::vector<int> want_asym = {8, 3};
++    const std::vector<int> shares_asym = batch_fair_shares(want_asym, 16);
++    check(shares_asym[0] == 8 && shares_asym[1] == 3, "8+3 asymmetric shares preserved without clipping");
++    const auto groups_asym = batch_groups(shares_asym, 16);
++    check(groups_asym.size() == 1 && groups_asym[0].size() == 2, "8+3 packs into 1 unified 11-row verify window");
++}
++
++void test_per_store_ctx_vocab_isolation() {
++    using basalt::core::Dflash2CtxRows;
++    const int32_t base_vocab[] = {0, 1, 2, 3};
++    Dflash2CtxRows stores[3];   // slot 0, slot 1, main_store = 2
++    for (auto& st : stores) st.reset(/*n_vocab=*/4096, base_vocab, 4);
++
++    // Prefill request A into main_store (2), then copy_store -> slot 0
++    const int32_t prompt_a[] = {100, 101, 102};
++    stores[2].note_prompt(prompt_a, 3);
++    stores[0] = stores[2];
++    stores[0].released();
++    check(stores[0].noted() == 3 && stores[0].scored(101) == 2, "slot 0 inherited request A context vocabulary");
++
++    // Overlapped prefill request B into main_store (2), then copy_store -> slot 1
++    stores[2].reset(4096, base_vocab, 4);
++    const int32_t prompt_b[] = {500, 501};
++    stores[2].note_prompt(prompt_b, 2);
++    stores[1] = stores[2];
++    stores[1].released();
++    check(stores[1].noted() == 2 && stores[1].scored(500) == 2, "slot 1 inherited request B context vocabulary");
++    check(stores[0].noted() == 3 && stores[0].scored(500) == 0, "slot 0 isolated from main_store reset and slot 1");
++
++    // Concurrent decode emits distinct tokens per slot
++    stores[0].note(301);
++    stores[0].note(302);
++    stores[1].note(901);
++    check(stores[0].scored(301) == 2 && stores[0].scored(901) == 0, "slot 0 holds only its own emitted tokens");
++    check(stores[1].scored(901) == 2 && stores[1].scored(301) == 0, "slot 1 holds only its own emitted tokens");
++}
++
++void test_independent_slot_draft_policies() {
++    basalt::spec::DraftPolicy pol0(/*max_t=*/8, 0.03, /*dflash2=*/true, /*off_card=*/0.80, /*online=*/true);
++    basalt::spec::DraftPolicy pol1(/*max_t=*/8, 0.03, /*dflash2=*/true, /*off_card=*/0.80, /*online=*/true);
++    const float hi_probs[7] = {0.96f, 0.94f, 0.92f, 0.90f, 0.88f, 0.86f, 0.84f};
++    const float lo_probs[7] = {0.55f, 0.32f, 0.20f, 0.14f, 0.10f, 0.08f, 0.06f};
++    for (int step = 0; step < 24; ++step) {
++        pol0.observe_window(hi_probs, 8, /*accepted=*/7, /*window_ms=*/28.0);
++        pol1.observe_window(lo_probs, 4, /*accepted=*/0, /*window_ms=*/28.0);
++    }
++    const int w0 = pol0.window(hi_probs, 7);
++    const int w1 = pol1.window(lo_probs, 7);
++    check(w0 >= 7, "high-acceptance slot 0 retains wide DFlash2 window (>= 7)");
++    check(w1 < w0, "low-acceptance slot 1 contracts independently without throttling slot 0");
++}
++
++}  // namespace
++
++int main() {
++    test_dual_constant_window_sizing();
++    test_batch_round_dual_8x2_shares();
++    test_per_store_ctx_vocab_isolation();
++    test_independent_slot_draft_policies();
++    std::printf("dual_dflash2_plan_test: ok\n");
++    return 0;
++}
+-- 
+2.39.5
+
