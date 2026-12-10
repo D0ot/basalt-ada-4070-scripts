@@ -1,0 +1,704 @@
+From 491bcf08aa09d22ad54a584ce88de9563f59bc94 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 03:46:42 +0800
+Subject: [PATCH] fix(kernels,cmake): eliminate sm_89 stack spills, fix
+ gr_parity linkage, and optimize 16-row hc8_gr, bf16_mmvf, and dense_tc
+
+Fixes uncovered during iter/v20 sm_89 verification and profiling:
+
+1. CMakeLists.txt: link model_qwen4exp_engine into gr_parity so basalt::core::active_geometry() resolves when building with --testing.
+2. hc8_gr.cu:
+   - Replace wide 9..16-row hc8_down/hc8_up/hc8_up_q8 paths with single-launch hc8_down_wide_kernel (two compile-time <=8-token passes at R=3 rows/CTA, cutting xn L2 read traffic 1.5x) and hc8_up_wide_kernel / hc8_up_q8_wide_kernel (#pragma unroll 1 + 2-stream (c0, c0+1) pairing on lr==256, eliminating 152 KiB SASS I-cache thrashing and 4x redundant slo4 LDS.128 loads).
+   - Pin hc8_down_kernel<6, 3, true> minBlocks=4 to eliminate pre-existing 8 B stack spill.
+   - Cuts 2048x256 T=16 cold+q8 latency from 87.15 us to 54.41 us (1.60x) with 0 B stack across all instantiations and bitwise T=1..16 invariance.
+3. native_bf16.cu:
+   - Add bf16_f32_mmvf_multi_nr_kernel (NR=2 for T=9..12; NR=4 for T=13..16 when n_out>=184) sharing each float2 activation load across NR rows to eliminate 128 KiB SM L1 thrashing on QSA wk/wv/wiq/wik (2048x512 T=16: 39.34 us -> 24.62 us), bitwise identical to single-row and 0 B stack.
+   - Expand route_window_parity to cover n_out={256, 512, 129, 1} across T={2..16}.
+4. dense_tc.cu:
+   - Prefer 3-stage chunked launch_s over whole-tile cp.async on sm_80/sm_89 (dense_tc_tile_max_smem=0), avoiding L1 starvation at NB=2 and accelerating T=1..16 across all quant formats.
+   - Eliminate all remaining stack spills in dense_tc_kernel<13,3,1,1,1> (8 B -> 0 B), dense_tc_tile_kernel<11,0,*,2> (8 B -> 0 B), and dense_tc_pair_kernel (48 B PairMat local-ref materialization -> 0 B via scalar field selection).
+---
+ CMakeLists.txt                                |   2 +-
+ src/kernels/cuda/native_bf16.cu               |  85 ++++-
+ src/models/qwen4exp/kernels/dense_tc.cu       |  61 +--
+ src/models/qwen4exp/kernels/hc8_gr.cu         | 351 +++++++++++++++++-
+ .../qwen4exp/kernels/route_window_parity.cpp  |   4 +-
+ 5 files changed, 449 insertions(+), 54 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index baf038d4b418..e6003890930a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1412,7 +1412,7 @@ basalt_gpu_test(NAME qsa_mid_parity COMMAND qsa_mid_parity)
+ set_tests_properties(qsa_mid_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+ add_executable(gr_parity tests/models/qwen4exp/kernels/gr_parity.cpp)
+ target_include_directories(gr_parity PRIVATE ${_gpu_include_directories})
+-target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
++target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
+ basalt_gpu_test(NAME gr_parity COMMAND gr_parity --selftest)
+ 
+ add_executable(gdn_parity tests/models/qwen4exp/kernels/gdn_parity.cpp)
+diff --git a/src/kernels/cuda/native_bf16.cu b/src/kernels/cuda/native_bf16.cu
+index ab19cc5f8b8d..5e66b336e32f 100644
+--- a/src/kernels/cuda/native_bf16.cu
++++ b/src/kernels/cuda/native_bf16.cu
+@@ -121,6 +121,81 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t
+             if (k < n_tok) y[(size_t) k * ldy + blockIdx.x] = acc[k];
+ }
+ 
++// Multi-output-row variant for 9..16 activation rows: shares each activation load across NR output rows in registers
++// (cutting x L1/L2 read traffic by NRx on wide 16-row windows where 16*n_in floats exceed SM L1 capacity) while keeping
++// the exact BLOCK_SIZE pair stride, ordered FMAs, and warp/block reduction tree (bitwise identical to single-row).
++template <int BLOCK_SIZE, int NR, int NT>
++__global__ void __launch_bounds__(BLOCK_SIZE, 2) bf16_f32_mmvf_multi_nr_kernel(
++    const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
++    float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok) {
++    pdl_wait();
++    const int t = threadIdx.x;
++    const int r0 = (int) blockIdx.x * NR;
++    constexpr int NW = BLOCK_SIZE / 32;
++    __shared__ float partials[NR][NT][NW > 1 ? NW : 1];
++    const uint32_t* w2[NR];
++#pragma unroll
++    for (int r = 0; r < NR; ++r) {
++        const int row = r0 + r < n_out ? r0 + r : n_out - 1;
++        w2[r] = reinterpret_cast<const uint32_t*>(w + (size_t) row * n_in);
++    }
++    float acc[NR][NT];
++#pragma unroll
++    for (int r = 0; r < NR; ++r)
++#pragma unroll
++        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
++    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
++        float bw0[NR], bw1[NR];
++#pragma unroll
++        for (int r = 0; r < NR; ++r) {
++            const uint32_t weight = __ldg(w2[r] + pair);
++            bw0[r] = f32_from_bf16((uint16_t) weight);
++            bw1[r] = f32_from_bf16((uint16_t) (weight >> 16));
++        }
++#pragma unroll
++        for (int k = 0; k < NT; ++k) {
++            if (k < n_tok) {
++                const float2 input = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
++#pragma unroll
++                for (int r = 0; r < NR; ++r) {
++                    acc[r][k] = __fmaf_rn(bw0[r], input.x, acc[r][k]);
++                    acc[r][k] = __fmaf_rn(bw1[r], input.y, acc[r][k]);
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < NR; ++r)
++#pragma unroll
++        for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(acc[r][k]);
++    if constexpr (NW > 1) {
++        if ((t & 31) == 0)
++#pragma unroll
++            for (int r = 0; r < NR; ++r)
++#pragma unroll
++                for (int k = 0; k < NT; ++k) partials[r][k][t >> 5] = acc[r][k];
++        __syncthreads();
++        if (t < 32) {
++#pragma unroll
++            for (int r = 0; r < NR; ++r)
++#pragma unroll
++                for (int k = 0; k < NT; ++k) {
++                    float v = (t < NW) ? partials[r][k][t] : 0.0f;
++                    v = mmvf_warp_sum(v);
++                    if (t == 0 && r0 + r < n_out && k < n_tok) y[(size_t) k * ldy + r0 + r] = v;
++                }
++        }
++    } else {
++        if (t == 0)
++#pragma unroll
++            for (int r = 0; r < NR; ++r)
++                if (r0 + r < n_out)
++#pragma unroll
++                    for (int k = 0; k < NT; ++k)
++                        if (k < n_tok) y[(size_t) k * ldy + r0 + r] = acc[r][k];
++    }
++}
++
+ int mmvf_block_size(int64_t n_in) {
+     int best = 32;
+     int64_t best_iterations = (n_in + 63) / 64;
+@@ -148,10 +223,12 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
+                                ldy, (int) n_in, n_tok); \
+     else if (n_tok <= 8) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, \
+                                     (int) n_in, n_tok); \
+-    else if (n_tok <= 12) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 12>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, \
+-                                     (int) n_in, n_tok); \
+-    else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 16>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, \
+-                    (int) n_in, n_tok); \
++    else if (n_tok <= 12) launch_pdl(bf16_f32_mmvf_multi_nr_kernel<N, 2, 12>, dim3((unsigned) ((n_out + 1) / 2)), dim3(N), 0, st, x, ldx, w, y, ldy, \
++                                     (int) n_in, (int) n_out, n_tok); \
++    else if (n_out >= 184) launch_pdl(bf16_f32_mmvf_multi_nr_kernel<N, 4, 16>, dim3((unsigned) ((n_out + 3) / 4)), dim3(N), 0, st, x, ldx, w, y, ldy, \
++                                      (int) n_in, (int) n_out, n_tok); \
++    else launch_pdl(bf16_f32_mmvf_multi_nr_kernel<N, 2, 16>, dim3((unsigned) ((n_out + 1) / 2)), dim3(N), 0, st, x, ldx, w, y, ldy, \
++                    (int) n_in, (int) n_out, n_tok); \
+     break
+     switch (mmvf_block_size(n_in)) {
+         MMVF_M(32); MMVF_M(64); MMVF_M(96); MMVF_M(128);
+diff --git a/src/models/qwen4exp/kernels/dense_tc.cu b/src/models/qwen4exp/kernels/dense_tc.cu
+index 839c71063b92..2f18a1f273c9 100644
+--- a/src/models/qwen4exp/kernels/dense_tc.cu
++++ b/src/models/qwen4exp/kernels/dense_tc.cu
+@@ -555,9 +555,10 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
+ #endif
+ 
+ template<int TYPE, int S, int MT, int KS, int NB = 1>
+-__global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* __restrict__ w,
+-                                                                 const uint8_t* __restrict__ x, float* __restrict__ y,
+-                                                                 int n_in, int n_out, int ncols) {
++__global__ void __launch_bounds__(MT * KS * 128, (TYPE == 13 && NB == 1 && MT == 1 && KS == 1) ? 5 : 1)
++dense_tc_kernel(const uint8_t* __restrict__ w,
++                const uint8_t* __restrict__ x, float* __restrict__ y,
++                int n_in, int n_out, int ncols) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+     extern __shared__ __align__(128) uint8_t smem[];
+     dense_tc_block<TYPE, S, MT, KS, NB>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols);
+@@ -770,9 +771,9 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t*
+ #endif
+ 
+ template<int TYPE, int XC = 0, bool DB = false, int NB = 1>
+-__global__ void __launch_bounds__(256) dense_tc_tile_kernel(const uint8_t* __restrict__ w,
+-                                                           const uint8_t* __restrict__ x, float* __restrict__ y,
+-                                                           int n_in, int n_out, int ncols, int rs) {
++__global__ void __launch_bounds__(256, 1) dense_tc_tile_kernel(const uint8_t* __restrict__ w,
++                                                               const uint8_t* __restrict__ x, float* __restrict__ y,
++                                                               int n_in, int n_out, int ncols, int rs) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+     extern __shared__ __align__(128) uint8_t smem[];
+     dense_tc_tile_block<TYPE, XC, DB, NB>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols, rs);
+@@ -1015,16 +1016,18 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+     auto issue = [&](int i) {
+         const int tile = blk + i * nblk;
+         const bool second = tile >= nt0;
+-        const PairMat& m = second ? m1 : m0;
++        const uint8_t* const mw = second ? m1.w : m0.w;
++        const int mtype = second ? m1.type : m0.type;
++        const int mnout = second ? m1.n_out : m0.n_out;
+         const int lt = second ? tile - nt0 : tile;
+-        const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
+-        const int rows = min(16, m.n_out - lt * 16);
++        const int row_bytes = (n_in / 256) * pair_sb<LQ>(mtype);
++        const int rows = min(16, mnout - lt * 16);
+         const uint32_t bytes = (uint32_t) ((rows * row_bytes + 15) & ~15);
+         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i & 1) * slot_bytes);
+         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1));
+         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
+         asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+-                     ::"r"(sb), "l"(m.w + (size_t) lt * 16 * row_bytes), "r"(bytes), "r"(bb) : "memory");
++                     ::"r"(sb), "l"(mw + (size_t) lt * 16 * row_bytes), "r"(bytes), "r"(bb) : "memory");
+     };
+     if (tid == 0) {
+         for (int q = 0; q < 2; ++q)
+@@ -1037,13 +1040,15 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+     auto issue = [&](int i) {
+         const int tile = blk + i * nblk;
+         const bool second = tile >= nt0;
+-        const PairMat& m = second ? m1 : m0;
++        const uint8_t* const mw = second ? m1.w : m0.w;
++        const int mtype = second ? m1.type : m0.type;
++        const int mnout = second ? m1.n_out : m0.n_out;
+         const int lt = second ? tile - nt0 : tile;
+-        const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
+-        const int rows = min(16, m.n_out - lt * 16);
++        const int row_bytes = (n_in / 256) * pair_sb<LQ>(mtype);
++        const int rows = min(16, mnout - lt * 16);
+         const uint32_t n16 = (uint32_t) ((rows * row_bytes + 15) & ~15) >> 4;
+         uint8_t* dst = slots + (size_t) (i & 1) * slot_bytes;
+-        const uint8_t* src = m.w + (size_t) lt * 16 * row_bytes;
++        const uint8_t* src = mw + (size_t) lt * 16 * row_bytes;
+         for (uint32_t q = (uint32_t) tid; q < n16; q += 256u) {
+             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                          ::"r"((uint32_t) __cvta_generic_to_shared(dst + (q << 4))),
+@@ -1066,9 +1071,11 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+     for (int i = 0; i < mine; ++i) {
+         const int tile = blk + i * nblk;
+         const bool second = tile >= nt0;
+-        const PairMat& m = second ? m1 : m0;
++        float* const my = second ? m1.y : m0.y;
++        const int mtype = second ? m1.type : m0.type;
++        const int mnout = second ? m1.n_out : m0.n_out;
+         const int row0 = (second ? tile - nt0 : tile) * 16;
+-        const int row_bytes = (n_in / 256) * pair_sb<LQ>(m.type);
++        const int row_bytes = (n_in / 256) * pair_sb<LQ>(mtype);
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+         {
+             uint32_t done = 0;
+@@ -1091,7 +1098,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+ #pragma unroll
+             for (int q = 0; q < 4; ++q) acc[b][q] = 0.0f;
+         if constexpr (XR && LQ) {
+-            switch (m.type) {
++            switch (mtype) {
+                 case 12: pair_terms_xr<12>(acc[0], rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+                 case 13: pair_terms_xr<13>(acc[0], rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+                 case 14: pair_terms_xr<14>(acc[0], rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+@@ -1103,7 +1110,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+                 default: pair_terms_xr<23>(acc[0], rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+             }
+         } else if constexpr (XR) {
+-            switch (m.type) {
++            switch (mtype) {
+                 case 12: pair_terms_xr<12>(acc[0], rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+                 case 13: pair_terms_xr<13>(acc[0], rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+                 case 14: pair_terms_xr<14>(acc[0], rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+@@ -1111,7 +1118,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+                 default: pair_terms_xr<23>(acc[0], rowA, rowB, wp, hb, n, t, nchunk, xs, grid); break;
+             }
+         } else if constexpr (LQ) {
+-            switch (m.type) {
++            switch (mtype) {
+                 case 12: pair_terms<12, NB>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+                 case 13: pair_terms<13, NB>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+                 case 14: pair_terms<14, NB>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+@@ -1123,7 +1130,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+                 default: pair_terms<23, NB>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+             }
+         } else {
+-            switch (m.type) {
++            switch (mtype) {
+                 case 12: pair_terms<12, NB>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+                 case 13: pair_terms<13, NB>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+                 case 14: pair_terms<14, NB>(acc, rowA, rowB, wp, hb, n, g, t, x, nb32, nchunk, ncols, grid); break;
+@@ -1154,12 +1161,12 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+ #endif
+         if (tid < 16 * MC) {
+             const int row = tid / MC, col = tid % MC;
+-            if (col < ncols && row0 + row < m.n_out) {
++            if (col < ncols && row0 + row < mnout) {
+                 const float* rr = red + row * MC + col;
+                 constexpr int WS = 16 * MC;   // one warp's sums
+                 const float v = ((rr[0] + rr[4 * WS]) + (rr[WS] + rr[5 * WS])) +
+                                 ((rr[2 * WS] + rr[6 * WS]) + (rr[3 * WS] + rr[7 * WS]));
+-                m.y[(size_t) col * m.n_out + row0 + row] = v;
++                my[(size_t) col * mnout + row0 + row] = v;
+             }
+         }
+         if (!DB) __syncthreads();   // the sums are read (DB: the next tile writes the other buffer)
+@@ -1349,11 +1356,11 @@ int dense_tc_tile_max_smem() noexcept {
+ #if BASALT_CUDA_CC >= 90
+         return 99 * 1024;
+ #else
+-        // On sm_80/sm_89 (46 SMs, 100 KiB/SM, no TMA): take whole-tile cp.async XR (launch_tile) where >=2 CTAs/SM
+-        // co-reside (tile_smem <= 48 KiB, e.g. n_in=2048 qkv/z/q/kv -> 92 CTAs + register-cached x), and fall back to
+-        // 3-stage chunked launch_s (occ=6..10 -> 128 single-wave CTAs) on wide-n_in out [4096->2048] where launch_tile
+-        // would drop to 1 CTA/SM (46 CTAs for 128 tiles -> 3-vs-2 tile tail wave).
+-        return 48 * 1024;
++        // On sm_80/sm_89 (46 SMs, 100 KiB/SM, no TMA): 3-stage chunked launch_s uses ~12-15 KiB smem per CTA
++        // (4-6 CTAs/SM + >=64 KiB L1 left for 16-col q8_1 activations), beating whole-tile cp.async across all
++        // T=1..16 (e.g. Q4_K 2048x8192: 35.8->33.1 us at T=8, 50.1->40.4 us at T=16) while preserving bitwise
++        // column invariance across T=1..16. Override via BASALT_DTC_TILE=a|1 for A/B checks.
++        return 0;
+ #endif
+     }();
+     return cap;
+diff --git a/src/models/qwen4exp/kernels/hc8_gr.cu b/src/models/qwen4exp/kernels/hc8_gr.cu
+index 01c883c8d776..8230db58aa15 100644
+--- a/src/models/qwen4exp/kernels/hc8_gr.cu
++++ b/src/models/qwen4exp/kernels/hc8_gr.cu
+@@ -265,8 +265,8 @@ __device__ __forceinline__ float4 load_xn4(const Hc8Gr& p, int t, int idx4, int
+ // R output rows of [q_down; q_inject] per CTA, DOWN_WPR warps cooperatively split D in deterministic order.
+ // Each lane loads 128-bit uint4 weights (16 int8s = half a G8=32 group, 1 f16 scale), unpacks int8->fp32 once
+ // outside the token loop, and reuses each xn float4 across all R rows in registers.
+-template <int TB, int R, bool FastXn>
+-__global__ void __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
++template <int TB, int R, bool FastXn, int MinBlk = 1>
++__global__ void __launch_bounds__(DOWN_THREADS, MinBlk) hc8_down_kernel(Hc8Gr p) {
+     __shared__ float s_part[R][DOWN_WPR][TB];
+     const int tid = threadIdx.x, w_loc = tid >> 5, lane = tid & 31;
+     const int D = p.n * p.hc, nrows = p.lr + p.ninj;
+@@ -353,6 +353,102 @@ __global__ void __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
+     }
+ }
+ 
++// Native single-launch 9..16-token down projection: two compile-time <=8-token passes at R=3 rows/CTA (87 CTAs vs 130
++// at R=2) so w_down (~2.2 MiB) hits the 36 MiB L2 on pass 2 while cutting xn L2 read traffic by 1.5x and holding
++// 0 B local stack across all TB=9..16 (bitwise identical to hc8_down_kernel for every row and token).
++template <int TB, int R, bool FastXn, int MinBlk>
++__global__ void __launch_bounds__(DOWN_THREADS, MinBlk) hc8_down_wide_kernel(Hc8Gr p) {
++    static_assert(TB > 8 && TB <= 16, "hc8_down_wide_kernel handles 9..16 tokens");
++    __shared__ float s_part[R][DOWN_WPR][8];
++    const int tid = threadIdx.x, w_loc = tid >> 5, lane = tid & 31;
++    const int D = p.n * p.hc, nrows = p.lr + p.ninj;
++    const int r0 = blockIdx.x * R;
++    const uint4* qw[R];
++    const uint16_t* sr[R];
++#pragma unroll
++    for (int rr = 0; rr < R; ++rr) {
++        const int r = min(r0 + rr, nrows - 1);
++        qw[rr] = reinterpret_cast<const uint4*>(r < p.lr ? (p.qd + (size_t) r * D) : (p.qi + (size_t) (r - p.lr) * D));
++        sr[rr] = r < p.lr ? (p.sd + (size_t) r * p.sd_row) : (p.si + (size_t) (r - p.lr) * p.si_row);
++    }
++
++    const int D4 = D >> 2, D16 = D >> 4;
++    const int chunk = (D16 + DOWN_WPR - 1) / DOWN_WPR;
++    const int j0 = w_loc * chunk;
++    const int j1 = min(D16, j0 + chunk);
++    const float4* const xn4 = FastXn ? reinterpret_cast<const float4*>(p.xn) : nullptr;
++
++    auto run_pass = [&]<int T0, int TN>() {
++        float acc[R][TN];
++#pragma unroll
++        for (int rr = 0; rr < R; ++rr)
++#pragma unroll
++            for (int t = 0; t < TN; ++t) acc[rr][t] = 0.0f;
++
++        for (int j = j0 + lane; j < j1; j += 32) {
++            uint4 wv[R];
++            float sc[R];
++#pragma unroll
++            for (int rr = 0; rr < R; ++rr) {
++                wv[rr] = __ldg(qw[rr] + j);
++                sc[rr] = f16f(__ldg(sr[rr] + (j >> 1)));
++            }
++            const int xoff = j << 2;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                float q0[R], q1[R], q2[R], q3[R];
++#pragma unroll
++                for (int rr = 0; rr < R; ++rr) {
++                    const uint32_t wk = (k == 0) ? wv[rr].x : (k == 1) ? wv[rr].y : (k == 2) ? wv[rr].z : wv[rr].w;
++                    const float s = sc[rr];
++                    q0[rr] = s8(wk, 0) * s; q1[rr] = s8(wk, 1) * s; q2[rr] = s8(wk, 2) * s; q3[rr] = s8(wk, 3) * s;
++                }
++#pragma unroll
++                for (int t = 0; t < TN; ++t) {
++                    const float4 x = FastXn ? __ldg(xn4 + (size_t) (T0 + t) * D4 + xoff + k)
++                                            : load_xn4(p, T0 + t, xoff + k, D4, false);
++#pragma unroll
++                    for (int rr = 0; rr < R; ++rr) {
++                        float a = acc[rr][t];
++                        a = fmaf(q0[rr], x.x, a);
++                        a = fmaf(q1[rr], x.y, a);
++                        a = fmaf(q2[rr], x.z, a);
++                        a = fmaf(q3[rr], x.w, a);
++                        acc[rr][t] = a;
++                    }
++                }
++            }
++        }
++#pragma unroll
++        for (int rr = 0; rr < R; ++rr) {
++#pragma unroll
++            for (int t = 0; t < TN; ++t) {
++                float v = acc[rr][t];
++                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++                if (lane == 0) s_part[rr][w_loc][t] = v;
++            }
++        }
++        __syncthreads();
++        if (w_loc < R && lane < TN) {
++            const int r = r0 + w_loc;
++            if (r < nrows) {
++                float v = 0.0f;
++#pragma unroll
++                for (int k = 0; k < DOWN_WPR; ++k) v += s_part[w_loc][k][lane];
++                if (r < p.lr) {
++                    const float x = v / (float) p.hc;
++                    p.lo[T0 + lane][r] = x / (1.0f + expf(-x));
++                } else {
++                    p.inj_out[T0 + lane][r - p.lr] = v;
++                }
++            }
++        }
++    };
++    run_pass.template operator()<0, 8>();
++    __syncthreads();
++    run_pass.template operator()<8, TB - 8>();
++}
++
+ // 8-lane sub-warp per column d (4 contiguous columns per warp -> 1024-byte coalesced w_up reads).
+ // Each lane handles whole 32-element scale groups (2 uint4 loads, 1 f16 scale), with stride-9 float4 padding in slo4
+ // so all 8 lanes hit distinct shared-memory bank quads (zero bank conflicts).
+@@ -578,6 +674,193 @@ __global__ void __launch_bounds__(UP_Q8_THREADS) hc8_up_q8_kernel(Hc8Gr p) {
+     }
+ }
+ 
++// Native single-launch 9..16-token up projection: eliminates 152 KiB unrolled SASS I-cache thrashing via
++// `#pragma unroll 1` over `lo` staging and `c` stream loops, and pairs (c0, c0+1) on the lr==256 (ng==8) hot path to
++// read each weight row once and halve slo4 LDS.128 traffic across 2 register passes ([0,8) + [8,TB)) with 0 B stack.
++template <int TB, int THREADS>
++__device__ __forceinline__ void hc8_up_wide_body(const Hc8Gr& p, float4* slo4, int d, int lane8, float (&mix_t)[2]) {
++    const int tid = threadIdx.x;
++    const int lr = p.lr, lr4 = lr >> 2, ng = lr >> 5;
++    const int stride_t = ng * 9;
++    const int D = p.n * p.hc;
++
++#pragma unroll 1
++    for (int t = 0; t < TB; ++t) {
++        const float* lo_t = p.lo[t];
++        float4* dst = slo4 + t * stride_t;
++        if ((reinterpret_cast<uintptr_t>(lo_t) & 15u) == 0) {
++            const float4* src = reinterpret_cast<const float4*>(lo_t);
++            for (int i = tid; i < lr4; i += THREADS) {
++                const int g = i >> 3, k = i & 7;
++                dst[g * 9 + k] = __ldg(src + i);
++            }
++        } else {
++            for (int i = tid; i < lr4; i += THREADS) {
++                const int g = i >> 3, k = i & 7;
++                const int off = i << 2;
++                dst[g * 9 + k] = make_float4(__ldg(lo_t + off + 0), __ldg(lo_t + off + 1),
++                                             __ldg(lo_t + off + 2), __ldg(lo_t + off + 3));
++            }
++        }
++    }
++    __syncthreads();
++
++    mix_t[0] = 0.0f;
++    mix_t[1] = 0.0f;
++    if (d >= p.n) return;
++
++    auto load_xni = [&](int tok, int c, size_t row) __attribute__((always_inline)) {
++        return p.xn != nullptr ? __ldg(p.xn + (size_t) tok * D + row)
++                               : (src_of(p, tok)[row] * __ldg(p.w_norm + row)) * p.rs[tok][c];
++    };
++
++    if (ng == 8 && (p.hc & 1) == 0) {
++        const int goff = lane8 * 9;
++#pragma unroll 1
++        for (int c0 = 0; c0 < p.hc; c0 += 2) {
++            const size_t row0 = (size_t) c0 * p.n + d;
++            const size_t row1 = (size_t) (c0 + 1) * p.n + d;
++            const uint4* qr0 = reinterpret_cast<const uint4*>(p.qu + row0 * lr);
++            const uint4* qr1 = reinterpret_cast<const uint4*>(p.qu + row1 * lr);
++            const uint4 wa0 = __ldg(qr0 + 2 * lane8 + 0), wb0 = __ldg(qr0 + 2 * lane8 + 1);
++            const uint4 wa1 = __ldg(qr1 + 2 * lane8 + 0), wb1 = __ldg(qr1 + 2 * lane8 + 1);
++            const float sc0 = f16f(__ldg(p.su + row0 * p.su_row + lane8));
++            const float sc1 = f16f(__ldg(p.su + row1 * p.su_row + lane8));
++
++            auto run_pair_pass = [&]<int B, int T0, int TN>() {
++                float a0[TN], a1[TN];
++#pragma unroll
++                for (int t = 0; t < TN; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
++                auto accum2 = [&](uint32_t wk0, uint32_t wk1, int k) {
++                    const float p0 = s8(wk0, 0) * sc0, p1 = s8(wk0, 1) * sc0, p2 = s8(wk0, 2) * sc0, p3 = s8(wk0, 3) * sc0;
++                    const float r0 = s8(wk1, 0) * sc1, r1 = s8(wk1, 1) * sc1, r2 = s8(wk1, 2) * sc1, r3 = s8(wk1, 3) * sc1;
++#pragma unroll
++                    for (int t = 0; t < TN; ++t) {
++                        const float4 l = slo4[(T0 + t) * stride_t + goff + k];
++                        float v0 = a0[t];
++                        v0 = fmaf(p0, l.x, v0); v0 = fmaf(p1, l.y, v0); v0 = fmaf(p2, l.z, v0); v0 = fmaf(p3, l.w, v0);
++                        a0[t] = v0;
++                        float v1 = a1[t];
++                        v1 = fmaf(r0, l.x, v1); v1 = fmaf(r1, l.y, v1); v1 = fmaf(r2, l.z, v1); v1 = fmaf(r3, l.w, v1);
++                        a1[t] = v1;
++                    }
++                };
++                accum2(wa0.x, wa1.x, 0); accum2(wa0.y, wa1.y, 1); accum2(wa0.z, wa1.z, 2); accum2(wa0.w, wa1.w, 3);
++                accum2(wb0.x, wb1.x, 4); accum2(wb0.y, wb1.y, 5); accum2(wb0.z, wb1.z, 6); accum2(wb0.w, wb1.w, 7);
++                float d0v = 0.0f, d1v = 0.0f;
++#pragma unroll
++                for (int k = 0; k < TN; ++k) {
++                    float v0 = a0[k], v1 = a1[k];
++                    v0 += __shfl_xor_sync(0xffffffffu, v0, 4); v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
++                    v0 += __shfl_xor_sync(0xffffffffu, v0, 2); v1 += __shfl_xor_sync(0xffffffffu, v1, 2);
++                    v0 += __shfl_xor_sync(0xffffffffu, v0, 1); v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
++                    if (lane8 == k) { d0v = v0; d1v = v1; }
++                }
++                const int tok = T0 + lane8;
++                if (tok < TB) {
++                    mix_t[B] = fmaf(load_xni(tok, c0, row0), 1.0f / (1.0f + expf(-d0v)), mix_t[B]);
++                    mix_t[B] = fmaf(load_xni(tok, c0 + 1, row1), 1.0f / (1.0f + expf(-d1v)), mix_t[B]);
++                }
++            };
++            run_pair_pass.template operator()<0, 0, 8>();
++            run_pair_pass.template operator()<1, 8, TB - 8>();
++        }
++        return;
++    }
++
++#pragma unroll 1
++    for (int c = 0; c < p.hc; ++c) {
++        const size_t row = (size_t) c * p.n + d;
++        const uint4* qr = reinterpret_cast<const uint4*>(p.qu + row * lr);
++        const uint16_t* sr = p.su + row * p.su_row;
++        auto run_gen_pass = [&]<int B, int T0, int TN>() {
++            float acc[TN];
++#pragma unroll
++            for (int t = 0; t < TN; ++t) acc[t] = 0.0f;
++            for (int g = lane8; g < ng; g += 8) {
++                const uint4 wa = __ldg(qr + 2 * g + 0);
++                const uint4 wb = __ldg(qr + 2 * g + 1);
++                const float sc = f16f(__ldg(sr + g));
++                const int goff = g * 9;
++                auto accum_u32 = [&](uint32_t wk, int k) {
++                    const float q0 = s8(wk, 0) * sc, q1 = s8(wk, 1) * sc, q2 = s8(wk, 2) * sc, q3 = s8(wk, 3) * sc;
++#pragma unroll
++                    for (int t = 0; t < TN; ++t) {
++                        const float4 l = slo4[(T0 + t) * stride_t + goff + k];
++                        float a = acc[t];
++                        a = fmaf(q0, l.x, a); a = fmaf(q1, l.y, a); a = fmaf(q2, l.z, a); a = fmaf(q3, l.w, a);
++                        acc[t] = a;
++                    }
++                };
++                accum_u32(wa.x, 0); accum_u32(wa.y, 1); accum_u32(wa.z, 2); accum_u32(wa.w, 3);
++                accum_u32(wb.x, 4); accum_u32(wb.y, 5); accum_u32(wb.z, 6); accum_u32(wb.w, 7);
++            }
++            float my_dot = 0.0f;
++#pragma unroll
++            for (int k = 0; k < TN; ++k) {
++                float v = acc[k];
++                v += __shfl_xor_sync(0xffffffffu, v, 4);
++                v += __shfl_xor_sync(0xffffffffu, v, 2);
++                v += __shfl_xor_sync(0xffffffffu, v, 1);
++                if (lane8 == k) my_dot = v;
++            }
++            const int tok = T0 + lane8;
++            if (tok < TB) {
++                mix_t[B] = fmaf(load_xni(tok, c, row), 1.0f / (1.0f + expf(-my_dot)), mix_t[B]);
++            }
++        };
++        run_gen_pass.template operator()<0, 0, 8>();
++        run_gen_pass.template operator()<1, 8, TB - 8>();
++    }
++}
++
++template <int TB>
++__global__ void __launch_bounds__(UP_THREADS, 2) hc8_up_wide_kernel(Hc8Gr p) {
++    extern __shared__ __align__(16) float4 slo4[];
++    constexpr int COLS_CTA = UP_WARPS * 4;
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int sub = lane >> 3, lane8 = lane & 7;
++    const int d = (int) blockIdx.x * COLS_CTA + warp * 4 + sub;
++    float mix_t[2];
++    hc8_up_wide_body<TB, UP_THREADS>(p, slo4, d, lane8, mix_t);
++    if (d >= p.n) return;
++#pragma unroll
++    for (int b = 0; b < 2; ++b) {
++        const int tok = 8 * b + lane8;
++        if (tok < TB) p.mixed[tok][d] = mix_t[b] / (float) p.hc;
++    }
++}
++
++template <int TB, bool IEEE_Q8 = false>
++__global__ void __launch_bounds__(UP_Q8_THREADS, 2) hc8_up_q8_wide_kernel(Hc8Gr p) {
++    extern __shared__ __align__(16) float4 slo4[];
++    __shared__ float smix[TB][33];
++    constexpr int COLS_CTA = UP_Q8_WARPS * 4;
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int sub = lane >> 3, lane8 = lane & 7;
++    const int col_local = warp * 4 + sub;
++    const int d0 = (int) blockIdx.x * COLS_CTA;
++    const int d = d0 + col_local;
++    float mix_t[2];
++    hc8_up_wide_body<TB, UP_Q8_THREADS>(p, slo4, d, lane8, mix_t);
++#pragma unroll
++    for (int b = 0; b < 2; ++b) {
++        const int tok = 8 * b + lane8;
++        if (tok < TB) smix[tok][col_local] = mix_t[b] / (float) p.hc;
++    }
++    __syncthreads();
++#pragma unroll
++    for (int b = 0; b < 2; ++b) {
++        const int tok = 8 * b + warp;
++        if (tok < TB) {
++            const float xi = smix[tok][lane];
++            p.mixed[tok][d0 + lane] = xi;
++            if constexpr (IEEE_Q8) hc8_q8_1_store_ieee(xi, p.xq[tok], (int) blockIdx.x, lane);
++            else hc8_q8_1_store_native(xi, p.xq[tok], (int) blockIdx.x, lane);
++        }
++    }
++}
++
+ // Generic fallback for non-32-aligned lr (rare synthetic geometries)
+ __global__ void __launch_bounds__(256) hc8_up_generic_kernel(Hc8Gr p) {
+     __shared__ __align__(16) float slo[MT * MAX_LR];
+@@ -636,28 +919,56 @@ __global__ void __launch_bounds__(256) hc8_up_generic_kernel(Hc8Gr p) {
+ template <int TB>
+ void launch_hc8_down_up(const Hc8Gr& p, cudaStream_t st) {
+     const int nrows = p.lr + p.ninj;
+-    constexpr int R = (TB > 8) ? 2 : ((TB >= 4) ? 3 : 2);
+     const bool fast_xn = p.xn != nullptr && ((reinterpret_cast<uintptr_t>(p.xn) & 15u) == 0);
+-    if (fast_xn) {
+-        hc8_down_kernel<TB, R, true><<<(unsigned) ((nrows + R - 1) / R), DOWN_THREADS, 0, st>>>(p);
+-    } else {
+-        hc8_down_kernel<TB, R, false><<<(unsigned) ((nrows + R - 1) / R), DOWN_THREADS, 0, st>>>(p);
+-    }
+-    if (p.lr % G8 == 0) {
+-        const size_t up_smem = (size_t) TB * (size_t) (p.lr / G8) * 9 * sizeof(float4);
+-        if (p.write_q8) {
+-            const unsigned grid = (unsigned) (p.n / (UP_Q8_WARPS * 4));
+-            if (p.write_q8_ieee) hc8_up_q8_kernel<TB, true><<<grid, UP_Q8_THREADS, up_smem, st>>>(p);
+-            else hc8_up_q8_kernel<TB, false><<<grid, UP_Q8_THREADS, up_smem, st>>>(p);
++    if constexpr (TB <= 8) {
++        constexpr int R = (TB >= 4) ? 3 : 2;
++        constexpr int kMinFast = (TB == 6) ? 4 : 1;
++        if (fast_xn) {
++            hc8_down_kernel<TB, R, true, kMinFast><<<(unsigned) ((nrows + R - 1) / R), DOWN_THREADS, 0, st>>>(p);
+         } else {
+-            hc8_up_kernel<TB><<<(unsigned) ((p.n + UP_WARPS * 4 - 1) / (UP_WARPS * 4)), UP_THREADS, up_smem, st>>>(p);
++            hc8_down_kernel<TB, R, false, 1><<<(unsigned) ((nrows + R - 1) / R), DOWN_THREADS, 0, st>>>(p);
++        }
++        if (p.lr % G8 == 0) {
++            const size_t up_smem = (size_t) TB * (size_t) (p.lr / G8) * 9 * sizeof(float4);
++            if (p.write_q8) {
++                const unsigned grid = (unsigned) (p.n / (UP_Q8_WARPS * 4));
++                if (p.write_q8_ieee) hc8_up_q8_kernel<TB, true><<<grid, UP_Q8_THREADS, up_smem, st>>>(p);
++                else hc8_up_q8_kernel<TB, false><<<grid, UP_Q8_THREADS, up_smem, st>>>(p);
++            } else {
++                hc8_up_kernel<TB><<<(unsigned) ((p.n + UP_WARPS * 4 - 1) / (UP_WARPS * 4)), UP_THREADS, up_smem, st>>>(p);
++            }
++        } else {
++            hc8_up_generic_kernel<<<(unsigned) ((p.n + 7) / 8), 256, 0, st>>>(p);
++            if (p.write_q8) {
++                for (int t = 0; t < TB; ++t) {
++                    if (p.write_q8_ieee) quantize_q8_1_rows(p.mixed[t], 1, p.n, p.xq[t], st);
++                    else native_quantize_q8_1(p.mixed[t], p.xq[t], p.n, 1, st);
++                }
++            }
+         }
+     } else {
+-        hc8_up_generic_kernel<<<(unsigned) ((p.n + 7) / 8), 256, 0, st>>>(p);
+-        if (p.write_q8) {
+-            for (int t = 0; t < TB; ++t) {
+-                if (p.write_q8_ieee) quantize_q8_1_rows(p.mixed[t], 1, p.n, p.xq[t], st);
+-                else native_quantize_q8_1(p.mixed[t], p.xq[t], p.n, 1, st);
++        constexpr int R = 3;
++        if (fast_xn) {
++            hc8_down_wide_kernel<TB, R, true, 3><<<(unsigned) ((nrows + R - 1) / R), DOWN_THREADS, 0, st>>>(p);
++        } else {
++            hc8_down_wide_kernel<TB, R, false, 2><<<(unsigned) ((nrows + R - 1) / R), DOWN_THREADS, 0, st>>>(p);
++        }
++        if (p.lr % G8 == 0) {
++            const size_t up_smem = (size_t) TB * (size_t) (p.lr / G8) * 9 * sizeof(float4);
++            if (p.write_q8) {
++                const unsigned grid = (unsigned) (p.n / (UP_Q8_WARPS * 4));
++                if (p.write_q8_ieee) hc8_up_q8_wide_kernel<TB, true><<<grid, UP_Q8_THREADS, up_smem, st>>>(p);
++                else hc8_up_q8_wide_kernel<TB, false><<<grid, UP_Q8_THREADS, up_smem, st>>>(p);
++            } else {
++                hc8_up_wide_kernel<TB><<<(unsigned) ((p.n + UP_WARPS * 4 - 1) / (UP_WARPS * 4)), UP_THREADS, up_smem, st>>>(p);
++            }
++        } else {
++            hc8_up_generic_kernel<<<(unsigned) ((p.n + 7) / 8), 256, 0, st>>>(p);
++            if (p.write_q8) {
++                for (int t = 0; t < TB; ++t) {
++                    if (p.write_q8_ieee) quantize_q8_1_rows(p.mixed[t], 1, p.n, p.xq[t], st);
++                    else native_quantize_q8_1(p.mixed[t], p.xq[t], p.n, 1, st);
++                }
+             }
+         }
+     }
+diff --git a/tests/models/qwen4exp/kernels/route_window_parity.cpp b/tests/models/qwen4exp/kernels/route_window_parity.cpp
+index 7c27f332aa41..95dda57650c5 100644
+--- a/tests/models/qwen4exp/kernels/route_window_parity.cpp
++++ b/tests/models/qwen4exp/kernels/route_window_parity.cpp
+@@ -28,8 +28,8 @@ int main() {
+     int bad = 0;
+     std::mt19937 rng(7);
+     std::normal_distribution<float> nd(0.0f, 1.0f);
+-    for (int n_out : {E, 1}) {
+-        for (int T : {2, 3, 4, 6}) {
++    for (int n_out : {E, 512, 129, 1}) {
++        for (int T : {2, 3, 4, 6, 8, 9, 12, 13, 16}) {
+             std::vector<uint16_t> w((size_t) n_out * N);
+             std::vector<float> x((size_t) T * N);
+             for (auto& v : w) v = bf16(nd(rng) * 0.05f);
+-- 
+2.56.1
+

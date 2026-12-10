@@ -6,14 +6,14 @@
 #
 # CLI style matches tests/test-iter18.sh (no ad-hoc environment variables required):
 #   Stage 0: 12-config v2 JSON validation (256K / 512K / 1M / dual untouched; vision="off", rd=0.0, ple-io="direct"+4M)
-#            + 39-topic plain-text patch audit (0001..0039, 0 .tgz) + Python offline self-tests
+#            + 40-topic plain-text patch audit (0001..0040, 0 .tgz) + Python offline self-tests
 #   Stage 1: Host & sm_89 CUDA parity & stack-frame gates:
-#            - dual_dflash2_plan_test (verify_window_max_t 8 vs 16, 8+8->16 & 8+3->11 packing, 3-store Dflash2CtxRows, DraftPolicy)
-#            - qsa_scores_parity 20, hc8_parity, kv_stream_parity, sampler_parity, iq_multi_parity, dec_moe_parity
-#            - cuobjdump -res-usage sm_89 qwen4exp single-GPU stack-frame <= 384 B + 0 B v17/v18 kernel audit
+#            - dual_dflash2_plan_test, dense_tc_parity, q6k_vhead_parity, q6k_head_parity, hc8_parity --bench, gr_parity --selftest
+#            - qsa_scores_parity 20, qsa_seg_parity, nvfp4_idx_fp8_host_test, kv_stream_parity, sampler_parity, iq_multi_parity, dec_moe_parity
+#            - cuobjdump -res-usage sm_89 qwen4exp single-GPU stack-frame <= 288 B + 0 B native 16-row v20 kernel audit
 #   Stage 2: Pinned-slot greedy batch invariance & concurrent speedup via Basalt-Ada/tools/batch_identity.py --slots 2
-#            (batch=1 == batch=2 alone == batch=2 together at temp=0 across int8+fp32 & nvfp4+fp32, MTP v2 vs 16-row DFlash2)
-#            + Seeded basalt-bench solo 512K non-regression check (v18 baseline vs v19 solo kVerifyMaxT=8)
+#            (batch=1 == batch=2 alone == batch=2 together at temp=0 across int8+fp32 & nvfp4+fp32, v19 vs v20)
+#            + Seeded basalt-bench solo 512K non-regression check (v19 baseline vs v20 solo kVerifyMaxT=8)
 #   Stage 3: Live HTTP *-dual concurrent workload matrix via run-qwen4.sh (parallel=2, 256K int8 KV, Direct Q8_0 PLE):
 #            - Dual structured code (code + code), dual conversation (conv + conv), asymmetric mixed (code + prose)
 #            - ov_active overlapped background ~12K-token prefill while partner slot decodes (deferred DFlash2 commit test)
@@ -90,6 +90,7 @@ Self-contained Iteration 20 (iter/v20) Native Single-Beat 16-Row sm_89 Verify Ke
   - patch/0037: Native single-beat 1..16-col sm_89 MMA kernels for dense_tc & dense_tc_pair across all 9 quant types
   - patch/0038: Native single-beat 1..16-col q6k_vhead, q6k_head_mmvq & q6k_head_mmvq_rows_multi (+0 B solo arena delta)
   - patch/0039: Native single-beat 1..16-row hc8_gr_read_multi (inline FTZ/IEEE q8_1), fused_gr_read_multi & bf16_mmvf_multi
+  - patch/0040: Fix gr_parity linkage, eliminate sm_89 stack spills (353/353 0 B), and optimize 16-row hc8_gr/bf16_mmvf/dense_tc
 
 Options:
   --build                   Run `./build-basalt.sh v20 --testing` automatically if build-v20 is missing
@@ -356,15 +357,20 @@ if http_jsonl.exists() and http_jsonl.read_text(encoding="utf-8").strip():
     lines.extend([
         "## 4. Stage 3 Live HTTP `*-dual` Concurrent Workload Matrix, `ov_active` Overlapped Prefill & Lifecycle",
         "",
-        "| Mode | Init VRAM Slots | Drafter | `code + code` Agg `tok/s` | `conv + conv` Agg `tok/s` | `code + prose` Asymmetric `tok/s` | `ov_active` (`decode + 12K prefill`) | `/v1/vram` + `/v1/trim` + `SLEEP/WAKE` |",
-        "| :--- | ---: | :---: | ---: | ---: | ---: | :---: | :---: |",
+        "| Mode | Init VRAM Slots | Drafter | `struct + struct` Agg `tok/s` | `code + code` Agg `tok/s` | `conv + conv` Agg `tok/s` | `code + prose` Asymmetric `tok/s` | `ov_active` (`decode + 12K prefill`) | `/v1/vram` + `/v1/trim` + `SLEEP/WAKE` |",
+        "| :--- | ---: | :---: | ---: | ---: | ---: | ---: | :---: | :---: |",
     ])
     for raw in http_jsonl.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
         r = json.loads(raw)
+        ss_cell = (
+            f"**{r['struct_struct_tps']:.1f} tok/s** (`{r.get('struct_struct_dl', '')}`)"
+            if "struct_struct_tps" in r else "—"
+        )
         lines.append(
             f"| `{r['mode']}` | `{r.get('init_slots', '?')}` | `{r.get('drafter', '?')}` | "
+            f"{ss_cell} | "
             f"**{r['code_code_tps']:.1f} tok/s** (`{r.get('code_code_dl', '')}`) | "
             f"**{r['conv_conv_tps']:.1f} tok/s** (`{r.get('conv_conv_dl', '')}`) | "
             f"**{r['mixed_tps']:.1f} tok/s** (`{r.get('mixed_dl', '')}`) | "
@@ -411,7 +417,7 @@ kill_active_server() {
 
 if [[ "$STAGE0_ONLY" -eq 0 && ! -x "$BUILD_DIR/basalt" ]]; then
   if [[ "$BUILD_IF_MISSING" -eq 1 ]]; then
-    "$ROOT/build-basalt.sh" v19 --testing
+    "$ROOT/build-basalt.sh" v20 --testing
   else
     echo "ERROR: $BUILD_DIR/basalt not found. Run './build-basalt.sh v20 --testing' or pass --build (or --stage0-only)." >&2
     exit 1
@@ -504,11 +510,11 @@ wait_http_ready() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: 12-Config Validation, 36-Patch Plain-Text Audit & Offline Self-Tests
+# Stage 0: 12-Config Validation, 40-Patch Plain-Text Audit & Offline Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 39 patches (0001..0039), and offline tests..."
+echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 40 patches (0001..0040), and offline tests..."
 
-run_gate "12-config serve.config + dual parallel=2 + 39-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "12-config serve.config + dual parallel=2 + 40-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, os, pathlib, sys
 
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
@@ -551,11 +557,11 @@ assert count_1m == 3, f"Expected 3 *-1m.json presets, got {count_1m}"
 
 patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
 tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
-assert len(patches) == 39, f"Expected 39 orthogonal topic patches (0001..0039) in patch/, found {len(patches)}"
+assert len(patches) == 40, f"Expected 40 orthogonal topic patches (0001..0040) in patch/, found {len(patches)}"
 for idx, pat in enumerate(patches, start=1):
     assert pat.name.startswith(f"{idx:04d}-"), f"Patch sequence gap at {pat.name} (expected {idx:04d}-*)"
 assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 12 JSON configs & 39 orthogonal topic patches (0001..0039) verified, 0 .tgz tarballs.")
+print("OK: 12 JSON configs & 40 orthogonal topic patches (0001..0040) verified, 0 .tgz tarballs.")
 PYEOF
 
 run_gate "bench-longctx.py --self-test" "$PY" "$ROOT/tests/bench-longctx.py" --self-test
@@ -584,7 +590,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
 
   if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     MISSING_V20_BINS=()
-    for req_t in dual_dflash2_plan_test dense_tc_parity q6k_vhead_parity q6k_head_parity hc8_parity gr_parity qsa_scores_parity kv_stream_parity sampler_parity iq_multi_parity dec_moe_parity; do
+    for req_t in dual_dflash2_plan_test dense_tc_parity q6k_vhead_parity q6k_head_parity hc8_parity gr_parity route_window_parity qsa_scores_parity qsa_seg_parity nvfp4_idx_fp8_host_test kv_stream_parity sampler_parity iq_multi_parity dec_moe_parity; do
       [[ -n "$(find_test_bin "$req_t")" ]] || MISSING_V20_BINS+=("$req_t")
     done
     if [[ "${#MISSING_V20_BINS[@]}" -gt 0 ]]; then
@@ -617,11 +623,20 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   [[ -n "$GRP_BIN" ]] || { echo "ERROR: gr_parity missing in $BUILD_DIR" >&2; exit 1; }
   run_gate "gr_parity --selftest (kFusedGrMaxT=16 single-beat fused_gr_read_multi + CUDA Graph replay)" "$GRP_BIN" --selftest
 
+  RWP_BIN="$(find_test_bin route_window_parity)"
+  [[ -n "$RWP_BIN" ]] && run_gate "route_window_parity (1..16-row bf16_mmvf_multi NR=2/4 + 256-CTA fused router bitwise)" "$RWP_BIN"
+
   DFL_BIN="$(find_test_bin dflash2_parity)"
   [[ -n "$DFL_BIN" ]] && run_gate "dflash2_parity" "$DFL_BIN"
 
   QSC_BIN="$(find_test_bin qsa_scores_parity)"
   [[ -n "$QSC_BIN" ]] && run_gate "qsa_scores_parity 20 (BF16 MMA prompt scorer + idx_fp8 guard)" "$QSC_BIN" 20
+
+  QSEG_BIN="$(find_test_bin qsa_seg_parity)"
+  [[ -n "$QSEG_BIN" ]] && run_gate "qsa_seg_parity (G=8 & G=12 nvfp4/int8/fp16 segmented batch attention)" "$QSEG_BIN"
+
+  NV4_BIN="$(find_test_bin nvfp4_idx_fp8_host_test)"
+  [[ -n "$NV4_BIN" ]] && run_gate "nvfp4_idx_fp8_host_test (NVFP4/FP8 E4M3 host precision contract)" "$NV4_BIN"
 
   KVS_BIN="$(find_test_bin kv_stream_parity)"
   [[ -n "$KVS_BIN" ]] && run_gate "kv_stream_parity" "$KVS_BIN"
@@ -660,9 +675,11 @@ zero_req = (
     "partition_kernel",
     "merge_kernel",
     "point_group_kernel",
+    "dense_tc_kernel",
     "dense_tc_tile",
     "dense_tc_s",
     "dense_tc_one",
+    "dense_tc_pair_kernel",
     "dense_tc_pair_tile",
     "dense_tc_pair_s",
     "q6k_vscore_kernel",
@@ -670,14 +687,18 @@ zero_req = (
     "q6k_head_kernel",
     "q6k_rows_mapped_kernel",
     "hc8_down_kernel",
+    "hc8_down_wide_kernel",
     "hc8_up_kernel",
+    "hc8_up_wide_kernel",
     "hc8_up_q8_kernel",
+    "hc8_up_q8_wide_kernel",
     "hc8_up_generic_kernel",
     "gr_down_multi_kernel",
     "gr_up_multi_kernel",
     "gr_down_gen_kernel",
     "gr_up_gen_kernel",
     "bf16_f32_mmvf_multi_kernel",
+    "bf16_f32_mmvf_multi_nr_kernel",
 )
 new_stacks = {}
 for ln in out.splitlines():
