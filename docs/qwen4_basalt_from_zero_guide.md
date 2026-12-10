@@ -1,6 +1,6 @@
 # 从零读懂 Qwen4-35B-A3B 与 Basalt-Ada 无损推理优化：纯小白到 CUDA 源码精读指南
 
-本指南面向**完全没有深度学习、Transformer 或 CUDA 基础**的读者，从“文字如何变成一排数字”讲起，一步步串联起**标准 Transformer 原理、现代显卡推理的内存墙物理账本、`Qwen4-35B-A3B` 的五大前沿架构改造、上游 `Basalt-Ada` 异构推理引擎设计**，直到彻底看懂本仓库 **`patch/0001..0013` 补丁栈**是如何把单张 RTX 4070 12 GB 的 100% 严格无损吞吐从 `132 tok/s` 推上 **`350.2 tok/s`** 的。
+本指南面向**完全没有深度学习、Transformer 或 CUDA 基础**的读者，从“文字如何变成一排数字”讲起，一步步串联起**标准 Transformer 原理、现代显卡推理的内存墙物理账本、`Qwen4-35B-A3B` 的五大前沿架构改造、上游 `Basalt-Ada` 异构推理引擎设计**，直到彻底看懂本仓库从早期线性实验一路收敛至 **`iter/v20` 的 40 枚正交主题补丁栈（`patch/0001..0040`）**，是如何把单张 RTX 4070 12 GB 的 100% 严格无损吞吐从最初的 `132 tok/s` 一路推上**单流 `529.2 tok/s`、双流并发 `652.4 / 720.1 tok/s` 与 `1M`（`1,048,576`）双层流式长上下文**的。
 
 ## 0. 开篇破壁：把高频黑话翻译成大白话
 
@@ -78,7 +78,7 @@ flowchart LR
 
 理解所有推理优化的唯一钥匙，是算清楚计算量（FLOPs）**与**数据搬运量（Bytes）的比值：
 
-* 你的 **RTX 4070** 拥有极强的张量算力，但显存容量是 **`12 GB`**，显存带宽上限约为 **`493 GB/s`**；
+* 你的 **RTX 4070** 拥有极强的张量算力（硬件解锁双倍 `BF16/FP16 -> FP32` 累加后 200W 稳态达 `89.82 TFLOPS`），但显存容量是 **`12 GB`**，默认频率有效带宽约 `493 GB/s`（`11,901 MHz` 下实测上限约 **`548 GB/s`**）；
 
 * 主机 **64 GB DDR5-6000** 双通道内存实测读取带宽约为 **`76.6 GB/s`**（约为显存的 $\frac{1}{6.4}$）；
 
@@ -156,9 +156,9 @@ flowchart TB
 
 为了打破第 2 篇提到的“单步解码显存带宽墙”，本地 `.basalt` 模型包同时内嵌了两套草稿机制（原理见 [Speculative Decoding](https://arxiv.org/abs/2211.17192)）：
 
-* **原生 1 层 `MTP`（Multi-Token Prediction）**：适合 `parallel = 2` 双并发批解码模式；
+* **原生 1 层 `MTP v2`（Multi-Token Prediction）**：单步轻量自回归草稿头（可通过 `--drafter mtp` 显式启用作 A/B 对照）；
 
-* **5 层 `DFlash2` 块扩散草稿器（Block Diffusion Drafter，单并发默认主力）**：读取主模型中间层的隐藏特征，用一个极轻量的 5 层网络**一次性并行预测后面 7 个位置的草稿词**，连同上一步刚确认的最后 1 个词拼成宽度 **`T = 8` 的验证窗口**送进主模型。主模型只从显存搬一次权重就同时算出全部 8 个位置的真实概率分布，逐位做严格拒绝采样——猜对的一口气全部收下（例如结构化代码平均每窗一次收下 `6.8` 个词！），哪怕第一个就猜错也保底产出 1 个由主模型真实分布重采样的正确词，**数学上 100% 严格无损（`relaxed-drafting = 0.0`）**。
+* **5 层 `DFlash2` 块扩散草稿器（Block Diffusion Drafter，单流与双流默认主力）**：读取主模型中间层的隐藏特征，用一个极轻量的 5 层网络**一次性并行预测后面 7 个位置的草稿词**，连同上一步刚确认的最后 1 个词拼成宽度 **`T = 8` 的验证窗口**送进主模型。主模型只从显存搬一次权重就同时算出全部 8 个位置的真实概率分布，逐位做严格拒绝采样——猜对的一口气全部收下（例如结构化代码平均每窗一次收下 `6.8` 个词！），哪怕第一个就猜错也保底产出 1 个由主模型真实分布重采样的正确词，**数学上 100% 严格无损（`relaxed-drafting = 0.0`）**。自 `iter/v19..v20` 起，`parallel = 2` 双并发同样默认启用 3-store 双槽独立滑窗 `DFlash2`（把两槽各自 `8` 个候选拼成最多 `T = 16` 行的原生单拍验证窗口），将双并发无损吞吐推至 `720.1 tok/s`。
 
 ## 4. 第四篇：上游 `Basalt-Ada` 引擎已经做了哪些系统基建？
 
@@ -176,11 +176,11 @@ flowchart TB
 4. **原生单进程多卡协同（`docs/architecture/multi-gpu.md`）**：
    支持 `--gpu 0,1 --gpu-mode peer`（副卡承接溢出的次热专家并分担长文预填充）与 `--gpu-mode split`（按层切分流水线），同一进程内两张卡 **100% 共享唯一一份主机内存池与 PLE 词表**。
 
-## 5. 第五篇：我们的 `0001`–`0013` 补丁栈到底优化了什么？
+## 5. 第五篇：从早期线性探索到 `iter/v20` 40 枚正交补丁栈（`0001`–`0040`）到底优化了什么？
 
 **一句话抓总纲**：上游代码最初是围绕 122B 的 `Qwen3.8-Flash-Next`（`n_embd = 2560, G = 12, Top-10`）和 Blackwell（`sm_120`）调优的，多处高速 CUDA 融合核把维度硬编码成了 `2560`，导致 `2048` 维的 `Qwen4-35B-A3B` 在 RTX 4070（`sm_89`）上悄悄退回到了慢速通用路径，或出现了多流抢占与宽窗口退化。
 
-下面按四次性能跃迁逐一拆解 `patch/0001..0013` 的设计逻辑与对应源码：
+下面先按早期四次里程碑（自 `iter/v12` 起已无损收敛入正交基础补丁 `patch/0001..0006`）回顾打通 `2048` 维主干的核心思路，再在 **5.5 节**串联起 `patch/0007..0040` 直达 `iter/v20` 的完整架构演进：
 
 ### 5.1 第一阶段（`0001`–`0004`）：解锁 `2048` 维主干高速算子
 
@@ -218,6 +218,19 @@ flowchart TB
 
 * **极具教学价值的反面案例与 `iter/v10` 靶点（来自 `hc8_parity --bench` 实测）**：
   在 Iteration 9 实验中途，我们曾尝试把 `hc8_up` 从 `8 列/CTA`（256 个 CTA）改成 `32 列/CTA`（64 个 CTA）以顺带省掉仅耗时 `1.55 us` 的 `Q8_1` 量化启动。结果在 **46 个 SM** 的 RTX 4070 上，`64` 个 CTA 分成“18 个 SM 干两份活 + 28 个 SM 干一份活后空转等待”，有效利用率跌至 `69.6%`，导致 `T=8` 反而慢了 `0.3 ms`！同时微基准揪出了真正的金矿：当前 `hc8_down` 每个线程间隔 128 字节跨步读内存，导致 `T=8` 有效带宽跌到仅 `50 ~ 74 GB/s`（甚至慢于 `N=2560` `fused_gr.cu` 用共享内存分块读近 3 倍大 BF16 权重的 `152 GB/s`）。这正是下一轮 `iter/v10` 要动手的**三阶段共享内存分块重构**靶点。
+
+### 5.5 第五阶段（正交收敛栈 `patch/0001..0040`，`iter/v10` → `iter/v20`）：迈向百万上下文与单拍 16 行双并发
+
+自 `iter/v12` 起，上述早期线性补丁被零字节等价收敛为正交基础补丁 `0001..0006`，并在此之上逐轮推进至 `iter/v20` 的 **40 枚正交主题补丁（`patch/0001..0040`）**：
+
+| 补丁区间 | 对应迭代 | 解决的核心物理瓶颈与微架构突破 | 代表实测战果（RTX 4070 12 GB） |
+| :--- | :---: | :--- | :--- |
+| **`0001..0011`** | `v10–v12` | `hc8_gr` `uint4` 零冲突分块 + 27 段 `GSQ-RCO` 异构 MoE + 单 CTA 多 warp 路由 + 32 行 `sub8` Down + Half-1 内联 IEEE `q8_1` 40 层 `dec_moe_glue` + 原生 1M `orig_ctx`（砍除 `128 MiB` 死 RoPE 表） | 单流 `GSQ` 突破 `500+ tok/s`，消除 `<=512K` 误开 YaRN |
+| **`0012..0017`** | `v13–v14` | Monolithic 多宽度 `DFlash2` CUDA Graph + `dense_tc` 解锁 `IQ3_S/IQ4_NL` + 外部独立共享 `Q8_0` Engram 表（`--ple-model` + `--ple-io direct` `4M` 行缓存） | 每套配置省下 `14–20 GiB` 主机内存，PPL 改善 `-0.99%` |
+| **`0018..0025`** | `v15–v16` | 原生未旋转 `NVFP4` KV（`512K` 省 `1,210 MiB` 显存）+ `cp.async` 双缓冲预填充 + 多槽分段 `NVFP4` 批窗口 + 异步 TTFT 借调专家归还 + `POST /v1/trim` | `GSQ 512K` 常驻热专家增至 `7,549` 槽 |
+| **`0026..0032`** | `v17–v18` | `1M`（`1,048,576`）双层流式 KV（`128K` 热显存窗）+ Clock-Sweep 直通预填充 + 单趟 `BF16 MMA` 稀疏索引打分 + 分区基数 Top-K + v2 `2048×512` 融合 IQ2/IQ3 预填充 | `pp16384` 跃升至 `7,166 tok/s`，`1,013K` 深度 `36/36` 三针全中（冷预填 `2,916 tok/s`） |
+| **`0033..0036`** | `v19` | 3-store 双槽独立滑窗 `DFlash2` + `kVerifyMaxT=8 / kBatchVerifyMaxT=16` 单流 `+0 B` 物理隔离 + 独立 `draft_stream_` 与 `ov_active` 图捕获保护 | 双并发吞吐较 `MTP v2` 翻倍至 `~642 tok/s` |
+| **`0037..0040`** | **`v20`** | **`sm_89` 原生单拍 `1..16` 行验证核**：`dense_tc` `NB=2` + `launch_s` 高 L1 余量、`q6k_vhead` `NB=2`、`hc8_gr` 双子趟 `R=3` + 双流配对防 I-cache 抖动、`bf16_mmvf_multi_nr` `NR=2/4` 根治 `128 KiB` L1 冲刷，`353/353` 受检核 `0 B` 栈帧 | `gsq-dual` 达 **HTTP `652.4` / 引擎 `720.1 tok/s`**（双代码 `+25.6%`），`iq4-dual` 达 **`567.0 / 631.8 tok/s`** |
 
 ## 6. 第六篇：纯小白 7 阶通关学习计划与本地源码导航索引
 
@@ -261,8 +274,8 @@ flowchart TB
 | ----- | ----- | ----- | ----- | 
 | **第 1 站** | 模型维度契约与 3:1 层规律 | `Basalt-Ada/src/models/qwen4exp/meta.hpp`、`Basalt-Ada/include/basalt/models/qwen4exp/decode/layout.hpp` | 查看 `geometry_from_gguf` 如何解析 `2048` 维、40 层与 `is_qsa_layer` | 
 | **第 2 站** | 单层验证图串并联总控 | `Basalt-Ada/src/models/qwen4exp/decode/verify/record_layer.cpp` | 追踪一层内 `gr_read → GDN/QSA → gr_read → Router + 侧流 Shared Expert → MoE → gr_write` 的完整录制顺序 | 
-| **第 3 站** | 30 层融合 GDN 与 10 层 QSA | `Basalt-Ada/src/models/qwen4exp/decode/verify/record_gdn.cpp`、`Basalt-Ada/src/kernels/cuda/gdn_window.cu`、`patch/0013-*.patch` | `./Basalt-Ada/build-v9/dec_gdn_parity --bench`（观察 `ref` vs `gdnf2` vs `gdnf3` 耗时与带宽） | 
-| **第 4 站** | 256-CTA 路由与寄存器 MoE | `Basalt-Ada/src/models/qwen4exp/kernels/verify_kernels.cu`、`Basalt-Ada/src/models/qwen4exp/kernels/dec_moe.cu`、`patch/0001-*.patch`、`patch/0010-*.patch` | `./Basalt-Ada/build-v9/route_window_parity` 与 `./Basalt-Ada/build-v9/dec_moe_parity` | 
-| **第 5 站** | 超连接 `hc8` 与分块对比 | `Basalt-Ada/src/models/qwen4exp/kernels/hc8_gr.cu` 对照 `Basalt-Ada/src/models/qwen4exp/kernels/fused_gr.cu` | `./Basalt-Ada/build-v9/hc8_parity --bench`（直观对比 `T=8` 下未分块 `74 GB/s` 与分块 `152 GB/s` 的差距） | 
-| **第 6 站** | PLE 直读、双卡协同与 `DFlash2` | `Basalt-Ada/src/models/qwen4exp/kernels/ngram.cpp`、`Basalt-Ada/docs/architecture/multi-gpu.md`、`Basalt-Ada/src/models/qwen4exp/decode/dflash2.cpp` | `./Basalt-Ada/build-v9/ple_q5_1_parity`、`./Basalt-Ada/build-v9/q6k_head_parity` | 
-| **第 7 站** | 场景化配置矩阵与确定性回归 | 外层 `configs/qwen4-*.json`、`run-qwen4.sh`、`build-basalt.sh`、`tests/test-iter9.sh` | `./tests/test-iter9.sh --quick`（体验端到端确定性门禁与 A/B 评测流水线） | 
+| **第 3 站** | 30 层融合 GDN 与 10 层流式 QSA | `Basalt-Ada/src/models/qwen4exp/decode/verify/record_gdn.cpp`、`Basalt-Ada/src/kernels/cuda/gdn_window.cu`、`patch/0018-*.patch`、`patch/0028-*.patch` | `./Basalt-Ada/build-v20/dec_gdn_parity` 与 `./Basalt-Ada/build-v20/qsa_seg_parity` | 
+| **第 4 站** | 原生单拍 16 行稠密 TC、路由与寄存器 MoE | `Basalt-Ada/src/models/qwen4exp/kernels/dense_tc.cu`、`native_bf16.cu`、`dec_moe.cu`、`patch/0037-*.patch`、`patch/0040-*.patch` | `./Basalt-Ada/build-v20/dense_tc_parity`、`./Basalt-Ada/build-v20/route_window_parity` 与 `./Basalt-Ada/build-v20/dec_moe_parity` | 
+| **第 5 站** | 零冲突超连接 `hc8_gr` 1..16 行宽核 | `Basalt-Ada/src/models/qwen4exp/kernels/hc8_gr.cu`、`patch/0004-*.patch`、`patch/0039-*.patch`、`patch/0040-*.patch` | `./Basalt-Ada/build-v20/hc8_parity --bench`（观察 `T=1..16` 双子趟 `R=3` 与双流配对宽核延迟） | 
+| **第 6 站** | Direct `Q8_0` PLE、单/双槽 `DFlash2` 与 16 列词表头 | `Basalt-Ada/src/models/qwen4exp/kernels/q6k_head.cu`、`Basalt-Ada/src/models/qwen4exp/decode/dflash2.cpp`、`patch/0016-*.patch`、`patch/0033-*.patch`、`patch/0038-*.patch` | `./Basalt-Ada/build-v20/q6k_vhead_parity 65536 5`、`./Basalt-Ada/build-v20/dual_dflash2_plan_test` | 
+| **第 7 站** | 12 套配置矩阵与四阶段确定性回归 | 外层 `configs/qwen4-*.json`、`run-qwen4.sh`、`build-basalt.sh`、`tests/test-iter20.sh` | `./tests/test-iter20.sh --stage0-only` 或 `./tests/test-iter20.sh --quick` | 

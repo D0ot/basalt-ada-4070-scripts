@@ -200,7 +200,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --use)
       ACTION="use"
-      VER="$(normalize_ver "${2:?--use requires a version like v14 or v15}")"
+      VER="$(normalize_ver "${2:?--use requires a version like v20 or v19}")"
       shift 2
       ;;
     --snapshot-bin)
@@ -321,7 +321,7 @@ if [[ -z "$VER" ]]; then
   if [[ -n "$ENGINE_VER" ]]; then
     VER="$ENGINE_VER"
   else
-    echo "ERROR: Basalt-Ada is on '$ENGINE_BR' (not iter/v<N>); pass explicit version (e.g. ./build-basalt.sh v16)" >&2
+    echo "ERROR: Basalt-Ada is on '$ENGINE_BR' (not iter/v<N>); pass explicit version (e.g. ./build-basalt.sh v20 --allow-mismatch)" >&2
     exit 2
   fi
 fi

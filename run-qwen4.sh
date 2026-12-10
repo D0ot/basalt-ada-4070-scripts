@@ -32,7 +32,7 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (12 JSON configs:
      gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + Direct Q8_0 PLE (7,333 VRAM slots, qwen4-gsq-256k.json)
      gsq-512k                 512K unrotated nvfp4 KV + fp32 QSA indexer (-0.61% 14K PPL, saves 1,210 MiB vs k8v4) + DFlash2 (qwen4-gsq-512k.json)
      gsq-1m | iq3-1m          1M (1,048,576) streamed nvfp4 KV + fp32 indexer + 128K hot VRAM window (~5,805 slots, qwen4-gsq-1m.json)
-     gsq-dual | gsq-hermes    2 concurrent slots up to 256K int8 KV + Direct Q8_0 PLE (qwen4-gsq-dual.json)
+     gsq-dual | gsq-hermes    2 concurrent slots up to 256K int8 KV + lossless dual-slot 16-row DFlash2 + Direct Q8_0 PLE (qwen4-gsq-dual.json)
 
   5. Zero-file CLI diagnostic, 1M window & dual-slot NVFP4 overlays:
      iq4-1m-256k | q5-1m-256k | gsq-1m-256k          1M streamed nvfp4+fp32 with `--kv-resident 262144` (256K hot VRAM window, 2,745 MiB QSA VRAM)
@@ -95,7 +95,7 @@ EOF
 
 BUILD_SEL="${BASALT_BUILD:-}"
 if [[ "${1:-}" == "--build" ]]; then
-  BUILD_SEL="${2:?--build requires a version or directory (e.g. v14, v13, bin)}"
+  BUILD_SEL="${2:?--build requires a version or directory (e.g. v20, v19, bin)}"
   shift 2
 elif [[ "${1:-}" == --build=* ]]; then
   BUILD_SEL="${1#--build=}"

@@ -1,6 +1,6 @@
 # Basalt-Ada Interactive Dev & Guest GPU Container (`./container`)
 
-面向 **Podman Rootless + NVIDIA GPU (CDI)** 的双容器隔离方案：所有构建缓存、运行时数据、朋友工作区与 SSH 密钥均收敛在 `./container/` 下。
+面向 **Podman Rootless + NVIDIA GPU (CDI)** 的双容器隔离方案：所有构建缓存、运行时数据、朋友工作区与 SSH 密钥均收敛在 `./container/` 下，并与外层 **12 套 `configs/qwen4-{iq4,gsq,q5}-{256k,512k,1m,dual}.json` 无损预设**保持 1:1 路由对齐。
 
 ## 双容器隔离架构
 
@@ -9,7 +9,7 @@
 | **个人开发容器** | `basalt-ada-dev` | 你自己的交互开发、增量编译、`basalt-serve`（**不开 sshd**） | 项目目录 `:rw`、模型目录 `:ro`；API `127.0.0.1:8080 -> 8080`（回退 `18080`） |
 | **独立访客 GPU 容器** | `basalt-ada-guest` | 给远程朋友共享 RTX 4070（**完全隔离你的源码与宿主机脚本**） | `./container/guest-workspace -> /workspace:rw`、模型目录 `:ro`、`./container/ssh -> /etc/basalt-ssh:ro`；SSH `127.0.0.1:2222 -> 2222`（回退 `12222`）；限制 `--memory=48g --pids-limit=512` |
 
-两个容器共享同一个镜像（[Containerfile](file:///home/doot/repo/basalt-ada/container/Containerfile)），且均启用 `--network pasta:--no-map-gw` 阻止容器访问宿主机 `127.0.0.1`。
+两个容器共享同一个镜像（[Containerfile](./Containerfile)），且均启用 `--network pasta:--no-map-gw` 阻止容器访问宿主机 `127.0.0.1`。
 
 ---
 
@@ -23,11 +23,11 @@ container/
 ├── dev.sh                 # 宿主机统一管理脚本
 ├── scripts/
 │   ├── basalt-build       # [个人开发容器] CMake/Ninja 增量编译（./container/build-ada）
-│   ├── basalt-serve       # [个人开发容器] 启动服务（可写缓存落 ./container/runtime/）
+│   ├── basalt-serve       # [个人开发容器] 路由 12 套 qwen4-*.json 预设（可写缓存落 ./container/runtime/）
 │   └── basalt-sshd        # [访客 GPU 容器] 只读密钥、纯公钥认证、限制 PermitOpen 的加固 sshd
 ├── build-ada/             # [运行后生成] 容器内 Ninja 增量编译目录
 ├── ccache/                # [运行后生成] 可选 C/C++ 编译缓存
-├── runtime/               # [运行后生成] 个人容器可写运行目录（conv_cache/profiles/totals/home）
+├── runtime/               # [运行后生成] 个人容器可写运行目录（conv_cache{,_gsq,_q5}/profiles/totals/home）
 ├── guest-workspace/       # [运行后生成] 朋友专属沙箱目录（挂为容器内 /workspace）
 └── ssh/                   # [运行后生成] 宿主机预生成 host_keys + authorized_keys（挂进 guest 为 :ro）
 ```
@@ -57,17 +57,20 @@ sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
 容器内常用命令：
 
 ```bash
-# 首次编译（替换宿主机 Arch glibc 2.43 二进制）并跑 GPU 自检
+# 首次编译（替换宿主机 Arch glibc 二进制）并跑 GPU 自检
 basalt-build --selftest
 
 # 修改 C++/CUDA 源码后增量编译主引擎
 basalt-build basalt
 
-# 开启测试并增量编译 parity 校验程序
-basalt-build --tests dec_moe_parity qsa_dec_attn_parity
+# 开启测试并增量编译 iter/v20 核心 parity 校验程序
+basalt-build --tests dec_moe_parity dense_tc_parity hc8_parity q6k_vhead_parity route_window_parity
 
 # 启动推理服务（监听 0.0.0.0:8080 -> 宿主机 127.0.0.1:8080 或回退 18080）
-basalt-serve 256k --request-lines
+basalt-serve iq4 --request-lines        # Coding Agent 默认 256K int8
+basalt-serve gsq-512k --request-lines   # GSQ-RCO 512K 未旋转 nvfp4 (7,549 热槽)
+basalt-serve gsq-1m --request-lines     # GSQ-RCO 1M 双层流式 (128K 热窗)
+basalt-serve gsq-dual --request-lines   # GSQ-RCO 双并发 16 行单拍 DFlash2
 ```
 
 ---

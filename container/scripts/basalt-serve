@@ -6,8 +6,15 @@ CFG_DIR="${CFG_DIR:-$WORKSPACE/configs}"
 BASALT_DIR="${BASALT_DIR:-$WORKSPACE/Basalt-Ada}"
 CONTAINER_DIR="${CONTAINER_DIR:-$WORKSPACE/container}"
 RUNTIME_DIR="${RUNTIME_DIR:-$CONTAINER_DIR/runtime}"
-BIN="$BASALT_DIR/bin/basalt"
 PY="${BASALT_PYTHON:-/opt/basalt-venv/bin/python}"
+
+if [[ -x "$BASALT_DIR/bin/basalt" ]] && "$BASALT_DIR/bin/basalt" --version >/dev/null 2>&1; then
+  BIN="$BASALT_DIR/bin/basalt"
+elif [[ -x "$CONTAINER_DIR/build-ada/bin/basalt" ]] && "$CONTAINER_DIR/build-ada/bin/basalt" --version >/dev/null 2>&1; then
+  BIN="$CONTAINER_DIR/build-ada/bin/basalt"
+else
+  BIN="$BASALT_DIR/bin/basalt"
+fi
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8080}"
@@ -16,40 +23,50 @@ usage() {
   cat <<'EOF'
 Usage: basalt-serve [MODE] [extra basalt serve args...]
 
-Run Basalt-Ada server inside the container:
+Run Basalt-Ada server inside the container against the 12 lossless v2 presets:
   - Listens on 0.0.0.0:8080 by default (for rootless Podman host port forwarding)
   - Uses container venv (/opt/basalt-venv/bin/python)
   - Keeps /mnt/storage/doot/models strictly read-only by redirecting writable
     conv_cache, expert-profile-save, and totals files into ./container/runtime/
 
-Available modes (default: 256k):
-  q5 | q5-256k | q5kxl                   configs/basalt-qwen4-ud-q5-k-xl-256k.json
-  q5-dual | q5-p2 | q5-parallel          configs/basalt-qwen4-ud-q5-k-xl-256k-dual-cache.json
-  q5-lowram | q5-direct                  configs/basalt-qwen4-ud-q5-k-xl-256k-lowram.json
-  q5-512k | q5-agent                     configs/basalt-qwen4-ud-q5-k-xl-512k.json
-  iq4 | 256k | 256k-fast | dflash2 | default
-                                         configs/basalt-qwen4-ud-iq4-xs-256k.json
-  256k-lossy | lossy | lossy-exp         configs/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json
-  256k-mtp | mtp-fast                    configs/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json
-  512k | mtp-512k | agent                configs/basalt-qwen4-ud-iq4-xs-512k.json
-  512k-fast | fast-512k                  configs/basalt-qwen4-ud-iq4-xs-512k-fast.json
-  dual-cache | dual                      configs/basalt-qwen4-ud-iq4-xs-dual-cache.json
-  parallel | p2                          configs/basalt-qwen4-ud-iq4-xs-parallel.json
-  64k | mtp-64k | fast                   configs/basalt-qwen4-ud-iq4-xs-64k.json
-  direct | lowram                        configs/basalt-qwen4-ud-iq4-xs-direct.json
-  nomtp | no-mtp                         configs/basalt-qwen4-ud-iq4-xs-nomtp.json
+Available modes (default: iq4):
+  1. UD-IQ4_XS (Coding Agent default):
+     iq4 | code | 256k | default          configs/qwen4-iq4-256k.json (256K int8 + DFlash2 + Direct Q8_0 PLE)
+     iq4-512k | 512k                      configs/qwen4-iq4-512k.json (512K unrotated nvfp4 + fp32 indexer)
+     iq4-1m | 1m | code-1m                configs/qwen4-iq4-1m.json   (1M streamed nvfp4 + 128K hot VRAM window)
+     iq4-dual | hermes | dual             configs/qwen4-iq4-dual.json (parallel=2 + 16-row single-beat DFlash2)
+
+  2. GSQ-RCO-IQ3_XXS (High-residency 3.25-bpw RCO):
+     gsq | iq3 | gsq-256k                 configs/qwen4-gsq-256k.json (256K int8 + ~7,333 VRAM slots)
+     gsq-512k | iq3-512k                  configs/qwen4-gsq-512k.json (512K unrotated nvfp4 + 7,549 VRAM slots)
+     gsq-1m | iq3-1m                      configs/qwen4-gsq-1m.json   (1M streamed nvfp4 + ~5,818 VRAM slots)
+     gsq-dual | gsq-hermes | iq3-dual     configs/qwen4-gsq-dual.json (parallel=2 + 16-row single-beat DFlash2)
+
+  3. UD-Q5_K_XL (5-bit Research & Deep Learning):
+     q5 | research | q5-256k              configs/qwen4-q5-256k.json  (256K int8 + Direct Q8_0 PLE)
+     q5-512k                              configs/qwen4-q5-512k.json  (512K unrotated nvfp4 + fp32 indexer)
+     q5-1m | research-1m                  configs/qwen4-q5-1m.json    (1M streamed nvfp4 + 128K hot VRAM window)
+     q5-dual | q5-hermes                  configs/qwen4-q5-dual.json  (parallel=2 + 16-row single-beat DFlash2)
+
+  4. Zero-file CLI overlays:
+     {iq4,gsq,q5}-nvfp4                   256K + --kv nvfp4 --qsa-idx fp32
+     {iq4,gsq,q5}-dual-nvfp4              dual 256K + --kv nvfp4 --qsa-idx fp32
+     {iq4,gsq,q5}-1m-256k                 1M streamed + --kv-resident 262144 (256K hot window)
+     {iq4,gsq,q5}-1m-fp8                  1M streamed + --qsa-idx fp8
+     {iq4,gsq,q5}-mtp                     256K + --drafter mtp
+     {iq4,gsq,q5}-ram                     256K + --ple-io ram
 
 Optional environment variables:
-  HOST=0.0.0.0                           Bind address inside container
-  PORT=8080                              Bind port inside container
+  HOST=0.0.0.0                            Bind address inside container
+  PORT=8080                               Bind port inside container
   BASALT_MODEL=/mnt/storage/doot/models/basalt/xxx.basalt
-  LOG_FILE=./container/runtime/serve.log Tee stdout/stderr to a log file
+  LOG_FILE=./container/runtime/serve.log  Tee stdout/stderr to a log file
 
 Examples:
   basalt-serve
-  basalt-serve 512k-fast --request-lines
-  basalt-serve dual-cache --debug
-  basalt-serve 256k --api-key "your-secret-key"
+  basalt-serve gsq-512k --request-lines
+  basalt-serve gsq-dual --request-lines
+  basalt-serve iq4-1m --api-key "your-secret-key"
 EOF
 }
 
@@ -64,7 +81,6 @@ if [[ ! -x "$BIN" ]]; then
   exit 1
 fi
 
-# Catch host Arch glibc-2.43 binary before launching server
 if ! "$BIN" --version >/dev/null 2>&1; then
   echo "[basalt-serve] '$BIN' cannot execute in this container (likely built on host Arch glibc)." >&2
   echo "[basalt-serve] Run 'basalt-build' inside the container first to compile a container-compatible binary." >&2
@@ -72,74 +88,96 @@ if ! "$BIN" --version >/dev/null 2>&1; then
 fi
 
 if [[ $# -eq 0 || "${1:-}" == -* ]]; then
-  MODE="256k"
+  MODE="iq4"
 else
   MODE="$1"
   shift
 fi
 
-IS_Q5=0
+TIER="iq4"
+MODE_OVERRIDES=()
 case "$MODE" in
-  q5|q5-256k|q5kxl|q5-fast|q5-dflash2)
-    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k.json"
-    CANON_MODE="q5"
-    IS_Q5=1
-    ;;
-  q5-dual|q5-dual-cache|q5-p2|q5-parallel)
-    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k-dual-cache.json"
-    CANON_MODE="q5-dual"
-    IS_Q5=1
-    ;;
-  q5-lowram|q5-direct)
-    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-256k-lowram.json"
-    CANON_MODE="q5-lowram"
-    IS_Q5=1
-    ;;
+  iq4|code|iq4-256k|256k|default|iq4-lowram|iq4-direct|direct|lowram)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"; CANON_MODE="iq4-256k"; TIER="iq4" ;;
+  iq4-nvfp4|code-nvfp4)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"; CANON_MODE="iq4-nvfp4"; TIER="iq4"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
+  iq4-512k|512k)
+    CFG="$CFG_DIR/qwen4-iq4-512k.json"; CANON_MODE="iq4-512k"; TIER="iq4" ;;
+  iq4-1m|1m|code-1m)
+    CFG="$CFG_DIR/qwen4-iq4-1m.json"; CANON_MODE="iq4-1m"; TIER="iq4" ;;
+  iq4-1m-256k|1m-256k)
+    CFG="$CFG_DIR/qwen4-iq4-1m.json"; CANON_MODE="iq4-1m-256k"; TIER="iq4"
+    MODE_OVERRIDES+=(--kv-resident 262144) ;;
+  iq4-1m-fp8|1m-fp8)
+    CFG="$CFG_DIR/qwen4-iq4-1m.json"; CANON_MODE="iq4-1m-fp8"; TIER="iq4"
+    MODE_OVERRIDES+=(--qsa-idx fp8) ;;
+  iq4-dual|hermes|dual|parallel|p2|dual-cache)
+    CFG="$CFG_DIR/qwen4-iq4-dual.json"; CANON_MODE="iq4-dual"; TIER="iq4" ;;
+  iq4-dual-nvfp4|hermes-nvfp4|dual-nvfp4)
+    CFG="$CFG_DIR/qwen4-iq4-dual.json"; CANON_MODE="iq4-dual-nvfp4"; TIER="iq4"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
+  iq4-mtp|256k-mtp)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"; CANON_MODE="iq4-mtp"; TIER="iq4"
+    MODE_OVERRIDES+=(--drafter mtp) ;;
+  iq4-ram)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"; CANON_MODE="iq4-ram"; TIER="iq4"
+    MODE_OVERRIDES+=(--ple-io ram) ;;
+
+  gsq|iq3|gsq-256k|gsq-lowram|gsq-direct|iq3-lowram)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-256k"; TIER="gsq" ;;
+  gsq-nvfp4|iq3-nvfp4)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-nvfp4"; TIER="gsq"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
+  gsq-512k|iq3-512k)
+    CFG="$CFG_DIR/qwen4-gsq-512k.json"; CANON_MODE="gsq-512k"; TIER="gsq" ;;
+  gsq-1m|iq3-1m)
+    CFG="$CFG_DIR/qwen4-gsq-1m.json"; CANON_MODE="gsq-1m"; TIER="gsq" ;;
+  gsq-1m-256k|iq3-1m-256k)
+    CFG="$CFG_DIR/qwen4-gsq-1m.json"; CANON_MODE="gsq-1m-256k"; TIER="gsq"
+    MODE_OVERRIDES+=(--kv-resident 262144) ;;
+  gsq-1m-fp8|iq3-1m-fp8)
+    CFG="$CFG_DIR/qwen4-gsq-1m.json"; CANON_MODE="gsq-1m-fp8"; TIER="gsq"
+    MODE_OVERRIDES+=(--qsa-idx fp8) ;;
+  gsq-dual|gsq-hermes|iq3-dual)
+    CFG="$CFG_DIR/qwen4-gsq-dual.json"; CANON_MODE="gsq-dual"; TIER="gsq" ;;
+  gsq-dual-nvfp4|gsq-hermes-nvfp4|iq3-dual-nvfp4)
+    CFG="$CFG_DIR/qwen4-gsq-dual.json"; CANON_MODE="gsq-dual-nvfp4"; TIER="gsq"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
+  gsq-mtp)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-mtp"; TIER="gsq"
+    MODE_OVERRIDES+=(--drafter mtp) ;;
+  gsq-ram|iq3-ram)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-ram"; TIER="gsq"
+    MODE_OVERRIDES+=(--ple-io ram) ;;
+
+  q5|research|q5-256k|q5kxl|q5-lowram|q5-direct)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-256k"; TIER="q5" ;;
+  q5-nvfp4|research-nvfp4)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-nvfp4"; TIER="q5"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
   q5-512k|q5-agent)
-    CFG="$CFG_DIR/basalt-qwen4-ud-q5-k-xl-512k.json"
-    CANON_MODE="q5-512k"
-    IS_Q5=1
-    ;;
-  iq4|256k|256k-strict|256k-fast|dflash2|dflash2-fast|dflash2-strict|fast-256k|default|mtp-256k)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k.json"
-    CANON_MODE="256k"
-    ;;
-  256k-lossy|lossy|lossy-exp)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k-lossy-exp.json"
-    CANON_MODE="256k-lossy"
-    ;;
-  256k-mtp|256k-mtp-fast|mtp-fast)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-256k-mtp-fast.json"
-    CANON_MODE="256k-mtp"
-    ;;
-  512k|mtp-512k|agent)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-512k.json"
-    CANON_MODE="512k"
-    ;;
-  512k-fast|fast-512k)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-512k-fast.json"
-    CANON_MODE="512k-fast"
-    ;;
-  parallel|p2)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-parallel.json"
-    CANON_MODE="parallel"
-    ;;
-  dual-cache|dual)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-dual-cache.json"
-    CANON_MODE="dual-cache"
-    ;;
-  64k|mtp-64k|fast)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-64k.json"
-    CANON_MODE="64k"
-    ;;
-  direct|lowram)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-direct.json"
-    CANON_MODE="direct"
-    ;;
-  nomtp|no-mtp)
-    CFG="$CFG_DIR/basalt-qwen4-ud-iq4-xs-nomtp.json"
-    CANON_MODE="nomtp"
-    ;;
+    CFG="$CFG_DIR/qwen4-q5-512k.json"; CANON_MODE="q5-512k"; TIER="q5" ;;
+  q5-1m|research-1m)
+    CFG="$CFG_DIR/qwen4-q5-1m.json"; CANON_MODE="q5-1m"; TIER="q5" ;;
+  q5-1m-256k)
+    CFG="$CFG_DIR/qwen4-q5-1m.json"; CANON_MODE="q5-1m-256k"; TIER="q5"
+    MODE_OVERRIDES+=(--kv-resident 262144) ;;
+  q5-1m-fp8)
+    CFG="$CFG_DIR/qwen4-q5-1m.json"; CANON_MODE="q5-1m-fp8"; TIER="q5"
+    MODE_OVERRIDES+=(--qsa-idx fp8) ;;
+  q5-dual|q5-hermes|q5-p2|q5-parallel)
+    CFG="$CFG_DIR/qwen4-q5-dual.json"; CANON_MODE="q5-dual"; TIER="q5" ;;
+  q5-dual-nvfp4|q5-hermes-nvfp4)
+    CFG="$CFG_DIR/qwen4-q5-dual.json"; CANON_MODE="q5-dual-nvfp4"; TIER="q5"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
+  q5-mtp)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-mtp"; TIER="q5"
+    MODE_OVERRIDES+=(--drafter mtp) ;;
+  q5-ram)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-ram"; TIER="q5"
+    MODE_OVERRIDES+=(--ple-io ram) ;;
+
   *)
     echo "[basalt-serve] Unknown mode: $MODE" >&2
     echo >&2
@@ -155,13 +193,20 @@ fi
 
 PROFILE_DIR="$RUNTIME_DIR/profiles"
 TOTALS_DIR="$RUNTIME_DIR/totals"
-if [[ "$IS_Q5" == "1" ]]; then
-  CONV_CACHE_DIR="$RUNTIME_DIR/conv_cache_q5"
-  PROFILE_SAVE="$PROFILE_DIR/qwen4exp-q5kxl-41x256.prof"
-else
-  CONV_CACHE_DIR="$RUNTIME_DIR/conv_cache"
-  PROFILE_SAVE="$PROFILE_DIR/qwen4exp-41x256.prof"
-fi
+case "$TIER" in
+  q5)
+    CONV_CACHE_DIR="$RUNTIME_DIR/conv_cache_q5"
+    PROFILE_SAVE="$PROFILE_DIR/qwen4exp-q5kxl-41x256.prof"
+    ;;
+  gsq)
+    CONV_CACHE_DIR="$RUNTIME_DIR/conv_cache_gsq"
+    PROFILE_SAVE="$PROFILE_DIR/qwen4exp-gsq-iq3xxs.prof"
+    ;;
+  *)
+    CONV_CACHE_DIR="$RUNTIME_DIR/conv_cache"
+    PROFILE_SAVE="$PROFILE_DIR/qwen4exp-41x256.prof"
+    ;;
+esac
 mkdir -p "$CONV_CACHE_DIR" "$PROFILE_DIR" "$TOTALS_DIR" "${HOME:-$RUNTIME_DIR/home}"
 
 TOTALS_FILE="$TOTALS_DIR/${CANON_MODE}.totals.json"
@@ -204,6 +249,7 @@ CMD=(
   --totals-file "$TOTALS_FILE"
   --conversation-cache-dir "$CONV_CACHE_DIR"
   --expert-profile-save "$PROFILE_SAVE"
+  "${MODE_OVERRIDES[@]}"
   "$@"
 )
 
