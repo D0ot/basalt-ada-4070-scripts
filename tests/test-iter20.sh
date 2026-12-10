@@ -1178,10 +1178,30 @@ else:
         err_body = exc.read().decode("utf-8", errors="replace")
         assert exc.code == 400 and "vram-elastic" in err_body, f"Unexpected /v1/vram error {exc.code}: {err_body}"
     vram_note = "vram-guard=400"
+# Populate both dual slots with distinct >=8,192-token conversations (QfnRuntime::disk_min_tokens() == 8192)
+# right before POST /v1/trim, keeping Step 3D's short-decode + delayed-12K ov_active test untouched.
+def make_trim_prompt(tag: str) -> str:
+    segs = []
+    for idx in range(48):
+        h = hashlib.sha256(f"iter20-trim-{tag}-{salt}-{idx}".encode("utf-8")).hexdigest()[:16]
+        segs.append(
+            f"namespace trim_{tag}_{idx:03d} {{ constexpr uint64_t kTag = 0x{h}ULL; "
+            f"inline uint64_t mix(uint64_t x) noexcept {{ return (x ^ kTag) * 0x9e3779b97f4a7c15ULL + {idx * 41}ULL; }} }}\n" * 6
+        )
+    return (
+        f"Archive {tag}:\n" + "".join(segs) +
+        f"\nReply with a single C++20 static_assert line confirming `trim_{tag}_000::kTag != trim_{tag}_047::kTag`."
+    )
+
+run_pair(make_trim_prompt("slot_a"), make_trim_prompt("slot_b"), 0.0, 0.0, 32)
+
 st_tr, _ = post_json("/v1/trim", {})
 assert st_tr == 200, f"/v1/trim failed: {st_tr}"
-bcs_files = list(cache_dir.glob("*.bcs"))
-assert len(bcs_files) >= 2, f"Expected >=2 spilled .bcs slot conversations in {cache_dir} after /v1/trim, found {len(bcs_files)}"
+conv_bcs = [p for p in cache_dir.glob("*.bcs") if re.fullmatch(r"[0-9a-f]{16}-[0-9a-f]{16}\.bcs", p.name)]
+assert len(conv_bcs) >= 2, (
+    f"Expected >=2 spilled top-level slot conversation .bcs files in {cache_dir} after /v1/trim, "
+    f"found {len(conv_bcs)} (all .bcs={len(list(cache_dir.glob('*.bcs')))})"
+)
 
 life_note = f"{vram_note}+trim=OK"
 if test_sleep == 1:
