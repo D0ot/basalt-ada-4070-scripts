@@ -2,7 +2,7 @@
 
 ## 1. 迭代背景与核心架构决策
 
-在 `iter/v18`（引擎仓基线 `ee303709d516`，含 Patch `0032` 异步归还期推迟 `adapt_fast` 消除拷贝引擎排队抖动与 `BASALT_ASYNC_LOAN_RETURN` 开关；脚本仓基线 `a7d332d3de8d`）完成 5 层 `DFlash2` 单流投机解码与双倍 Tensor Core 算力适配后，单流 `512K` 解码吞吐已达结构化代码 `515.0 tok/s`（`dl = 6.90`，接受率 `93.5%`）、日常对话 `266.0 tok/s`（`dl = 3.26`，接受率 `57.4%`）、散文思考 `227.8 tok/s`（`dl = 2.61`，接受率 `45.3%`）；但双并发预设（`qwen4-gsq-dual.json` / `qwen4-iq4-dual.json` / `qwen4-q2-dual.json`，`"parallel": 2`）此前仍受限于 `qfn_run.cpp` 中 `o.batch <= 1` 的门控，只能回退至单层 `MTP v2`（历史双流总吞吐 `256.4 tok/s`，在 `8` 行总窗口内由两槽竞争 `5 + 3` 或 `4 + 4` 配额）。
+在 `iter/v18`（引擎仓基线 `ee303709d516`，含 Patch `0032` 异步归还期推迟 `adapt_fast` 消除拷贝引擎排队抖动与 `BASALT_ASYNC_LOAN_RETURN` 开关；脚本仓基线 `a7d332d3de8d`）完成 5 层 `DFlash2` 单流投机解码与双倍 Tensor Core 算力适配后，单流 `512K` 解码吞吐已达结构化代码 `515.0 tok/s`（`dl = 6.90`，接受率 `93.5%`）、日常对话 `266.0 tok/s`（`dl = 3.26`，接受率 `57.4%`）、散文思考 `227.8 tok/s`（`dl = 2.61`，接受率 `45.3%`）；但双并发预设（`qwen4-gsq-dual.json` / `qwen4-iq4-dual.json` / `qwen4-q5-dual.json`，`"parallel": 2`）此前仍受限于 `qfn_run.cpp` 中 `o.batch <= 1` 的门控，只能回退至单层 `MTP v2`（历史双流总吞吐 `256.4 tok/s`，在 `8` 行总窗口内由两槽竞争 `5 + 3` 或 `4 + 4` 配额）。
 
 针对解锁双倍 `FP16 / BF16 / TF32` Tensor Core 算力（实测 200W 稳态 `BF16 -> FP32` 持续吞吐 **`89.82 TFLOPS`**、`FP16 -> FP32` **`86.04 TFLOPS`**、`11,901 MHz` GDDR6X 有效带宽天花板 **`548 GB/s`**）的 `RTX 4070 12 GB`（`sm_89`，46 SMs）工作站，`iter/v19` 在 `iter/v18` 最新基线上正式落地“双常量物理隔离 + 双槽 `2 x 8 = 16` 行 `DFlash2` 融合并发解码”方案：
 
@@ -18,11 +18,11 @@
 
 `iter/v19` 基于 `iter/v18`（`ee303709d516`，含 `0001..0032`）构建，由三个语义化自包含提交（导出为纯文本补丁 `0033`、`0034`、`0035`，连同 `0001..0032` 共 **35** 个补丁从分叉锚点 `620095845f86` 全量 `git am --3way` 重放实测 **`REPLAY_DIFF_BYTES = 0`**）组成：
 
-| 补丁编号 | 提交哈希（`Basalt-Ada`） | 模块范围 | 核心实现要点 | 显存与性能影响 | 
-| ----- | ----- | ----- | ----- | ----- | 
-| `0033` | `cc77873ddbe7` | 多存储区 `QfnDflash2` 与 16 行批量草稿 | `n_stores = batch + 1`（槽 `0`、槽 `1` + 提示词专用 `main_store = 2`），每存储区独立 `2048` 滑窗 FP16 KV 环与 `1,024` 项动态词表 `Dflash2CtxRows`；实现 `copy_store`、`commit_verify_segs`、`draft_batch(count=2)` 16 行 `wgemm` 批量草稿与双槽贪心 CUDA Graph 捕获；单卡 `o.batch <= 2` 自动启用 `DFlash2` | 单流 `+0 B`；双槽 `--batch 2` 仅增 `+20.16 MiB` KV 环 | 
-| `0034` | `b4a1c2b10f3f` | `Verifier` 双常量隔离与两拍无损宿主切片 | 引入 `kBatchVerifyMaxT = 16`，单流图固定 `1..8`；修复 `d_qrows_ / h_qseg_` 为 `2 * kQsaSegMaxRows`（32 项）消除 `R > 8` 段表越界；`hc_fused`、`fused_gr`、`dense_tc`、`native_mmvq`、`native_bf16`、`q6k/q5k/q80_vhead` 在宿主启动器按 `[0, 8) + [8, n)` 两拍流序切片（设备核零重模板化，`0 B` 栈帧变化）；`expert_dispatch` 支持 `16` 行并在同专家命中 `> 8` 时自动拆分为多个 `MAXT=8` CPU 作业块而不重复发起 NVMe 读取；启动预热 `{1, 2, 4, 8, 12, 16}` 批量图并按需懒捕获其余行数 | 单流 `+0 B`；双槽竞技场 `+15.6 MiB`，`sm_89` 栈帧保持 `<= 384 B` | 
-| `0035` | `b3f7eaa0bcda` | `Serve` 双槽生命周期、`batch_round` 配额与重叠预填充隔离 | `batch_round.cpp` 将双槽 `slot_cap_by_n` 升级为 `std::max(5, cap / n_act)`（`MTP` 保持 `5`，双槽 `DFlash2` 解锁每槽完整 `8` 行）；`QfnSlotSession` 配备每槽独立在线校准 `DraftPolicy`、`commit_verify_segs` 与 `commit_slots_begin` 双流并发重叠；接驳 `admit_draft`、`copy_to_slot`、`copy_from_slot`、`slot_draft_in/out/keep`、`solo_draft_back`；`ov_active` 后台预填充启用延迟草稿提交并在主线程窗口间隙安全落盘；新增离线 C++20 单元测试 `dual_dflash2_plan_test` | 解锁完整 `8 + 8 = 16` 行双流并发投机解码，重叠预填充零流竞争 | 
+| 补丁编号 | 提交哈希（`Basalt-Ada`） | 模块范围 | 核心实现要点 | 显存与性能影响 |
+| :--- | :--- | :--- | :--- | :--- |
+| `0033` | `cc77873ddbe7` | 多存储区 `QfnDflash2` 与 16 行批量草稿 | `n_stores = batch + 1`（槽 `0`、槽 `1` + 提示词专用 `main_store = 2`），每存储区独立 `2048` 滑窗 FP16 KV 环与 `1,024` 项动态词表 `Dflash2CtxRows`；实现 `copy_store`、`commit_verify_segs`、`draft_batch(count=2)` 16 行 `wgemm` 批量草稿与双槽贪心 CUDA Graph 捕获；单卡 `o.batch <= 2` 自动启用 `DFlash2` | 单流 `+0 B`；双槽 `--batch 2` 仅增 `+20.16 MiB` KV 环 |
+| `0034` | `b4a1c2b10f3f` | `Verifier` 双常量隔离与两拍无损宿主切片 | 引入 `kBatchVerifyMaxT = 16`，单流图固定 `1..8`；修复 `d_qrows_ / h_qseg_` 为 `2 * kQsaSegMaxRows`（32 项）消除 `R > 8` 段表越界；`hc_fused`、`fused_gr`、`dense_tc`、`native_mmvq`、`native_bf16`、`q6k/q5k/q80_vhead` 在宿主启动器按 `[0, 8) + [8, n)` 两拍流序切片（设备核零重模板化，`0 B` 栈帧变化）；`expert_dispatch` 支持 `16` 行并在同专家命中 `> 8` 时自动拆分为多个 `MAXT=8` CPU 作业块而不重复发起 NVMe 读取；启动预热 `{1, 2, 4, 8, 12, 16}` 批量图并按需懒捕获其余行数 | 单流 `+0 B`；双槽竞技场 `+15.6 MiB`，`sm_89` 栈帧保持 `<= 384 B` |
+| `0035` | `b3f7eaa0bcda` | `Serve` 双槽生命周期、`batch_round` 配额与重叠预填充隔离 | `batch_round.cpp` 将双槽 `slot_cap_by_n` 升级为 `std::max(5, cap / n_act)`（`MTP` 保持 `5`，双槽 `DFlash2` 解锁每槽完整 `8` 行）；`QfnSlotSession` 配备每槽独立在线校准 `DraftPolicy`、`commit_verify_segs` 与 `commit_slots_begin` 双流并发重叠；接驳 `admit_draft`、`copy_to_slot`、`copy_from_slot`、`slot_draft_in/out/keep`、`solo_draft_back`；`ov_active` 后台预填充启用延迟草稿提交并在主线程窗口间隙安全落盘；新增离线 C++20 单元测试 `dual_dflash2_plan_test` | 解锁完整 `8 + 8 = 16` 行双流并发投机解码，重叠预填充零流竞争 |
 
 ## 3. 关键边界条件与工程风险闭环
 
@@ -36,7 +36,7 @@
 
 5. **无缝继承 `iter/v18` Patch `0032` 异步借用归还防抖动修复**：在 `iter/v19` 的 `1..16` 行分段批量验证路径中，`batch_dm_ == true` 使 `Verifier::loan_cpu_misses(R)` 全程生效，长提示词预填充后的异步槽位归还（`loan_return_`）与 `next_batch_window()` 中 `!loan_return_.state.active()` 对 `adapt_fast` 的推迟门控直接协同生效，避免双槽首轮并发解码出现 H2D 拷贝引擎排队停顿。
 
-6. **双槽 `12 GB` 显存水位核算（`gsq-dual` / `iq4-dual` / `q2-dual`）**：`--batch 2` 下新增显存仅为 `DFlash2` 双槽+主存储 KV 环 `+20.16 MiB` + `Verifier` 16 行竞技场增量 `+15.6 MiB` + 批量图增量约 `+16 MiB`（合计约 **`+52 MiB`**），自动从 `cache_size.cpp` 动态探测的专家缓存池中平滑扣除约 `38` 个专家槽位（占总缓存 `< 1.8%`），无需修改任何预设参数。
+6. **双槽 `12 GB` 显存水位核算（`gsq-dual` / `iq4-dual` / `q5-dual`）**：`--batch 2` 下新增显存仅为 `DFlash2` 双槽+主存储 KV 环 `+20.16 MiB` + `Verifier` 16 行竞技场增量 `+15.6 MiB` + 批量图增量约 `+16 MiB`（合计约 **`+52 MiB`**），自动从 `cache_size.cpp` 动态探测的专家缓存池中平滑扣除约 `38` 个专家槽位（占总缓存 `< 1.8%`），无需修改任何预设参数。
 
 ## 4. 离线验证结果与双并发预期收益包线
 
@@ -50,30 +50,27 @@
 
 ### 4.2 RTX 4070（解锁 2x Tensor Core + 11,901 MHz GDDR6X）双并发预期吞吐
 
-| 负载组合（`qwen4-gsq-dual`，`parallel = 2`，`2 x 256K` INT8 KV） | 历史 `MTP v2` 双流总吞吐 | `iter/v19` 双槽 `DFlash2` 预期单窗口行数 | `iter/v19` 预期双流总吞吐 | 相对 `MTP v2` 提升幅度 | 
-| ----- | ----- | ----- | ----- | ----- | 
-| 双流结构化代码 / JSON 生成 | `~290 - 310 tok/s` | `14.5 - 16.0` 行 | **`680 - 780 tok/s`** | **`+125% ~ +155%`** | 
-| 双流常规多轮技术对话 | `256.4 tok/s` | `8.5 - 11.5` 行 | **`380 - 450 tok/s`** | **`+48% ~ +75%`** | 
-| 混合负载（槽 0 代码 + 槽 1 思考推理） | `~245 tok/s` | `10.0 - 12.5` 行 | **`430 - 520 tok/s`** | **`+75% ~ +110%`** | 
-| 单流回退 / 单活跃槽运行（`count = 1`） | `211.2 tok/s` | `1..8` 行（单存储整图） | **与 `iter/v18` 单流持平（零回退）** | **单流较 MTP `+26% ~ +144%`** | 
+| 负载组合（`qwen4-gsq-dual`，`parallel = 2`，`2 x 256K` INT8 KV） | 历史 `MTP v2` 双流总吞吐 | `iter/v19` 双槽 `DFlash2` 预期单窗口行数 | `iter/v19` 预期双流总吞吐 | 相对 `MTP v2` 提升幅度 |
+| :--- | :--- | :--- | :--- | :--- |
+| 双流结构化代码 / JSON 生成 | `~290 - 310 tok/s` | `14.5 - 16.0` 行 | **`680 - 780 tok/s`** | **`+125% ~ +155%`** |
+| 双流常规多轮技术对话 | `256.4 tok/s` | `8.5 - 11.5` 行 | **`380 - 450 tok/s`** | **`+48% ~ +75%`** |
+| 混合负载（槽 0 代码 + 槽 1 思考推理） | `~245 tok/s` | `10.0 - 12.5` 行 | **`430 - 520 tok/s`** | **`+75% ~ +110%`** |
+| 单流回退 / 单活跃槽运行（`count = 1`） | `211.2 tok/s` | `1..8` 行（单存储整图） | **与 `iter/v18` 单流持平（零回退）** | **单流较 MTP `+26% ~ +144%`** |
 
 ## 5. 工作站实机构建与四阶段验收 SOP
 
-在 Arch Linux 工作站上拉取两个仓库的 `iter/v19` 分支后，按顺序执行以下命令完成编译与四阶段门禁验收：
+`tests/test-iter19.sh` 已与 `tests/test-iter18.sh` 完全统一参数风格（无需额外环境变量），自动依次执行 Stage 0（12 配置 + 35 补丁 + Python 离线测试）、Stage 1（`dual_dflash2_plan_test` + CUDA 对齐 + `cuobjdump <= 384 B` 栈帧审计）、Stage 2（`tools/batch_identity.py` 双槽 `BATCH IDENTICAL` 贪心逐位等价与 `MTP v2` vs `16 行 DFlash2` 同槽位并发加速比 + `basalt-bench` 单流 `512K` 零回退对照）及 Stage 3（`run-qwen4.sh gsq-dual / iq4-dual` 双流并发矩阵、`ov_active` `12K` 重叠预填充压测、`/v1/vram`、`/v1/trim` 与 `SLEEP -> WAKE` 生命周期），并汇总生成 `docs/basalt_ada_test_results_iteration19.md`：
 
-```
+```bash
 # 1. 拉取并切换双仓库至 iter/v19，编译含 dual_dflash2_plan_test 与双槽 16 行引擎的 sm_89 发行二进制
 cd /path/to/basalt-ada-4070-scripts
 git fetch origin && git checkout iter/v19 && git pull --ff-only origin iter/v19
 git -C Basalt-Ada fetch origin && git -C Basalt-Ada checkout iter/v19 && git -C Basalt-Ada pull --ff-only origin iter/v19
 ./build-basalt.sh v19 --testing
 
-# 2. 运行 Stage 0 + Stage 1（含 35 补丁门禁、cuobjdump <= 384 B 栈帧门禁、dual_dflash2_plan_test、dflash2_parity、hc8_parity、qsa_scores_parity 20）
-STAGE=0 ./tests/test-iter19.sh
-STAGE=1 ./tests/test-iter19.sh
+# 2. 一键运行完整四阶段验收套件（自动对比 build-v18 基线并生成 docs/basalt_ada_test_results_iteration19.md）
+./tests/test-iter19.sh
 
-# 3. 运行 Stage 2（gsq-dual 双流并发吞吐实测 + gsq-512k 单流零回归核验）与 Stage 3（concur9_logit_hash=1 双槽贪心逐位等价 + ov_active 重叠预填充压测）
-RUN_LIVE_SOLO=1 STAGE=2 ./tests/test-iter19.sh
-RUN_LIVE_LIFECYCLE=1 STAGE=3 ./tests/test-iter19.sh
-
+# （可选）快速端到端验证模式（-r 1，聚焦 GSQ-RCO 双并发逐位等价、吞吐矩阵与 ov_active 重叠预填充）
+./tests/test-iter19.sh --quick
 ```

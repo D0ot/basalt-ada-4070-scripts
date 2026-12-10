@@ -1,203 +1,1035 @@
 #!/usr/bin/env bash
-# tests/test-iter19.sh - Deterministic Iteration 19 (iter/v19) 4-Stage Verification & Concurrent Benchmark Suite
-# Dual-Constant Isolation (kVerifyMaxT=8 solo / kBatchVerifyMaxT=16 batch) + Dual-Slot 16-Row DFlash2 Concurrent Decoding
-# Built on iter/v18 (including Patch 0032 async loan-return adapt_fast stall fix & BASALT_ASYNC_LOAN_RETURN toggle)
-# Hardware target: Arch Linux + unlocked 2x Tensor Core RTX 4070 12GB (sm_89, 11,901 MHz GDDR6X) + Ryzen 9 9950X + 64GB DDR5
+# Self-contained, deterministic Iteration 19 (iter/v19) Dual-Slot 16-Row DFlash2 Concurrent Decoding verification suite.
+# Single Theme: Dual-Constant Physical Isolation (kVerifyMaxT=8 solo / kBatchVerifyMaxT=16 batch)
+#               + Multi-Store (batch + 1 = 3) QfnDflash2 16-Row Batched Speculative Drafting
+#               + 2-Beat Zero-Stack Host Launcher Slicing + Per-Slot Independent DraftPolicy & ov_active Deferred Commit.
+#
+# CLI style matches tests/test-iter18.sh (no ad-hoc environment variables required):
+#   Stage 0: 12-config v2 JSON validation (256K / 512K / 1M / dual untouched; vision="off", rd=0.0, ple-io="direct"+4M)
+#            + 35-topic plain-text patch audit (0001..0035, 0 .tgz) + Python offline self-tests
+#   Stage 1: Host & sm_89 CUDA parity & stack-frame gates:
+#            - dual_dflash2_plan_test (verify_window_max_t 8 vs 16, 8+8->16 & 8+3->11 packing, 3-store Dflash2CtxRows, DraftPolicy)
+#            - qsa_scores_parity 20, hc8_parity, kv_stream_parity, sampler_parity, iq_multi_parity, dec_moe_parity
+#            - cuobjdump -res-usage sm_89 qwen4exp single-GPU stack-frame <= 384 B + 0 B v17/v18 kernel audit
+#   Stage 2: Pinned-slot greedy batch invariance & concurrent speedup via Basalt-Ada/tools/batch_identity.py --slots 2
+#            (batch=1 == batch=2 alone == batch=2 together at temp=0 across int8+fp32 & nvfp4+fp32, MTP v2 vs 16-row DFlash2)
+#            + Seeded basalt-bench solo 512K non-regression check (v18 baseline vs v19 solo kVerifyMaxT=8)
+#   Stage 3: Live HTTP *-dual concurrent workload matrix via run-qwen4.sh (parallel=2, 256K int8 KV, Direct Q8_0 PLE):
+#            - Dual structured code (code + code), dual conversation (conv + conv), asymmetric mixed (code + prose)
+#            - ov_active overlapped background ~12K-token prefill while partner slot decodes (deferred DFlash2 commit test)
+#            - /v1/vram dynamic resize, /v1/trim .bcs flush, and --idle-sleep 4 SLEEP -> WAKE lifecycle
+#   Stage 4: Synthesizes docs/basalt_ada_test_results_iteration19.md
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "$(basename "$SCRIPT_DIR")" == "tests" ]]; then
+  ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+else
+  ROOT="$SCRIPT_DIR"
+fi
+
 if [[ -z "${BASALT_DIR:-}" ]]; then
-    if [[ -d "${SCRIPT_DIR}/Basalt-Ada/.git" ]]; then
-        BASALT_DIR="$(cd "${SCRIPT_DIR}/Basalt-Ada" && pwd)"
-    elif [[ -d "${SCRIPT_DIR}/../Basalt-Ada/.git" ]]; then
-        BASALT_DIR="$(cd "${SCRIPT_DIR}/../Basalt-Ada" && pwd)"
-    else
-        BASALT_DIR="$(cd "${SCRIPT_DIR}/../repo_test/Basalt-Ada" && pwd)"
-    fi
+  if [[ -d "$ROOT/Basalt-Ada/.git" ]]; then
+    BASALT_DIR="$ROOT/Basalt-Ada"
+  elif [[ -d "$ROOT/../Basalt-Ada/.git" ]]; then
+    BASALT_DIR="$(cd "$ROOT/../Basalt-Ada" && pwd)"
+  else
+    BASALT_DIR="$(cd "$ROOT/../repo_test/Basalt-Ada" && pwd)"
+  fi
 fi
-if [[ -z "${BUILD_DIR:-}" ]]; then
-    if [[ -d "${BASALT_DIR}/build-v19" ]]; then
-        BUILD_DIR="${BASALT_DIR}/build-v19"
-    else
-        BUILD_DIR="${BASALT_DIR}/build"
-    fi
-fi
-PY="${BASALT_DIR}/.venv/bin/python"
-[[ -x "${PY}" ]] || PY="python3"
 
-STAGE="${STAGE:-all}"
+BUILD_DIR="${BUILD_DIR:-$BASALT_DIR/build-v19}"
+BASELINE_VER="${BASELINE_VER:-v18}"
+PY="$BASALT_DIR/.venv/bin/python"
+[[ -x "$PY" ]] || PY="python3"
+
+IQ4_PACK="${IQ4_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt}"
+GSQ_PACK="${GSQ_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt}"
+Q5_PACK="${Q5_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-Q5_K_XL.basalt}"
+PLE_Q8_GGUF="${PLE_Q8_GGUF:-/mnt/storage/doot/models/ista-lab-qwen4/Qwen4-35B-A3B-ngram-Q8_0.gguf}"
+GSQ_GGUF="${GSQ_GGUF:-/mnt/storage/doot/models/ista-lab-qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf}"
+
+REPS=2
+SEED=42
+BATCH_TOKENS=256
+MIN_FREE_MIB=11000
+RUNNER="${RUNNER:-manual}"
+TEST_PORT="${TEST_PORT:-18099}"
+QUICK=0
+WITH_Q5=1
+SKIP_PARITY=0
+SKIP_BENCH=0
+SKIP_SOLO=0
+SKIP_HTTP=0
+STAGE0_ONLY=0
+BUILD_IF_MISSING=0
+REPARSE_DIR=""
+OUT_MD="$ROOT/docs/basalt_ada_test_results_iteration19.md"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-OUT_DIR="${OUT_DIR:-/tmp/basalt-iter19-results-${STAMP}}"
-mkdir -p "${OUT_DIR}"
+WORK_DIR="/tmp/basalt-iter19-results-$STAMP"
 
-log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+# Optional STAGE=0|1|2|3|all compatibility
+if [[ "${STAGE:-}" == "0" || "${STAGE:-}" == "stage0" ]]; then
+  STAGE0_ONLY=1
+elif [[ "${STAGE:-}" == "1" || "${STAGE:-}" == "stage1" ]]; then
+  SKIP_BENCH=1
+  SKIP_HTTP=1
+elif [[ "${STAGE:-}" == "2" || "${STAGE:-}" == "stage2" ]]; then
+  SKIP_PARITY=1
+  SKIP_HTTP=1
+elif [[ "${STAGE:-}" == "3" || "${STAGE:-}" == "stage3" ]]; then
+  SKIP_PARITY=1
+  SKIP_BENCH=1
+fi
+
+usage() {
+  cat <<'EOF'
+Usage: ./tests/test-iter19.sh [options]
+
+Self-contained Iteration 19 (iter/v19) Dual-Constant Isolation & Dual-Slot 16-Row DFlash2 verification suite:
+  - patch/0033: Multi-store (batch + 1 = 3) QfnDflash2 + 16-row batched DFlash2 drafting + batch<=2 auto selection
+  - patch/0034: Verifier kBatchVerifyMaxT=16 isolation + 32-entry QSA seg fix + zero-stack 2-beat host launcher slicing
+  - patch/0035: Serve dual-slot 8+8 batch_round fairness + per-slot DraftPolicy + ov_active deferred prefill commit
+
+Options:
+  --build                   Run `./build-basalt.sh v19 --testing` automatically if build-v19 is missing
+  --baseline-build <VER>    Baseline build version for side-by-side comparison (default: v18)
+  --workdir <DIR>           Reuse/write into a specific work directory
+  --gguf <FILE.gguf>        Raw GSQ-RCO shard-1 GGUF for 40-layer real-weight `dec_moe_parity`
+  --quick                   Fast end-to-end pass (-r 1, 192 batch_identity tokens, GSQ-RCO primary matrix)
+  --with-q5 / --no-q5       Include or skip 5-bit UD-Q5_K_XL in Stage 2 & Stage 3 (default: enabled in full mode)
+  --batch-tokens <N>        Tokens decoded per slot in tools/batch_identity.py (default: 256; --quick: 192)
+  -r, --reps <N>            basalt-bench repetitions per run (default: 2; 1st=cold, 2nd=warm)
+  --runner <WHO>            Record execution actor: manual (default) or agent
+  --min-vram <MiB>          Minimum free GPU VRAM required before touching GPU (default: 11000)
+  --stage0-only             Run offline Stage 0 config/patch/unit checks only and exit
+  --skip-parity             Skip Stage 1 unit, CUDA parity & cuobjdump stack-frame gates
+  --skip-bench              Skip Stage 2 batch_identity & solo basalt-bench suite
+  --skip-solo               Skip only the solo 512K basalt-bench arm inside Stage 2
+  --skip-http               Skip Stage 3 live HTTP *-dual concurrent matrix, ov_active & lifecycle suite
+  --port <PORT>             Temporary local port for HTTP benchmarks (default: 18099)
+  --reparse <DIR>           Re-generate Markdown report from an existing /tmp/basalt-iter19-results-* dir
+  --out <FILE.md>           Output Markdown report path (default: docs/basalt_ada_test_results_iteration19.md)
+  -h, --help                Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --build) BUILD_IF_MISSING=1; shift ;;
+    --baseline-build) BASELINE_VER="${2:?--baseline-build requires a version}"; shift 2 ;;
+    --workdir) WORK_DIR="${2:?--workdir requires a directory path}"; shift 2 ;;
+    --gguf) GSQ_GGUF="${2:?--gguf requires a file path}"; shift 2 ;;
+    --quick) QUICK=1; REPS=1; BATCH_TOKENS=192; WITH_Q5=0; shift ;;
+    --with-q5) WITH_Q5=1; shift ;;
+    --no-q5) WITH_Q5=0; shift ;;
+    --batch-tokens) BATCH_TOKENS="${2:?--batch-tokens requires an integer}"; shift 2 ;;
+    -r|--reps) REPS="${2:?--reps requires an integer}"; shift 2 ;;
+    --runner) RUNNER="${2:?--runner requires manual or agent}"; shift 2 ;;
+    --min-vram) MIN_FREE_MIB="${2:?--min-vram requires MiB}"; shift 2 ;;
+    --stage0-only) STAGE0_ONLY=1; shift ;;
+    --skip-parity) SKIP_PARITY=1; shift ;;
+    --skip-bench) SKIP_BENCH=1; shift ;;
+    --skip-solo) SKIP_SOLO=1; shift ;;
+    --skip-http) SKIP_HTTP=1; shift ;;
+    --port) TEST_PORT="${2:?--port requires a port number}"; shift 2 ;;
+    --reparse) REPARSE_DIR="${2:?--reparse requires a results directory}"; shift 2 ;;
+    --out) OUT_MD="${2:?--out requires a markdown path}"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+detect_cuda_root() {
+  local env_root="${CUDA_ROOT:-${CUDA_HOME:-}}"
+  if [[ -n "$env_root" ]]; then
+    echo "${env_root%/}"
+    return 0
+  fi
+  local arch cand nvcc_bin
+  arch="$(uname -m 2>/dev/null || echo x86_64)"
+  for cand in /opt/cuda /usr/local/cuda; do
+    if [[ -d "$cand/lib64" || -d "$cand/targets/${arch}-linux/lib" || -x "$cand/bin/nvcc" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
+  if [[ -n "$nvcc_bin" ]]; then
+    nvcc_bin="$(readlink -f "$nvcc_bin" 2>/dev/null || echo "$nvcc_bin")"
+    dirname "$(dirname "$nvcc_bin")"
+    return 0
+  fi
+  echo "/opt/cuda"
+}
+
+detect_cuda_libdir() {
+  local root="$1"
+  local arch cand
+  arch="$(uname -m 2>/dev/null || echo x86_64)"
+  for cand in "$root/lib64" "$root/targets/${arch}-linux/lib" "$root/lib/${arch}-linux-gnu" "$root/lib"; do
+    if [[ -d "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  echo ""
+}
 
 find_test_bin() {
-    local name="$1"
-    local cand
-    for cand in "${BUILD_DIR}/${name}" "${BUILD_DIR}/tests/${name}" "${BUILD_DIR}/bin/${name}"; do
-        if [[ -x "${cand}" ]]; then
-            printf '%s\n' "${cand}"
-            return 0
-        fi
-    done
-    if [[ -d "${BUILD_DIR}" ]]; then
-        find "${BUILD_DIR}" -maxdepth 4 -type f -executable -name "${name}" 2>/dev/null | head -n 1 || true
+  local name="$1"
+  local cand
+  for cand in "$BUILD_DIR/$name" "$BUILD_DIR/tests/$name" "$BUILD_DIR/bin/$name"; do
+    if [[ -x "$cand" ]]; then
+      echo "$cand"
+      return 0
     fi
+  done
+  if [[ -d "$BUILD_DIR" ]]; then
+    find "$BUILD_DIR" -maxdepth 4 -type f -executable -name "$name" 2>/dev/null | head -n 1 || true
+  fi
 }
+
+CUDA_ROOT="$(detect_cuda_root)"
+CUDA_LIBDIR="$(detect_cuda_libdir "$CUDA_ROOT")"
+if [[ -n "$CUDA_LIBDIR" ]]; then
+  export LD_LIBRARY_PATH="$CUDA_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+mkdir -p "$(dirname "$OUT_MD")"
+
+synthesize_report() {
+  local src_dir="$1"
+  local dst_md="$2"
+  local runner_tag="$3"
+  "$PY" - "$src_dir" "$dst_md" "$runner_tag" <<'PYEOF'
+import json
+import pathlib
+import re
+import sys
+
+src = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+runner = sys.argv[3]
+
+meta = {}
+if (src / "meta.json").exists():
+    meta = json.loads((src / "meta.json").read_text(encoding="utf-8"))
+
+lines = [
+    "# Basalt-Ada Iteration 19 (`iter/v19`) Dual-Slot 16-Row `DFlash2` Concurrent Decoding Verification Report",
+    "",
+    f"- **Timestamp**: `{meta.get('timestamp', 'unknown')}` · **Runner**: `{runner}` · **Seed**: `{meta.get('seed', 42)}`",
+    f"- **Basalt-Ada**: `{meta.get('engine_branch', '?')}@{meta.get('engine_sha', '?')}` · **Scripts**: `{meta.get('scripts_branch', '?')}@{meta.get('scripts_sha', '?')}`",
+    f"- **GPU / System**: `{meta.get('gpu_csv', 'unknown')}` · Free VRAM `{meta.get('free_mib', '?')} MiB` · `{meta.get('uname', '')}` · `ulimit -l = {meta.get('ulimit_l', '?')}`",
+    f"- **Build Dir**: `{meta.get('build_dir', 'build-v19')}` · **Work Dir**: `{src}` · **Production Invariants**: `relaxed-drafting = 0.0`, `vision = \"off\"`, `kVerifyMaxT = 8` (solo) / `kBatchVerifyMaxT = 16` (`batch == 2`), `ple-io = \"direct\"` (`4M` cache)",
+    "",
+]
+
+gates_tsv = src / "gates.tsv"
+if gates_tsv.exists():
+    rows = [r.split("\t") for r in gates_tsv.read_text(encoding="utf-8").splitlines() if r.strip()]
+    passed = sum(1 for r in rows if len(r) >= 2 and r[1] == "PASS")
+    lines.extend([
+        f"## 1. Stage 0 & Stage 1 Correctness / Stack-Frame / Parity Gates (`{passed}/{len(rows)}` PASS)",
+        "",
+        "| Gate | Status | Duration (s) | Notes |",
+        "| :--- | :---: | :---: | :--- |",
+    ])
+    for r in rows:
+        name, st, dur, note = (r + ["", "", "", ""])[:4]
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name)
+        log_f = next((p for p in (src / f"gate_{safe}.log", src / f"gate_{safe}_.log", src / f"gate_{safe.strip('_')}.log") if p.exists()), src / f"gate_{safe}.log")
+        if st == "PASS" and log_f.exists():
+            tail_lines = [ln.strip() for ln in log_f.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            if tail_lines:
+                note = tail_lines[-1][:120].replace("|", "/")
+        lines.append(f"| `{name}` | **{st}** | {dur} | `{note}` |")
+    lines.append("")
+
+batch_tsv = src / "batch_identity_list.tsv"
+if batch_tsv.exists() and batch_tsv.read_text(encoding="utf-8").strip():
+    lines.extend([
+        "## 2. Stage 2A Pinned-Slot Dual-Stream Greedy Bitwise Invariance & Concurrent Speedup (`tools/batch_identity.py --slots 2`)",
+        "",
+        "| Run Label | Pinned Slots | KV + Indexer | Drafter | Greedy Verdict (`batch=1 == alone == together`) | Concurrent Aggregate `tok/s` | Total Tokens / Wall (s) | RAM Experts |",
+        "| :--- | ---: | :---: | :---: | :---: | ---: | :---: | ---: |",
+    ])
+    for raw in batch_tsv.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        tag, label, pinned, kv_desc, drafter, verdict, jpath = (raw.split("\t") + [""] * 7)[:7]
+        jp = pathlib.Path(jpath)
+        tok_s_str, wall_str, ram_str = "—", "—", "—"
+        if jp.exists() and jp.stat().st_size > 0:
+            try:
+                d = json.loads(jp.read_text(encoding="utf-8"))
+                s2 = (d.get("slots") or {}).get("2") or {}
+                if s2:
+                    tok_s_str = f"**{float(s2.get('tok_s', 0.0)):.1f} tok/s**"
+                    wall_str = f"`{s2.get('tokens', 0)} tok / {float(s2.get('wall_s', 0.0)):.2f}s`"
+                    ram_str = f"`{s2.get('ram_experts', 0)}`"
+            except Exception:
+                pass
+        lines.append(f"| {label} | `{pinned}` | `{kv_desc}` | `{drafter}` | **{verdict}** | {tok_s_str} | {wall_str} | {ram_str} |")
+    lines.append("")
+
+bench_tsv = src / "bench_list.tsv"
+if bench_tsv.exists() and bench_tsv.read_text(encoding="utf-8").strip():
+    lines.extend([
+        "## 3. Stage 2B Single-Stream (`batch=1`, `kVerifyMaxT=8`) `512K` Non-Regression (`basalt-bench`, `seed=42, rd=0.0`)",
+        "",
+        "| Run Label | VRAM Slots | KV / Mode | `pp2048` (warm) | `pp16384` (warm) | `tg conv` (warm · acc · dl) | `tg struct` (warm · acc · dl) | `tg prose` (warm · acc · dl) |",
+        "| :--- | ---: | :---: | ---: | ---: | :--- | :--- | :--- |",
+    ])
+    for raw in bench_tsv.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        tag, label, jpath, ldir, kv_desc = (raw.split("\t") + [""] * 5)[:5]
+        jp = pathlib.Path(jpath)
+        if not jp.exists() or jp.stat().st_size == 0:
+            continue
+        try:
+            data = json.loads(jp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        res_by_test = {}
+        for item in data.get("results", []):
+            res_by_test.setdefault(item.get("test", ""), []).append(item)
+
+        def fmt_pp(tname: str) -> str:
+            arr = res_by_test.get(tname) or []
+            if not arr:
+                return "—"
+            v = arr[-1].get("tok_per_s") or arr[-1].get("tps") or 0.0
+            return f"`{float(v):.0f} t/s`"
+
+        def fmt_tg(tname: str) -> str:
+            arr = res_by_test.get(tname) or []
+            if not arr:
+                return "—"
+            last = arr[-1]
+            v = float(last.get("tok_per_s") or last.get("tps") or 0.0)
+            acc = last.get("accept_rate")
+            dl = last.get("draft_len") or last.get("mean_window")
+            extra = []
+            if acc is not None:
+                acc_f = float(acc) * (100.0 if float(acc) <= 1.0 else 1.0)
+                extra.append(f"{acc_f:.1f}%")
+            if dl is not None:
+                extra.append(f"dl={float(dl):.2f}")
+            suffix = f" ({' · '.join(extra)})" if extra else ""
+            return f"`{v:.1f} t/s`{suffix}"
+
+        slots_str = "—"
+        if ldir and pathlib.Path(ldir).exists():
+            for lf in sorted(pathlib.Path(ldir).glob("*.log")):
+                m = re.search(r"expert cache\s+(\d+)\s+slots", lf.read_text(encoding="utf-8", errors="replace"))
+                if m:
+                    slots_str = f"`{m.group(1)}`"
+                    break
+        lines.append(
+            f"| {label} | {slots_str} | `{kv_desc}` | {fmt_pp('pp2048')} | {fmt_pp('pp16384')} | "
+            f"{fmt_tg('tg_conv') if 'tg_conv' in res_by_test else fmt_tg('conv')} | "
+            f"{fmt_tg('tg_struct') if 'tg_struct' in res_by_test else fmt_tg('struct')} | "
+            f"{fmt_tg('tg_prose') if 'tg_prose' in res_by_test else fmt_tg('prose')} |"
+        )
+    lines.append("")
+
+http_jsonl = src / "http_dual_matrix.jsonl"
+if http_jsonl.exists() and http_jsonl.read_text(encoding="utf-8").strip():
+    lines.extend([
+        "## 4. Stage 3 Live HTTP `*-dual` Concurrent Workload Matrix, `ov_active` Overlapped Prefill & Lifecycle",
+        "",
+        "| Mode | Init VRAM Slots | Drafter | `code + code` Agg `tok/s` | `conv + conv` Agg `tok/s` | `code + prose` Asymmetric `tok/s` | `ov_active` (`decode + 12K prefill`) | `/v1/vram` + `/v1/trim` + `SLEEP/WAKE` |",
+        "| :--- | ---: | :---: | ---: | ---: | ---: | :---: | :---: |",
+    ])
+    for raw in http_jsonl.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        r = json.loads(raw)
+        lines.append(
+            f"| `{r['mode']}` | `{r.get('init_slots', '?')}` | `{r.get('drafter', '?')}` | "
+            f"**{r['code_code_tps']:.1f} tok/s** (`{r.get('code_code_dl', '')}`) | "
+            f"**{r['conv_conv_tps']:.1f} tok/s** (`{r.get('conv_conv_dl', '')}`) | "
+            f"**{r['mixed_tps']:.1f} tok/s** (`{r.get('mixed_dl', '')}`) | "
+            f"**{r['ov_status']}** (`{r.get('ov_note', '')}`) | "
+            f"**{r['lifecycle_status']}** |"
+        )
+    lines.append("")
+
+dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+print(f"Synthesized report: {dst}")
+PYEOF
+}
+
+if [[ -n "$REPARSE_DIR" ]]; then
+  if [[ ! -d "$REPARSE_DIR" ]]; then
+    echo "ERROR: --reparse directory not found: $REPARSE_DIR" >&2
+    exit 1
+  fi
+  synthesize_report "$REPARSE_DIR" "$OUT_MD" "$RUNNER"
+  exit 0
+fi
+
+mkdir -p "$WORK_DIR"
+GATES_TSV="$WORK_DIR/gates.tsv"
+: > "$GATES_TSV"
+
+ACTIVE_SRV_PID=""
+cleanup() {
+  if [[ -n "$ACTIVE_SRV_PID" ]] && kill -0 "$ACTIVE_SRV_PID" 2>/dev/null; then
+    kill -TERM -- "-$ACTIVE_SRV_PID" 2>/dev/null || kill -TERM "$ACTIVE_SRV_PID" 2>/dev/null || true
+    wait "$ACTIVE_SRV_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+kill_active_server() {
+  if [[ -n "$ACTIVE_SRV_PID" ]] && kill -0 "$ACTIVE_SRV_PID" 2>/dev/null; then
+    kill -TERM -- "-$ACTIVE_SRV_PID" 2>/dev/null || kill -TERM "$ACTIVE_SRV_PID" 2>/dev/null || true
+    wait "$ACTIVE_SRV_PID" 2>/dev/null || true
+  fi
+  ACTIVE_SRV_PID=""
+}
+
+if [[ "$STAGE0_ONLY" -eq 0 && ! -x "$BUILD_DIR/basalt" ]]; then
+  if [[ "$BUILD_IF_MISSING" -eq 1 ]]; then
+    "$ROOT/build-basalt.sh" v19 --testing
+  else
+    echo "ERROR: $BUILD_DIR/basalt not found. Run './build-basalt.sh v19 --testing' or pass --build (or --stage0-only)." >&2
+    exit 1
+  fi
+fi
+
+ENGINE_BR="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)"
+ENGINE_SHA="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+SCRIPTS_BR="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)"
+SCRIPTS_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+
+GPU_CSV="$(nvidia-smi --query-gpu=name,driver_version,memory.total,clocks.max.memory,power.limit --format=csv,noheader 2>/dev/null | head -n 1 || echo unknown)"
+FREE_MIB_INIT="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d ' ' || echo unknown)"
+UNAME_S="$(uname -srm 2>/dev/null || echo unknown)"
+ULIMIT_L="$(ulimit -l 2>/dev/null || echo unknown)"
+
+cat > "$WORK_DIR/meta.json" <<EOF
+{
+  "timestamp": "$(date -Is)",
+  "runner": "$RUNNER",
+  "seed": $SEED,
+  "engine_branch": "$ENGINE_BR",
+  "engine_sha": "$ENGINE_SHA",
+  "scripts_branch": "$SCRIPTS_BR",
+  "scripts_sha": "$SCRIPTS_SHA",
+  "build_dir": "$BUILD_DIR",
+  "gpu_csv": "$GPU_CSV",
+  "free_mib": "$FREE_MIB_INIT",
+  "uname": "$UNAME_S",
+  "ulimit_l": "$ULIMIT_L"
+}
+EOF
 
 run_gate() {
-    local name="$1"; shift
-    local slug
-    slug="$(printf '%s' "${name}" | tr -cs 'A-Za-z0-9_' '_')"
-    local logfile="${OUT_DIR}/gate_${slug}.log"
-    log "[Gate] ${name} ..."
-    if "$@" >"${logfile}" 2>&1; then
-        return 0
-    fi
+  local name="$1"
+  shift
+  local safe_name
+  safe_name="$(echo "$name" | tr -cs 'A-Za-z0-9._-' '_')"
+  local log_f="$WORK_DIR/gate_${safe_name}.log"
+  local t0 t1 dur
+  t0="$(date +%s.%N)"
+  echo "[Gate] $name ..."
+  if "$@" > "$log_f" 2>&1; then
+    t1="$(date +%s.%N)"
+    dur="$("$PY" -c "print(f'{float($t1)-float($t0):.2f}')")"
+    printf "%s\tPASS\t%s\tOK\n" "$name" "$dur" >> "$GATES_TSV"
+  else
     local rc=$?
-    printf 'ERROR: Gate %s failed (rc=%d). Tail of %s:\n' "'${name}'" "${rc}" "${logfile}" >&2
-    tail -n 45 "${logfile}" >&2 || true
-    exit "${rc}"
+    t1="$(date +%s.%N)"
+    dur="$("$PY" -c "print(f'{float($t1)-float($t0):.2f}')")"
+    printf "%s\tFAIL(rc=%d)\t%s\tSee %s\n" "$name" "$rc" "$dur" "$log_f" >> "$GATES_TSV"
+    echo "ERROR: Gate '$name' failed (rc=$rc). Tail of $log_f:" >&2
+    tail -n 45 "$log_f" >&2 || true
+    exit 1
+  fi
 }
 
-check_stack_frame() {
-    local bin_path="$1"
-    local max_sf
-    max_sf="$(cuobjdump --dump-resource-usage "${bin_path}" | awk '/Stack Frame/{if ($3+0 > m) m=$3+0} END{print m+0}')"
-    echo "max_stack_frame_bytes=${max_sf}"
-    test "${max_sf}" -le 384
+wait_vram_free() {
+  local need_mib="$1"
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    return 0
+  fi
+  local free_mib
+  free_mib="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -n 1 | tr -d ' ')"
+  if [[ -n "$free_mib" && "$free_mib" -lt "$need_mib" ]]; then
+    echo "ERROR: GPU free VRAM is ${free_mib} MiB (< required ${need_mib} MiB). Refusing to run while GPU is busy." >&2
+    exit 1
+  fi
+  echo "$free_mib"
 }
 
-run_stage0() {
-    log "[Stage 0] Validating 12 untouched configs (dual parallel=2, 1M kv-resident=131072), 35 plain-text patches (0001..0035), and offline tests..."
-    run_gate "12-config serve.config + 35-patch plain-text audit" "${PY}" - "${SCRIPT_DIR}" <<'PY'
-import json, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-cfgs = [c for c in sorted((root / "configs").glob("qwen4-*.json")) if not c.name.endswith(".totals.json")]
-assert len(cfgs) == 12, f"expected 12 configs, found {len(cfgs)}"
-count_dual = 0
+wait_http_ready() {
+  local port="$1"
+  local log_f="$2"
+  local deadline=$((SECONDS + 180))
+  while (( SECONDS < deadline )); do
+    if [[ -n "$ACTIVE_SRV_PID" ]] && ! kill -0 "$ACTIVE_SRV_PID" 2>/dev/null; then
+      echo "ERROR: Server exited early. Tail of $log_f:" >&2
+      tail -n 50 "$log_f" >&2 || true
+      exit 1
+    fi
+    if curl -fsS "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "ERROR: Server on port $port timed out after 180s." >&2
+  tail -n 50 "$log_f" >&2 || true
+  exit 1
+}
+
+# ------------------------------------------------------------------------------
+# Stage 0: 12-Config Validation, 35-Patch Plain-Text Audit & Offline Self-Tests
+# ------------------------------------------------------------------------------
+echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 35 patches (0001..0035), and offline tests..."
+
+run_gate "12-config serve.config + dual parallel=2 + 35-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+import glob, json, os, pathlib, sys
+
+root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+sys.path.insert(0, str(basalt_dir))
+from serve.config import build_parser, check_engine_flags, engine_flags_of, model_settings
+
+has_bin = os.path.isfile(bin_path) and os.access(bin_path, os.X_OK)
+known = engine_flags_of(bin_path) if has_bin else None
+if known is not None:
+    for req_flag in ("--ple-model", "--qsa-idx", "--kv-resident", "--max-context", "--drafter", "--spec"):
+        assert req_flag in known, f"Engine binary missing {req_flag}"
+
+cfgs = [p for p in sorted(glob.glob(str(root / "configs" / "*.json"))) if not p.endswith(".totals.json")]
+assert len(cfgs) == 12, f"Expected 12 configs (256K / 512K / 1M / dual), found {len(cfgs)}"
 count_1m = 0
-for c in cfgs:
-    raw = json.loads(c.read_text(encoding="utf-8"))
-    m = raw["models"][0] if "models" in raw and raw["models"] else raw
-    vision = raw.get("vision", m.get("vision"))
-    assert vision == "off", f"{c.name}: vision must be off, got {vision!r}"
-    rd = float(m.get("relaxed-drafting", raw.get("relaxed-drafting", 0.0)))
-    assert rd == 0.0, f"{c.name}: relaxed-drafting must be 0.0, got {rd}"
-    assert m.get("ple-io") == "direct", f"{c.name}: ple-io must be direct"
-    assert int(m.get("ple-row-cache", 0)) == 4194304, f"{c.name}: ple-row-cache must be 4194304"
-    if c.name.endswith("-dual.json"):
+count_dual = 0
+for p in cfgs:
+    ap = build_parser()
+    a, extra, file_eng, cli_eng = model_settings(ap, ["--config", p])[0]
+    if known is not None:
+        check_engine_flags(file_eng, known, p)
+    assert getattr(a, "vision", None) == "off", f"{p}: vision must be off, got {getattr(a, 'vision', None)!r}"
+    assert "--relaxed-drafting" not in file_eng and "--relaxed-drafting" not in extra, f"{p}: relaxed-drafting must remain unset/0.0"
+    assert "--rope-scaling" not in file_eng and "--rope-scale" not in file_eng, f"{p}: native 1M RoPE <=1M must not enable YaRN/rope-scaling"
+    raw_m = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))["models"][0]
+    assert raw_m.get("ple-io") == "direct", f"{p}: expected ple-io=direct"
+    assert raw_m.get("ple-row-cache") == 4194304, f"{p}: expected ple-row-cache=4194304"
+    if p.endswith("-dual.json"):
         count_dual += 1
-        par = int(m.get("parallel", raw.get("parallel", 1)))
-        assert par == 2, f"{c.name}: dual config must keep parallel=2, got {par}"
-    if c.name.endswith("-1m.json"):
+        assert raw_m.get("parallel") == 2, f"{p}: expected parallel=2"
+        assert raw_m.get("drafter") in ("auto", "dflash2"), f"{p}: unexpected drafter={raw_m.get('drafter')!r}"
+        assert int(raw_m.get("spec", 8)) == 8, f"{p}: expected spec=8"
+    if p.endswith("-1m.json"):
         count_1m += 1
-        assert m.get("kv") == "nvfp4" and m.get("qsa-idx") == "fp32" and int(m.get("kv-resident", 0)) == 131072, c.name
-assert count_dual == 3, f"expected 3 *-dual.json configs, found {count_dual}"
-assert count_1m == 3, f"expected 3 *-1m.json configs, found {count_1m}"
-patches = sorted((root / "patch").glob("*.patch"))
-assert len(patches) == 35, f"expected 35 plain-text patches (0001..0035), found {len(patches)}"
-for idx, p in enumerate(patches, start=1):
-    assert p.name.startswith(f"{idx:04d}-"), f"patch numbering gap at {p.name} (expected {idx:04d}-*)"
-assert len(list((root / "patch").glob("*.tgz"))) == 0, "forbidden .tgz archive present in patch/"
-print("12-config + 35-patch (0001..0035) audit: ok")
-PY
-    local bench_longctx="${SCRIPT_DIR}/tests/bench-longctx.py"
-    [[ -f "${bench_longctx}" ]] || bench_longctx="${SCRIPT_DIR}/bench-longctx.py"
-    run_gate "bench-longctx.py --self-test" "${PY}" "${bench_longctx}" --self-test
-    run_gate "test-capability-guard.py --self-test" "${PY}" "${SCRIPT_DIR}/tests/test-capability-guard.py" --self-test
-    if [[ -d "${BASALT_DIR}/tools" ]]; then
-        run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="${BASALT_DIR}:${BASALT_DIR}/tools/convert" "${PY}" -m unittest \
-            tools.convert.test_convert \
-            serve.tests.test_call_in_thinking \
-            serve.tests.test_responses \
-            serve.tests.test_content_fences \
-            serve.tests.test_quoted_think_end \
-            serve.tests.test_trim \
-            serve.tests.test_sleep
-    fi
-}
+        assert raw_m.get("max-context") == 1048576 and raw_m.get("kv") == "nvfp4"
+        assert raw_m.get("qsa-idx") == "fp32" and raw_m.get("kv-resident") == 131072
+    print("OK:", pathlib.Path(p).name, "parallel=", raw_m.get("parallel", 1), "ctx=", raw_m.get("max-context"), "kv=", raw_m.get("kv"))
+assert count_dual == 3, f"Expected 3 *-dual.json presets, got {count_dual}"
+assert count_1m == 3, f"Expected 3 *-1m.json presets, got {count_1m}"
 
-run_stage1() {
-    log "[Stage 1] Running sm_89 stack-frame audit (<= 384 B), dual_dflash2_plan_test, and CUDA kernel parity gates..."
-    [[ -x "${BUILD_DIR}/basalt" ]] || { echo "Missing ${BUILD_DIR}/basalt; run ./build-basalt.sh v19 --testing first" >&2; exit 1; }
-    local plan_bin
-    plan_bin="$(find_test_bin dual_dflash2_plan_test)"
-    if [[ -z "${plan_bin}" && -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
-        cmake --build "${BUILD_DIR}" --target dual_dflash2_plan_test -j "$(nproc 2>/dev/null || echo 16)"
-        plan_bin="$(find_test_bin dual_dflash2_plan_test)"
-    fi
-    [[ -n "${plan_bin}" ]] || { echo "Missing dual_dflash2_plan_test in ${BUILD_DIR}" >&2; exit 1; }
-    run_gate "dual_dflash2_plan_test (dual-constant + 2x8 batch_round + ctx_rows + DraftPolicy)" "${plan_bin}"
-    run_gate "sm_89 kernel stack frame <= 384 B audit" check_stack_frame "${BUILD_DIR}/basalt"
+patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
+tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
+assert len(patches) == 35, f"Expected 35 orthogonal topic patches (0001..0035) in patch/, found {len(patches)}"
+for idx, pat in enumerate(patches, start=1):
+    assert pat.name.startswith(f"{idx:04d}-"), f"Patch sequence gap at {pat.name} (expected {idx:04d}-*)"
+assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
+print("OK: 12 JSON configs & 35 orthogonal topic patches (0001..0035) verified, 0 .tgz tarballs.")
+PYEOF
 
-    local spec bin args
-    for spec in \
-        "dflash2_parity" \
-        "hc8_parity" \
-        "qsa_scores_parity 20" \
-        "kv_stream_parity" \
-        "iq_multi_parity"
-    do
-        bin="${spec%% *}"
-        args="${spec#${bin}}"
-        local found
-        found="$(find_test_bin "${bin}")"
-        if [[ -n "${found}" ]]; then
-            # shellcheck disable=SC2086
-            run_gate "${spec}" "${found}" ${args}
-        fi
+run_gate "bench-longctx.py --self-test" "$PY" "$ROOT/tests/bench-longctx.py" --self-test
+run_gate "test-capability-guard.py --self-test" "$PY" "$ROOT/tests/test-capability-guard.py" --self-test
+run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR:$BASALT_DIR/tools/convert" "$PY" -m unittest \
+  tools.convert.test_convert \
+  serve.tests.test_call_in_thinking \
+  serve.tests.test_responses \
+  serve.tests.test_content_fences \
+  serve.tests.test_quoted_think_end \
+  serve.tests.test_trim \
+  serve.tests.test_sleep
+
+if [[ "$STAGE0_ONLY" -eq 1 ]]; then
+  synthesize_report "$WORK_DIR" "$OUT_MD" "$RUNNER"
+  echo "[Stage 0] Completed cleanly (--stage0-only) -> $WORK_DIR"
+  exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# Stage 1: Host & sm_89 CUDA Parity Gates + cuobjdump <= 384 B Stack-Frame Audit
+# ------------------------------------------------------------------------------
+if [[ "$SKIP_PARITY" -eq 0 ]]; then
+  echo "[Stage 1] Running dual_dflash2_plan_test, CUDA parity binaries & sm_89 stack-frame audit..."
+  wait_vram_free "$MIN_FREE_MIB" >/dev/null
+
+  if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
+    MISSING_V19_BINS=()
+    for req_t in dual_dflash2_plan_test qsa_scores_parity hc8_parity kv_stream_parity sampler_parity iq_multi_parity dec_moe_parity; do
+      [[ -n "$(find_test_bin "$req_t")" ]] || MISSING_V19_BINS+=("$req_t")
     done
+    if [[ "${#MISSING_V19_BINS[@]}" -gt 0 ]]; then
+      echo "[Stage 1] Incrementally building v19 test targets in $BUILD_DIR: ${MISSING_V19_BINS[*]}..."
+      cmake --build "$BUILD_DIR" --target "${MISSING_V19_BINS[@]}" -j "$(nproc 2>/dev/null || echo 16)"
+    fi
+  fi
+
+  PLAN_BIN="$(find_test_bin dual_dflash2_plan_test)"
+  [[ -n "$PLAN_BIN" ]] || { echo "ERROR: dual_dflash2_plan_test missing in $BUILD_DIR" >&2; exit 1; }
+  run_gate "dual_dflash2_plan_test (dual-constant 8/16 + 8+8 & 8+3 batch_round + 3-store ctx_rows + DraftPolicy)" "$PLAN_BIN"
+
+  DFL_BIN="$(find_test_bin dflash2_parity)"
+  [[ -n "$DFL_BIN" ]] && run_gate "dflash2_parity" "$DFL_BIN"
+
+  QSC_BIN="$(find_test_bin qsa_scores_parity)"
+  [[ -n "$QSC_BIN" ]] && run_gate "qsa_scores_parity 20 (BF16 MMA prompt scorer + idx_fp8 guard)" "$QSC_BIN" 20
+
+  HC8_BIN="$(find_test_bin hc8_parity)"
+  [[ -n "$HC8_BIN" ]] && run_gate "hc8_parity" "$HC8_BIN"
+
+  KVS_BIN="$(find_test_bin kv_stream_parity)"
+  [[ -n "$KVS_BIN" ]] && run_gate "kv_stream_parity" "$KVS_BIN"
+
+  SAMP_BIN="$(find_test_bin sampler_parity)"
+  if [[ -n "$SAMP_BIN" ]]; then
+    run_gate "sampler_parity --selftest" "$SAMP_BIN" --selftest
+    run_gate "sampler_parity --split" "$SAMP_BIN" --split
+    run_gate "sampler_parity --drawn (wide speculative drawn drafts)" "$SAMP_BIN" --drawn
+  fi
+
+  IQM_BIN="$(find_test_bin iq_multi_parity)"
+  [[ -n "$IQM_BIN" ]] && run_gate "iq_multi_parity" "$IQM_BIN"
+
+  DEC_MOE_BIN="$(find_test_bin dec_moe_parity)"
+  if [[ -n "$DEC_MOE_BIN" ]]; then
+    run_gate "dec_moe_parity --kq --35b" "$DEC_MOE_BIN" --kq --35b
+    if [[ -f "$GSQ_GGUF" ]]; then
+      run_gate "dec_moe_parity (40-layer GSQ-RCO real-weight glue)" "$DEC_MOE_BIN" "$GSQ_GGUF"
+    fi
+  fi
+
+  if [[ -x "$CUDA_ROOT/bin/cuobjdump" ]]; then
+    run_gate "cuobjdump sm_89 qwen4exp single-GPU stack-frame <= 384 B + 0 B 2-beat host-sliced audit (basalt)" "$PY" - "$CUDA_ROOT/bin/cuobjdump" "$BUILD_DIR/basalt" <<'PYEOF'
+import re, subprocess, sys
+cuobjdump, exe = sys.argv[1], sys.argv[2]
+out = subprocess.check_output([cuobjdump, "-res-usage", exe], text=True, errors="replace")
+cur_fn = "unknown"
+max_single = 0
+max_fn = ""
+bad = []
+zero_req = (
+    "claim_append_kernel",
+    "thin_kernel",
+    "block_scores_bf16_kernel",
+    "partition_kernel",
+    "merge_kernel",
+    "point_group_kernel",
+)
+new_stacks = {}
+for ln in out.splitlines():
+    m_fn = re.search(r"Function\s+([^\s:]+)", ln)
+    if m_fn:
+        cur_fn = m_fn.group(1)
+    m_st = re.search(r"STACK:\s*(\d+)", ln)
+    if m_st:
+        st = int(m_st.group(1))
+        if any(tag in cur_fn for tag in zero_req):
+            new_stacks[cur_fn] = st
+            if st != 0:
+                bad.append((cur_fn, st))
+        if "dm_peer_kernel" in cur_fn or "8inkling2" in cur_fn:
+            continue
+        if st > max_single:
+            max_single, max_fn = st, cur_fn
+        if st > 384:
+            bad.append((cur_fn, st))
+assert not bad, f"qwen4exp single-GPU kernels exceeding 384 B (or non-0B kernels): {bad[:5]}"
+print(f"OK: max qwen4exp sm_89 stack = {max_single} B <= 384 B ({max_fn}), 0-B audited kernels = {len(new_stacks)}")
+PYEOF
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# Stage 2: Pinned-Slot Dual-Stream Greedy Bitwise Invariance & Concurrent Speedup
+#          (tools/batch_identity.py --slots 2) + Solo 512K basalt-bench Non-Regression
+# ------------------------------------------------------------------------------
+BATCH_ID_LIST="$WORK_DIR/batch_identity_list.tsv"
+BENCH_LIST="$WORK_DIR/bench_list.tsv"
+: > "$BATCH_ID_LIST"
+: > "$BENCH_LIST"
+
+pack_has_ple() {
+  local pack="$1"
+  [[ -f "$pack" ]] || return 1
+  "$PY" - "$BASALT_DIR" "$pack" <<'PYEOF'
+import json, sys
+sys.path.insert(0, sys.argv[1] + "/tools")
+from model_file import ModelFile
+meta = json.loads(ModelFile(sys.argv[2]).read("meta"))
+sys.exit(0 if "per_layer_token_embd.weight" in (meta.get("tensors") or {}) else 1)
+PYEOF
 }
 
-run_stage2() {
-    log "[Stage 2] Dual-slot DFlash2 concurrent throughput & single-stream non-regression benchmark..."
-    local preset="${PRESET:-gsq-dual}"
-    local solo_preset="${SOLO_PRESET:-gsq-512k}"
-    local bench_longctx="${SCRIPT_DIR}/tests/bench-longctx.py"
-    [[ -f "${bench_longctx}" ]] || bench_longctx="${SCRIPT_DIR}/bench-longctx.py"
-    if [[ -x "${SCRIPT_DIR}/bench-concurrent.py" ]]; then
-        "${PY}" "${SCRIPT_DIR}/bench-concurrent.py" \
-            --basalt "${BUILD_DIR}/basalt" \
-            --config "${SCRIPT_DIR}/configs/qwen4-${preset}.json" \
-            --concurrency 2 \
-            --max-tokens 512 \
-            --out "${OUT_DIR}/dual_${preset}.json" | tee "${OUT_DIR}/dual_${preset}.log"
-    else
-        log "  Run ./run-qwen4.sh ${preset} with 2 concurrent /v1/chat/completions streams -> ${OUT_DIR}/dual_${preset}.log"
-    fi
-    if [[ -n "${RUN_LIVE_SOLO:-}" ]]; then
-        "${PY}" "${bench_longctx}" \
-            --basalt "${BUILD_DIR}/basalt" \
-            --config "${SCRIPT_DIR}/configs/qwen4-${solo_preset}.json" \
-            --contexts 4096 \
-            --out "${OUT_DIR}/solo_${solo_preset}.json" | tee "${OUT_DIR}/solo_${solo_preset}.log"
-    fi
+resolve_ple_for_pack() {
+  local pack="$1"
+  if [[ -f "$PLE_Q8_GGUF" ]]; then
+    echo "$PLE_Q8_GGUF"
+  elif pack_has_ple "$pack"; then
+    echo ""
+  elif [[ -f "$GSQ_PACK" ]] && pack_has_ple "$GSQ_PACK"; then
+    echo "$GSQ_PACK"
+  else
+    echo ""
+  fi
 }
 
-run_stage3() {
-    log "[Stage 3] Dual-slot lifecycle, greedy bitwise logit-hash parity (concur9_logit_hash=1), and ov_active overlapped prefill+decode..."
-    if [[ -n "${RUN_LIVE_LIFECYCLE:-}" ]]; then
-        BASALT_EXP="concur9_logit_hash=1" "${PY}" "${SCRIPT_DIR}/tests/test-capability-guard.py" \
-            --basalt "${BUILD_DIR}/basalt" \
-            --config "${SCRIPT_DIR}/configs/qwen4-gsq-dual.json" | tee "${OUT_DIR}/stage3_dual_lifecycle.log"
-    fi
+run_batch_identity_arm() {
+  local tag="$1"
+  local label="$2"
+  local eng_bin="$3"
+  local pack="$4"
+  local pinned_slots="$5"
+  local kv_fmt="$6"
+  local idx_fmt="$7"
+  local drafter="$8"
+  local ple_src="$9"
+
+  local out_json="$WORK_DIR/batch_id_${tag}.json"
+  local log_sub="$WORK_DIR/batch_id_logs_${tag}"
+  local stdout_log="$WORK_DIR/batch_id_${tag}.stdout.log"
+  mkdir -p "$log_sub"
+
+  local ple_flags=(--ple-io direct)
+  if [[ -n "$ple_src" ]]; then
+    ple_flags=(--ple-model "$ple_src" --ple-io direct --ple-row-cache 4194304)
+  fi
+
+  wait_vram_free "$MIN_FREE_MIB" >/dev/null
+  echo "[Stage 2A] batch_identity (--slots 2, tokens=$BATCH_TOKENS): $label [kv=$kv_fmt+$idx_fmt, drafter=$drafter, pinned=$pinned_slots]..."
+
+  if "$PY" "$BASALT_DIR/tools/batch_identity.py" "$eng_bin" \
+      --model "$pack" \
+      --slots 2 \
+      --tokens "$BATCH_TOKENS" \
+      --out "$out_json" \
+      --log-dir "$log_sub" \
+      -- "${ple_flags[@]}" \
+         --max-context 8192 \
+         --kv-pool off \
+         --kv "$kv_fmt" \
+         --qsa-idx "$idx_fmt" \
+         --drafter "$drafter" \
+         --spec 8 \
+         --expert-cache "$pinned_slots" \
+         --adapt-swaps 0 \
+         --peer-adapt-swaps 0 \
+      > "$stdout_log" 2>&1; then
+    cat "$stdout_log"
+    printf "%s\t%s\t%s\t%s\t%s\tBATCH IDENTICAL\t%s\n" \
+      "$tag" "$label" "$pinned_slots" "${kv_fmt}+${idx_fmt}" "$drafter" "$out_json" >> "$BATCH_ID_LIST"
+  else
+    local rc=$?
+    echo "ERROR: batch_identity failed for '$label' (rc=$rc):" >&2
+    cat "$stdout_log" >&2 || true
+    tail -n 40 "$log_sub"/batch_identity.*.log >&2 || true
+    exit 1
+  fi
 }
 
-case "${STAGE}" in
-    0|stage0) run_stage0 ;;
-    1|stage1) run_stage1 ;;
-    2|stage2) run_stage2 ;;
-    3|stage3) run_stage3 ;;
-    all)
-        run_stage0
-        if [[ -x "${BUILD_DIR}/basalt" ]]; then
-            run_stage1
-            run_stage2
-            run_stage3
-        fi
-        ;;
-    *) echo "Usage: STAGE={0|1|2|3|all} $0" >&2; exit 2 ;;
-esac
-log "Iteration 19 verification suite (${STAGE}) completed cleanly -> ${OUT_DIR}"
+run_solo_bench() {
+  local tag="$1"
+  local label="$2"
+  local bench_bin="$3"
+  local pack="$4"
+  local max_ctx="$5"
+  local kv_desc="$6"
+  local ple_src="$7"
+  local out_json="$WORK_DIR/${tag}.json"
+  local stderr_log="$WORK_DIR/${tag}.stderr.log"
+  local log_sub="$WORK_DIR/logs_${tag}"
+  mkdir -p "$log_sub"
+
+  local extra_ple=()
+  [[ -n "$ple_src" ]] && extra_ple+=(--ple-model "$ple_src")
+
+  wait_vram_free "$MIN_FREE_MIB" >/dev/null
+  echo "[Stage 2B] solo basalt-bench: $label (ctx=$max_ctx [$kv_desc], reps=$REPS)..."
+
+  "$bench_bin" \
+    --model "$pack" \
+    -o json \
+    --seed "$SEED" \
+    -p 2048,16384 \
+    -t conv,struct,prose \
+    -r "$REPS" \
+    --logs "$log_sub" \
+    -- --kv nvfp4 --qsa-idx fp32 --max-context "$max_ctx" --drafter dflash2 --spec 8 \
+       --resident-experts --ple-io direct --ple-row-cache 4194304 "${extra_ple[@]}" \
+       --prefill-cpu-share 0.5 --vram-reserve-mib 450 --ram-reserve-mib 6144 \
+    > "$out_json" 2> "$stderr_log"
+
+  printf "%s\t%s\t%s\t%s\t%s\n" "$tag" "$label" "$out_json" "$log_sub" "$kv_desc" >> "$BENCH_LIST"
+}
+
+if [[ "$SKIP_BENCH" -eq 0 ]]; then
+  BASE_DIR="$BASALT_DIR/build-${BASELINE_VER#iter/}"
+  BASE_ENG_BIN="$BASE_DIR/basalt"
+  BASE_BENCH_BIN="$BASE_DIR/basalt-bench"
+
+  if [[ -f "$GSQ_PACK" ]]; then
+    PLE_GSQ="$(resolve_ple_for_pack "$GSQ_PACK")"
+    if [[ -x "$BASE_ENG_BIN" ]]; then
+      run_batch_identity_arm "gsq_base_auto_int8" "GSQ-RCO (${BASELINE_VER} --batch 2 默认 · MTP v2)" "$BASE_ENG_BIN" "$GSQ_PACK" 5000 "int8" "fp32" "auto" "$PLE_GSQ"
+    fi
+    run_batch_identity_arm "gsq_v19_mtp_int8"     "GSQ-RCO (v19 同二进制对照 · --drafter mtp)"      "$BUILD_DIR/basalt" "$GSQ_PACK" 5000 "int8"  "fp32" "mtp"  "$PLE_GSQ"
+    run_batch_identity_arm "gsq_v19_dflash2_int8" "GSQ-RCO (v19 双槽 16 行 DFlash2 · int8+fp32)"     "$BUILD_DIR/basalt" "$GSQ_PACK" 5000 "int8"  "fp32" "auto" "$PLE_GSQ"
+    run_batch_identity_arm "gsq_v19_dflash2_nv4"  "GSQ-RCO (v19 双槽 16 行 DFlash2 · nvfp4+fp32)"    "$BUILD_DIR/basalt" "$GSQ_PACK" 5000 "nvfp4" "fp32" "auto" "$PLE_GSQ"
+
+    if [[ "$SKIP_SOLO" -eq 0 ]]; then
+      if [[ -x "$BASE_BENCH_BIN" ]]; then
+        run_solo_bench "gsq_solo_base_512k" "GSQ-RCO (${BASELINE_VER} 单流 512K 基线 · kVerifyMaxT=8)" "$BASE_BENCH_BIN" "$GSQ_PACK" 524288 "512k-nvfp4" "$PLE_GSQ"
+      fi
+      run_solo_bench "gsq_solo_v19_512k" "GSQ-RCO (v19 单流 512K 双常量隔离核验 · kVerifyMaxT=8)" "$BUILD_DIR/basalt-bench" "$GSQ_PACK" 524288 "512k-nvfp4" "$PLE_GSQ"
+    fi
+  fi
+
+  if [[ "$QUICK" -eq 0 && -f "$IQ4_PACK" ]]; then
+    PLE_IQ4="$(resolve_ple_for_pack "$IQ4_PACK")"
+    run_batch_identity_arm "iq4_v19_mtp_int8"     "UD-IQ4_XS (v19 同二进制对照 · --drafter mtp)"   "$BUILD_DIR/basalt" "$IQ4_PACK" 4000 "int8" "fp32" "mtp"  "$PLE_IQ4"
+    run_batch_identity_arm "iq4_v19_dflash2_int8" "UD-IQ4_XS (v19 双槽 16 行 DFlash2 · int8+fp32)"  "$BUILD_DIR/basalt" "$IQ4_PACK" 4000 "int8" "fp32" "auto" "$PLE_IQ4"
+    if [[ "$SKIP_SOLO" -eq 0 ]]; then
+      if [[ -x "$BASE_BENCH_BIN" ]]; then
+        run_solo_bench "iq4_solo_base_512k" "UD-IQ4_XS (${BASELINE_VER} 单流 512K 基线)" "$BASE_BENCH_BIN" "$IQ4_PACK" 524288 "512k-nvfp4" "$PLE_IQ4"
+      fi
+      run_solo_bench "iq4_solo_v19_512k" "UD-IQ4_XS (v19 单流 512K 双常量隔离核验)" "$BUILD_DIR/basalt-bench" "$IQ4_PACK" 524288 "512k-nvfp4" "$PLE_IQ4"
+    fi
+  fi
+
+  if [[ "$WITH_Q5" -eq 1 && "$QUICK" -eq 0 && -f "$Q5_PACK" ]]; then
+    PLE_Q5="$(resolve_ple_for_pack "$Q5_PACK")"
+    run_batch_identity_arm "q5_v19_mtp_int8"     "UD-Q5_K_XL (v19 同二进制对照 · --drafter mtp)"  "$BUILD_DIR/basalt" "$Q5_PACK" 2800 "int8" "fp32" "mtp"  "$PLE_Q5"
+    run_batch_identity_arm "q5_v19_dflash2_int8" "UD-Q5_K_XL (v19 双槽 16 行 DFlash2 · int8+fp32)" "$BUILD_DIR/basalt" "$Q5_PACK" 2800 "int8" "fp32" "auto" "$PLE_Q5"
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# Stage 3: Live HTTP *-dual Concurrent Workload Matrix, ov_active & Lifecycle
+# ------------------------------------------------------------------------------
+HTTP_JSONL="$WORK_DIR/http_dual_matrix.jsonl"
+: > "$HTTP_JSONL"
+
+run_dual_http_matrix() {
+  local mode="$1"
+  local expected_alias="$2"
+  local pack="$3"
+  local test_sleep="$4"
+  local srv_log="$WORK_DIR/http_srv_${mode}.log"
+  local cache_dir="$WORK_DIR/conv_cache_${mode}"
+  mkdir -p "$cache_dir"
+
+  [[ -f "$pack" ]] || return 0
+  wait_vram_free "$MIN_FREE_MIB" >/dev/null
+
+  local sleep_sec=0
+  [[ "$test_sleep" -eq 1 ]] && sleep_sec=5
+
+  echo "[Stage 3] Starting dual-slot HTTP server: mode=$mode idle_sleep=${sleep_sec}s port=$TEST_PORT..."
+  setsid env BASALT_MODEL="$pack" \
+    "$ROOT/run-qwen4.sh" --build "$BUILD_DIR" "$mode" \
+    --port "$TEST_PORT" --request-lines --idle-sleep "$sleep_sec" \
+    --conversation-cache-dir "$cache_dir" --conversation-cache-disk-mib 8192 \
+    > "$srv_log" 2>&1 &
+  ACTIVE_SRV_PID=$!
+  wait_http_ready "$TEST_PORT" "$srv_log"
+
+  "$PY" - "$TEST_PORT" "$mode" "$expected_alias" "$test_sleep" "$srv_log" >> "$HTTP_JSONL" <<'PYEOF'
+import concurrent.futures
+import hashlib
+import json
+import pathlib
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+port = int(sys.argv[1])
+mode, expected_alias = sys.argv[2], sys.argv[3]
+test_sleep = int(sys.argv[4])
+srv_log = pathlib.Path(sys.argv[5])
+base = f"http://127.0.0.1:{port}"
+
+def get_json(path: str) -> dict:
+    with urllib.request.urlopen(base + path, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+def post_json(path: str, body: dict, timeout: int = 300) -> tuple[int, dict]:
+    req = urllib.request.Request(
+        base + path,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"HTTP {exc.code} on POST {path}: {err_body}") from None
+
+props0 = get_json("/props")
+total_slots = int(props0.get("total_slots", 0))
+n_ctx = int(props0.get("default_generation_settings", {}).get("n_ctx", 0))
+assert total_slots == 2, f"Expected total_slots=2 on {mode}, got {total_slots}"
+assert n_ctx == 262144, f"Expected n_ctx=262144 on {mode}, got {n_ctx}"
+
+models = get_json("/v1/models")
+model_id = models["data"][0]["id"]
+assert model_id == expected_alias, f"Alias mismatch: {model_id} != {expected_alias}"
+
+RE_DONE = re.compile(r"\[server\]\s+s(\d+)\s+done\s+pp=\d+/\d+c.*?tg=(\d+)(?:\s+[\d.]+t/s)?(?:\s+acc=(\d+)%)?(?:\s+dl=([\d.]+))?")
+
+def run_pair(prompt_a: str, prompt_b: str, temp_a: float, temp_b: float, max_tok: int = 384, delay_b: float = 0.0) -> tuple[float, str, int, int]:
+    log_off = srv_log.stat().st_size if srv_log.exists() else 0
+
+    def call_one(prompt: str, temp: float, seed: int, delay_s: float) -> int:
+        if delay_s > 0:
+            time.sleep(delay_s)
+        st, resp = post_json("/v1/chat/completions", {
+            "model": model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temp,
+            "seed": seed,
+            "max_tokens": max_tok,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        })
+        assert st == 200
+        txt = resp["choices"][0]["message"]["content"]
+        assert txt and len(txt.strip()) > 0, "Empty completion returned"
+        return int(resp.get("usage", {}).get("completion_tokens", 0))
+
+    t0 = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        fa = ex.submit(call_one, prompt_a, temp_a, 42, 0.0)
+        fb = ex.submit(call_one, prompt_b, temp_b, 43, delay_b)
+        ca = fa.result()
+        cb = fb.result()
+    wall = time.monotonic() - t0
+    agg_tps = (ca + cb) / wall if wall > 0 else 0.0
+
+    time.sleep(0.15)
+    seg = srv_log.read_text(encoding="utf-8", errors="replace")[log_off:] if srv_log.exists() else ""
+    dls = []
+    for m in RE_DONE.finditer(seg):
+        slot_id, _, acc, dl = m.groups()
+        if dl:
+            dls.append(f"s{slot_id}:dl={dl}" + (f"/{acc}%" if acc else ""))
+    return agg_tps, ", ".join(dls) if dls else f"{ca}+{cb}tok", ca, cb
+
+# 3A: Dual structured C++20 / JSON synthesis
+code_a = (
+    "Write a self-contained C++20 header implementing a lock-free ring buffer template `RingQueue<T, Capacity>` "
+    "with `try_push`, `try_pop`, `size_approx`, cache-line alignment (`alignas(64)`), and static_assert power-of-two capacity. Output code only."
+)
+code_b = (
+    "Write a self-contained C++20 header implementing an intrusive DoublyLinkedList<T> and an O(1) LRUCache<K, V> "
+    "with `get`, `put`, `erase`, and deterministic eviction callbacks. Output code only."
+)
+code_tps, code_dl, _, _ = run_pair(code_a, code_b, 0.0, 0.0, 384)
+
+# 3B: Dual technical conversation
+conv_a = "Explain how CUDA Hopper/Ada warp-level asynchronous copies interact with shared-memory bank conflicts and register pressure in 4 concise sections."
+conv_b = "Compare Linux io_uring direct I/O with mmap page-cache reads for random 4 KiB embedding lookups across NVMe queues in 4 concise sections."
+conv_tps, conv_dl, _, _ = run_pair(conv_a, conv_b, 0.6, 0.6, 384)
+
+# 3C: Asymmetric mixed workload (slot A deterministic structured C++20 + slot B open-ended architectural essay)
+prose_b = "Discuss the historical evolution of speculative decoding, block verification trade-offs, and memory-bandwidth ceilings on desktop GPUs."
+mix_tps, mix_dl, _, _ = run_pair(code_a, prose_b, 0.0, 0.8, 384)
+
+# 3D: ov_active overlapped background ~12K-token prefill while partner slot decodes
+blocks = []
+salt = int(time.time())
+for idx in range(52):
+    h = hashlib.sha256(f"iter19-ov-{salt}-{idx}".encode("utf-8")).hexdigest()[:16]
+    blocks.append(
+        f"namespace ov_sec_{idx:03d} {{ constexpr uint64_t kTag = 0x{h}ULL; "
+        f"inline uint64_t step(uint64_t x) noexcept {{ return (x ^ kTag) * 0x9e3779b97f4a7c15ULL + {idx * 37}ULL; }} }}\n" * 6
+    )
+long_prompt_b = (
+    "Below is an uncached C++20 module archive:\n" + "".join(blocks) +
+    "\nSummarize the hash-mixing pattern and write a 120-line C++20 benchmark harness exercising `ov_sec_000::step` through `ov_sec_015::step`."
+)
+ov_tps, ov_dl, ov_ca, ov_cb = run_pair(code_b, long_prompt_b, 0.0, 0.2, 448, delay_b=0.40)
+ov_status = "PASS" if (ov_ca > 64 and ov_cb > 64) else "FAIL"
+
+# 3E: Live /v1/vram resize, /v1/trim, and optional SLEEP -> WAKE
+st_v1, _ = post_json("/v1/vram", {"reserve_mib": 1024})
+st_v2, _ = post_json("/v1/vram", {"reserve_mib": None})
+assert st_v1 in (200, 202) and st_v2 in (200, 202), f"/v1/vram failed: {st_v1}/{st_v2}"
+st_tr, _ = post_json("/v1/trim", {})
+assert st_tr == 200, f"/v1/trim failed: {st_tr}"
+
+life_note = "vram+trim=OK"
+if test_sleep == 1:
+    slept = False
+    for _ in range(30):
+        time.sleep(0.5)
+        pr = get_json("/props")
+        st_s = get_json("/v1/status")
+        if pr.get("is_sleeping") is True and st_s.get("asleep") is True:
+            slept = True
+            break
+    assert slept, "Dual-slot server did not enter idle-sleep within 15s"
+    st_w, r_w = post_json("/v1/chat/completions", {
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Reply with READY after wake."}],
+        "temperature": 0.0,
+        "max_tokens": 16,
+        "stream": False,
+        "chat_template_kwargs": {"enable_thinking": False},
+    })
+    assert st_w == 200 and r_w["choices"][0]["message"]["content"].strip()
+    life_note = "vram+trim+sleep/wake=OK"
+
+full_log = srv_log.read_text(encoding="utf-8", errors="replace") if srv_log.exists() else ""
+m_slots = re.search(r"expert cache\s+(\d+)\s+slots", full_log)
+init_slots = int(m_slots.group(1)) if m_slots else 0
+drafter_tag = "dflash2 (3-store 16-row)" if "dflash2" in full_log.lower() else "mtp/other"
+assert "dflash2" in full_log.lower(), f"Expected DFlash2 active on {mode}, check {srv_log}"
+
+print(json.dumps({
+    "mode": mode,
+    "init_slots": init_slots,
+    "drafter": drafter_tag,
+    "code_code_tps": round(code_tps, 2),
+    "code_code_dl": code_dl,
+    "conv_conv_tps": round(conv_tps, 2),
+    "conv_conv_dl": conv_dl,
+    "mixed_tps": round(mix_tps, 2),
+    "mixed_dl": mix_dl,
+    "ov_status": ov_status,
+    "ov_note": f"{ov_tps:.1f} t/s ({ov_dl})",
+    "lifecycle_status": f"PASS ({life_note})",
+}))
+PYEOF
+
+  kill_active_server
+}
+
+if [[ "$SKIP_HTTP" -eq 0 ]]; then
+  run_dual_http_matrix "gsq-dual" "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK" 1
+  if [[ "$QUICK" -eq 0 ]]; then
+    run_dual_http_matrix "iq4-dual" "qwen4-35b-a3b-ud-iq4_xs" "$IQ4_PACK" 0
+    if [[ "$WITH_Q5" -eq 1 ]]; then
+      run_dual_http_matrix "q5-dual" "qwen4-35b-a3b-ud-q5_k_xl" "$Q5_PACK" 0
+    fi
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# Stage 4: Synthesize Final Markdown Report
+# ------------------------------------------------------------------------------
+synthesize_report "$WORK_DIR" "$OUT_MD" "$RUNNER"
+echo "[Done] Iteration 19 verification suite completed cleanly -> $OUT_MD (raw logs: $WORK_DIR)"

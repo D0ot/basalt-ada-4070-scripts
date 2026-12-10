@@ -25,8 +25,8 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (12 JSON configs:
      q5-1m                    1M (1,048,576) streamed nvfp4 KV + fp32 indexer + 128K hot VRAM window (~2,852 slots, 0 SSD spill, qwen4-q5-1m.json)
 
   3. Daily Multi-Task Agent / Hermes Agent (parallel=2 · kv-pool=true · shared Q8_0 Engram):
-     iq4-dual | hermes | dual 2 concurrent slots up to 256K int8 KV + lossless MTP v2 + Direct Q8_0 PLE (qwen4-iq4-dual.json)
-     q5-dual | q5-hermes      2 concurrent slots up to 256K int8 KV + lossless MTP v2 + Direct Q8_0 PLE (qwen4-q5-dual.json)
+     iq4-dual | hermes | dual 2 concurrent slots up to 256K int8 KV + lossless dual-slot 16-row DFlash2 + Direct Q8_0 PLE (qwen4-iq4-dual.json)
+     q5-dual | q5-hermes      2 concurrent slots up to 256K int8 KV + lossless dual-slot 16-row DFlash2 + Direct Q8_0 PLE (qwen4-q5-dual.json)
 
   4. High-Residency 3.25-bpw RCO + INT8 Engram (GSQ-RCO-IQ3_XXS · alias: qwen4-35b-a3b-gsq-rco-iq3_xxs · shared Q8_0 Engram):
      gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + Direct Q8_0 PLE (7,333 VRAM slots, qwen4-gsq-256k.json)
@@ -128,6 +128,10 @@ resolve_bin_dir() {
   br="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
   if [[ "$br" =~ ^iter/(v[0-9A-Za-z._-]+)$ ]] && [[ -x "$BASALT_DIR/build-${BASH_REMATCH[1]}/basalt" ]]; then
     echo "$BASALT_DIR/build-${BASH_REMATCH[1]}"
+  elif [[ -x "$BASALT_DIR/build-v19/basalt" ]]; then
+    echo "$BASALT_DIR/build-v19"
+  elif [[ -x "$BASALT_DIR/build-v18/basalt" ]]; then
+    echo "$BASALT_DIR/build-v18"
   elif [[ -x "$BASALT_DIR/build-v17/basalt" ]]; then
     echo "$BASALT_DIR/build-v17"
   elif [[ -x "$BASALT_DIR/build-v16/basalt" ]]; then
