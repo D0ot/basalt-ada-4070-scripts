@@ -78,6 +78,7 @@ Environment variables:
   BASALT_HC_FUSED=0|1           Toggle persistent `hc_fused_a3b` (auto: on for sm_90+ or >=96-SM sm_89; 46-SM 4070 defaults to `hc8_gr` inline-q8)
   BASALT_HC_FFN=0|1             Toggle Half-1 FFN `hc_fused_a3b` IEEE `q8_1` (`1` = default on with 40-layer `dec_moe_glue`)
   BASALT_ASYNC_LOAN_RETURN=0|1  Toggle async TTFT loan return (`1` = default async, `0` = sync refill before decode)
+  BASALT_QSA_PREFILL_FP32=MODE  FP32 QSA prefill scorer threshold (`auto`=256K/4096 blocks default, `1`=always 3xTF32, `0`=always BF16)
   LOG_FILE=/path/to.log         Tee stdout/stderr to a log file
 
 Examples:
@@ -130,6 +131,8 @@ resolve_bin_dir() {
   br="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
   if [[ "$br" =~ ^iter/(v[0-9A-Za-z._-]+)$ ]] && [[ -x "$BASALT_DIR/build-${BASH_REMATCH[1]}/basalt" ]]; then
     echo "$BASALT_DIR/build-${BASH_REMATCH[1]}"
+  elif [[ -x "$BASALT_DIR/build-v20-fix1/basalt" ]]; then
+    echo "$BASALT_DIR/build-v20-fix1"
   elif [[ -x "$BASALT_DIR/build-v20/basalt" ]]; then
     echo "$BASALT_DIR/build-v20"
   elif [[ -x "$BASALT_DIR/build-v19/basalt" ]]; then
@@ -410,8 +413,37 @@ if [[ -n "$CUDA_LIBDIR" ]]; then
 fi
 
 TMP_CFG=""
+LOG_FIFO=""
+CHILD_PID=""
+TEE_PID=""
+STOPPING=0
+
 cleanup() {
+  if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$TEE_PID" ]]; then
+    wait "$TEE_PID" 2>/dev/null || true
+  fi
+  [[ -n "$LOG_FIFO" ]] && rm -f "$LOG_FIFO"
   [[ -n "$TMP_CFG" && -f "$TMP_CFG" ]] && rm -f "$TMP_CFG"
+}
+
+on_signal() {
+  local sig="$1"
+  if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    if [[ "$STOPPING" -eq 0 ]]; then
+      STOPPING=1
+      # serve/server.py maps SIGTERM to graceful KeyboardInterrupt (sending QUIT to engine);
+      # background children started with `&` ignore SIGINT in POSIX shells, so forward as TERM first.
+      kill -TERM "$CHILD_PID" 2>/dev/null || true
+    elif [[ "$sig" == "INT" ]]; then
+      kill -KILL "$CHILD_PID" 2>/dev/null || true
+    fi
+  else
+    exit 130
+  fi
 }
 
 if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
@@ -424,7 +456,9 @@ if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
     exit 1
   fi
   TMP_CFG="$(mktemp /tmp/basalt-config-XXXXXX.json)"
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT
+  trap 'on_signal INT' INT
+  trap 'on_signal TERM' TERM HUP
   "$PY" - "$CFG" "$TMP_CFG" "${BASALT_MODEL:-}" "${BASALT_PLE_MODEL:-}" <<'PYEOF'
 import json, os, pathlib, sys
 src, dst, model, ple_model = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
@@ -454,14 +488,36 @@ fi
 
 echo "[run-qwen4] mode=$MODE build=$(basename "$BIN_DIR") bin=$BIN config=$CFG ${MODE_OVERRIDES[*]:+overrides=(${MODE_OVERRIDES[*]})}" >&2
 
-if [[ -n "${LOG_FILE:-}" ]]; then
-  mkdir -p "$(dirname "$LOG_FILE")"
-  "$BIN" serve --config "$CFG" "${EXTRA_ARGS[@]}" "$@" 2>&1 | tee -a "$LOG_FILE"
-  exit "${PIPESTATUS[0]}"
-fi
-
-if [[ -n "$TMP_CFG" ]]; then
-  "$BIN" serve --config "$CFG" "${EXTRA_ARGS[@]}" "$@"
-else
+if [[ -z "$TMP_CFG" && -z "${LOG_FILE:-}" ]]; then
   exec "$BIN" serve --config "$CFG" "${EXTRA_ARGS[@]}" "$@"
 fi
+
+trap cleanup EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM HUP
+
+if [[ -n "${LOG_FILE:-}" ]]; then
+  mkdir -p "$(dirname "$LOG_FILE")"
+  LOG_FIFO="$(mktemp -u /tmp/basalt-log-XXXXXX.fifo)"
+  mkfifo "$LOG_FIFO"
+  tee -a "$LOG_FILE" < "$LOG_FIFO" &
+  TEE_PID=$!
+  "$BIN" serve --config "$CFG" "${EXTRA_ARGS[@]}" "$@" > "$LOG_FIFO" 2>&1 &
+  CHILD_PID=$!
+else
+  "$BIN" serve --config "$CFG" "${EXTRA_ARGS[@]}" "$@" &
+  CHILD_PID=$!
+fi
+
+CHILD_RC=0
+while kill -0 "$CHILD_PID" 2>/dev/null; do
+  CHILD_RC=0
+  wait "$CHILD_PID" || CHILD_RC=$?
+done
+wait "$CHILD_PID" 2>/dev/null || true
+if [[ -n "$TEE_PID" ]]; then
+  wait "$TEE_PID" 2>/dev/null || true
+  TEE_PID=""
+fi
+CHILD_PID=""
+exit "$CHILD_RC"
