@@ -420,7 +420,7 @@ if [[ "$TESTING_FLAG" == "ON" ]]; then
     qsa_parity qsa_scores_parity dual_dflash2_plan_test qsa_topk_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
     kv_stream_parity qsa_dec_fused_parity qsa_prompt_attn_parity qsa_seg_parity qsa_mid_parity
     gdn_seg_split_parity dense_ops_parity dense_tc_parity shared_expert_parity
-    route_window_parity dec_gdn_parity hc8_parity hc_fused_parity q6k_head_parity q80_vhead_parity
+    route_window_parity dec_gdn_parity gr_parity hc8_parity hc_fused_parity q6k_head_parity q6k_vhead_parity q80_vhead_parity
     native_grouped_parity qsa_dec_attn_parity dec_moe_parity
   )
 fi

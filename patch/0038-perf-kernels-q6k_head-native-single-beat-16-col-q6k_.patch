@@ -1,0 +1,615 @@
+From ed698184d1fc0b4f9e5308f048444e31eb1ba47e Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 17:23:00 +0000
+Subject: [PATCH 38/39] perf(kernels,q6k_head): native single-beat 16-col
+ q6k_vhead and q6k_head_mmvq with zero solo arena delta
+
+- Upgrade q6k_vscore_kernel and q6k_vrescore_kernel from host-side 2-beat [0,8)+[8,ncols) slicing to native single-beat 1..16-col sm_89 INT8 Tensor Core scoring and exact rescoring, preserving fixed vscore_grid<BPR> occupancy for 100% bitwise column invariance across T=1..16 and supporting col_from at all widths.
+- Upgrade q6k_head_mmvq and q6k_head_mmvq_rows_multi to native single-beat 1..16-col execution using two compile-time register passes over once-loaded Q6_K row weights (0 B local stack frame).
+- Reorder VScratch prefix fields and parameterize q6k_vhead_scratch_bytes(max_cols) so solo T=8 verify arenas carve the exact same 256 B-aligned byte count (33,024 B, +0 B solo VRAM delta).
+- Extend q6k_vhead_parity and q6k_head_parity to validate 1..16-col bitwise parity, col_from skipping, and microbenchmarks.
+---
+ .../models/qwen4exp/kernels/q6k_head.hpp      |   8 +-
+ src/models/qwen4exp/decode/dflash2.cpp        |   2 +-
+ .../qwen4exp/decode/verify/lifecycle.cpp      |   2 +-
+ src/models/qwen4exp/kernels/q6k_head.cu       | 244 ++++++++++--------
+ .../qwen4exp/kernels/q6k_head_parity.cpp      |  10 +-
+ .../qwen4exp/kernels/q6k_vhead_parity.cpp     |  10 +-
+ 6 files changed, 152 insertions(+), 124 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/q6k_head.hpp b/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
+index f4670136e..89157f1a5 100644
+--- a/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
++++ b/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
+@@ -1,4 +1,4 @@
+-// include/basalt/models/qwen4exp/kernels/q6k_head.hpp - the Q6_K x q8_1 GEMV of a wide head (the output projection) for 1..8
++// include/basalt/models/qwen4exp/kernels/q6k_head.hpp - the Q6_K x q8_1 GEMV of a wide head (the output projection) for 1..16
+ // columns with n_in 2048 or 2560, bitwise equal to native_mmvq (type 14, the exact layout): one warp per row holds what four
+ // warps did, a block reads the columns' activations once into shared memory for all its rows, and a warp loads its
+ // next row's weights while it computes this one.
+@@ -12,7 +12,7 @@ namespace basalt::kernels {
+ bool q6k_head_supported(int n_in, int ncols);
+ /// y[j * n_out + r] = row r of `weights` (Q6_K, n_in / 256 blocks per row) . column j of `x_q8_1`
+ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+-/// Multi-column mapped rows over a Q6_K head (n_in 2048 or 2560, ncols 1..8): y[j * n_rows + r] = weight row rows[r]
++/// Multi-column mapped rows over a Q6_K head (n_in 2048 or 2560, ncols 1..16): y[j * n_rows + r] = weight row rows[r]
+ /// times column j of x_q8_1 (bitwise equal to q6k_head_mmvq on that row); rows[r] < 0 writes -inf.
+ bool q6k_head_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                               int n_rows, int ncols, void* stream);
+@@ -42,13 +42,13 @@ bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1,
+ size_t q6k_vproxy_bytes(int64_t n, int n_in = 2560);
+ void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream, int n_in = 2560);
+ 
+-/// The two-stage verify head for 1..8 columns: y[j * n_out + r] is row r's approximate logit from the copy, except
++/// The two-stage verify head for 1..16 columns: y[j * n_out + r] is row r's approximate logit from the copy, except
+ /// for the rows within a margin of column j's 64th largest approximate logit, which are rescored exactly (the bits of
+ /// q6k_head_mmvq), however many there are, so a column's logits do not depend on the other columns.  The sampler's
+ /// top-k list and the argmax come from the exact rows; the other rows keep their approximate logits, so
+ /// log-probabilities stay finite.  `scratch`: q6k_vhead_scratch_bytes(), zeroed once before
+ /// first use (each call leaves it zeroed).
+-size_t q6k_vhead_scratch_bytes();
++size_t q6k_vhead_scratch_bytes(int max_cols = 16);
+ bool q6k_vhead_supported(int n_in, int n_out, int ncols);
+ /// `col_from` (device-readable, may be null: 0): the columns below it have their picks discarded, so they are left
+ /// approximate (no rescoring); at `ncols` or more nothing is scored and `y` is left as it was.
+diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
+index 7dce2f476..2138d3b8a 100644
+--- a/src/models/qwen4exp/decode/dflash2.cpp
++++ b/src/models/qwen4exp/decode/dflash2.cpp
+@@ -732,7 +732,7 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
+     d_head_xq_ = dev_alloc(basalt::kernels::native_q8_1_bytes(hidden_size_, B_all), err);
+     d_vhead_scratch_ = nullptr;
+     if (head_mode_ == Dflash2Head::Whole && head_->vproxy() != nullptr) {
+-        const size_t vsc = basalt::kernels::q6k_vhead_scratch_bytes();
++        const size_t vsc = basalt::kernels::q6k_vhead_scratch_bytes(std::max(1, block_size_ - 1));
+         d_vhead_scratch_ = dev_alloc(vsc, err);
+         if (!d_vhead_scratch_) return false;
+         cudaMemset(d_vhead_scratch_, 0, vsc);
+diff --git a/src/models/qwen4exp/decode/verify/lifecycle.cpp b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+index 8f1f81f71..971547d26 100644
+--- a/src/models/qwen4exp/decode/verify/lifecycle.cpp
++++ b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+@@ -166,7 +166,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
+     sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
+     head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+     if (head_ != nullptr && head_->vproxy() != nullptr) {
+-        vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());
++        vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes((int) T));
+         head_from_d_ = b.take<int32_t>(4);
+     }
+     if (head_ != nullptr && head_->planes_planned()) {
+diff --git a/src/models/qwen4exp/kernels/q6k_head.cu b/src/models/qwen4exp/kernels/q6k_head.cu
+index 9f5e03a0a..e4dd930c7 100644
+--- a/src/models/qwen4exp/kernels/q6k_head.cu
++++ b/src/models/qwen4exp/kernels/q6k_head.cu
+@@ -11,6 +11,7 @@
+ #include <cuda_runtime.h>
+ 
+ #include <atomic>
++#include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -137,9 +138,10 @@ struct Top {
+ // their sums are added in the cross-warp order before the same xor tree.  The next row's weights are loaded while
+ // this one is computed.
+ template <int BPR, int NC, bool TOP = false>
+-__device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const int2* const* xc, float* __restrict__ y,
++__device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const int2* __restrict__ xe, float* __restrict__ y,
+                                          int n_out, int row0, int stride, int lane, Top* top = nullptr,
+                                          const int32_t* __restrict__ map = nullptr) {
++    constexpr int XBLK = BPR * (QK / Q8K);
+     W6 cur[BPR];
+     if (row0 < n_out) {
+ #pragma unroll
+@@ -152,28 +154,33 @@ __device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const i
+ #pragma unroll
+             for (int c = 0; c < BPR; ++c) nxt[c] = q6_load(w + (size_t) nrow * BPR + q6k_kb<BPR>(c), lane);
+         }
+-        float p[VT][NC];
++        auto run_beat = [&]<int C0, int CN>() {
++            float p[VT][CN];
+ #pragma unroll
+-        for (int v = 0; v < VT; ++v)
++            for (int v = 0; v < VT; ++v)
+ #pragma unroll
+-            for (int j = 0; j < NC; ++j) p[v][j] = 0.0f;
++                for (int j = 0; j < CN; ++j) p[v][j] = 0.0f;
+ #pragma unroll
+-        for (int c = 0; c < BPR; ++c)
++            for (int c = 0; c < BPR; ++c)
+ #pragma unroll
+-            for (int j = 0; j < NC; ++j) p[q6k_vt<BPR>(c)][j] += q6_apply(cur[c], xc[j], q6k_kb<BPR>(c) * (QK / Q8K), lane);
++                for (int j = 0; j < CN; ++j)
++                    p[q6k_vt<BPR>(c)][j] += q6_apply(cur[c], xe + (size_t) (C0 + j) * XBLK * 8, q6k_kb<BPR>(c) * (QK / Q8K), lane);
+ #pragma unroll
+-        for (int j = 0; j < NC; ++j) {
+-            float t = p[0][j];
++            for (int j = 0; j < CN; ++j) {
++                float t = p[0][j];
+ #pragma unroll
+-            for (int v = 1; v < VT; ++v) t += p[v][j];
+-            t = warp_sum(t);
+-            if constexpr (TOP) {
+-                // a row whose id is negative holds no token: it never wins and adds nothing to the sum
+-                if (map != nullptr && map[row] < 0) t = __int_as_float(0xff800000);
+-                else top->take(t, row);
++                for (int v = 1; v < VT; ++v) t += p[v][j];
++                t = warp_sum(t);
++                if constexpr (TOP) {
++                    // a row whose id is negative holds no token: it never wins and adds nothing to the sum
++                    if (map != nullptr && map[row] < 0) t = __int_as_float(0xff800000);
++                    else top->take(t, row);
++                }
++                if (lane == 0) y[(size_t) (C0 + j) * n_out + row] = t;
+             }
+-            if (lane == 0) y[(size_t) j * n_out + row] = t;
+-        }
++        };
++        run_beat.template operator()<0, (NC < 8 ? NC : 8)>();
++        if constexpr (NC > 8) run_beat.template operator()<8, (NC > 8 ? NC - 8 : 1)>();
+ #pragma unroll
+         for (int c = 0; c < BPR; ++c) cur[c] = nxt[c];
+     }
+@@ -193,11 +200,8 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_kernel(const Q6KBlock* __
+                           __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))));
+     }
+     __syncthreads();
+-    const int2* xc[NC];
+-#pragma unroll
+-    for (int j = 0; j < NC; ++j) xc[j] = xe + (size_t) j * XBLK * 8;
+     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+-    q6k_rows<BPR, NC>(w, xc, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane);
++    q6k_rows<BPR, NC>(w, xe, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane);
+ }
+ 
+ // One column, n_in 2048 or 2560: the logits, and the argmax (first on ties) with its softmax probability over all rows,
+@@ -221,11 +225,10 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
+                           __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))));
+     }
+     __syncthreads();
+-    const int2* xc[1] = {xe};
+     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+     Top top;
+     top.init();
+-    q6k_rows<BPR, 1, true>(w, xc, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane, &top, map);
++    q6k_rows<BPR, 1, true>(w, xe, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane, &top, map);
+     if (lane == 0) wt[warp] = top;
+     __syncthreads();
+     if (threadIdx.x == 0) {
+@@ -311,9 +314,6 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_rows_mapped_kernel(const Q6KBl
+                           __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))));
+     }
+     __syncthreads();
+-    const int2* xc[NC];
+-#pragma unroll
+-    for (int j = 0; j < NC; ++j) xc[j] = xe + (size_t) j * XBLK * 8;
+ 
+     W6 cur[BPR] = {};
+     int wid_cur = -1;
+@@ -336,24 +336,28 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_rows_mapped_kernel(const Q6KBl
+             }
+         }
+         if (wid_cur >= 0) {
+-            float p[VT][NC];
++            auto run_beat = [&]<int C0, int CN>() {
++                float p[VT][CN];
+ #pragma unroll
+-            for (int v = 0; v < VT; ++v)
++                for (int v = 0; v < VT; ++v)
+ #pragma unroll
+-                for (int j = 0; j < NC; ++j) p[v][j] = 0.0f;
++                    for (int j = 0; j < CN; ++j) p[v][j] = 0.0f;
+ #pragma unroll
+-            for (int c = 0; c < BPR; ++c)
++                for (int c = 0; c < BPR; ++c)
+ #pragma unroll
+-                for (int j = 0; j < NC; ++j)
+-                    p[q6k_vt<BPR>(c)][j] += q6_apply(cur[c], xc[j], q6k_kb<BPR>(c) * (QK / Q8K), lane);
++                    for (int j = 0; j < CN; ++j)
++                        p[q6k_vt<BPR>(c)][j] += q6_apply(cur[c], xe + (size_t) (C0 + j) * XBLK * 8, q6k_kb<BPR>(c) * (QK / Q8K), lane);
+ #pragma unroll
+-            for (int j = 0; j < NC; ++j) {
+-                float t = p[0][j];
++                for (int j = 0; j < CN; ++j) {
++                    float t = p[0][j];
+ #pragma unroll
+-                for (int v = 1; v < VT; ++v) t += p[v][j];
+-                t = warp_sum(t);
+-                if (lane == j) y[(size_t) j * n_rows + row] = t;
+-            }
++                    for (int v = 1; v < VT; ++v) t += p[v][j];
++                    t = warp_sum(t);
++                    if (lane == C0 + j) y[(size_t) (C0 + j) * n_rows + row] = t;
++                }
++            };
++            run_beat.template operator()<0, (NC < 8 ? NC : 8)>();
++            if constexpr (NC > 8) run_beat.template operator()<8, (NC > 8 ? NC - 8 : 1)>();
+         } else {
+ #pragma unroll
+             for (int j = 0; j < NC; ++j)
+@@ -402,7 +406,15 @@ void launch_rows_mapped_bpr(const void* w, const int32_t* rows, const void* x, f
+         case 5: launch_rows_mapped_nc<BPR, 5>(w, rows, x, y, n_rows, s); break;
+         case 6: launch_rows_mapped_nc<BPR, 6>(w, rows, x, y, n_rows, s); break;
+         case 7: launch_rows_mapped_nc<BPR, 7>(w, rows, x, y, n_rows, s); break;
+-        default: launch_rows_mapped_nc<BPR, 8>(w, rows, x, y, n_rows, s); break;
++        case 8: launch_rows_mapped_nc<BPR, 8>(w, rows, x, y, n_rows, s); break;
++        case 9: launch_rows_mapped_nc<BPR, 9>(w, rows, x, y, n_rows, s); break;
++        case 10: launch_rows_mapped_nc<BPR, 10>(w, rows, x, y, n_rows, s); break;
++        case 11: launch_rows_mapped_nc<BPR, 11>(w, rows, x, y, n_rows, s); break;
++        case 12: launch_rows_mapped_nc<BPR, 12>(w, rows, x, y, n_rows, s); break;
++        case 13: launch_rows_mapped_nc<BPR, 13>(w, rows, x, y, n_rows, s); break;
++        case 14: launch_rows_mapped_nc<BPR, 14>(w, rows, x, y, n_rows, s); break;
++        case 15: launch_rows_mapped_nc<BPR, 15>(w, rows, x, y, n_rows, s); break;
++        default: launch_rows_mapped_nc<BPR, 16>(w, rows, x, y, n_rows, s); break;
+     }
+ }
+ 
+@@ -416,7 +428,15 @@ void launch_mmvq_bpr(const void* weights, const void* x_q8_1, float* y, int n_ou
+         case 5: launch_nc<BPR, 5>(weights, x_q8_1, y, n_out, s); break;
+         case 6: launch_nc<BPR, 6>(weights, x_q8_1, y, n_out, s); break;
+         case 7: launch_nc<BPR, 7>(weights, x_q8_1, y, n_out, s); break;
+-        default: launch_nc<BPR, 8>(weights, x_q8_1, y, n_out, s); break;
++        case 8: launch_nc<BPR, 8>(weights, x_q8_1, y, n_out, s); break;
++        case 9: launch_nc<BPR, 9>(weights, x_q8_1, y, n_out, s); break;
++        case 10: launch_nc<BPR, 10>(weights, x_q8_1, y, n_out, s); break;
++        case 11: launch_nc<BPR, 11>(weights, x_q8_1, y, n_out, s); break;
++        case 12: launch_nc<BPR, 12>(weights, x_q8_1, y, n_out, s); break;
++        case 13: launch_nc<BPR, 13>(weights, x_q8_1, y, n_out, s); break;
++        case 14: launch_nc<BPR, 14>(weights, x_q8_1, y, n_out, s); break;
++        case 15: launch_nc<BPR, 15>(weights, x_q8_1, y, n_out, s); break;
++        default: launch_nc<BPR, 16>(weights, x_q8_1, y, n_out, s); break;
+     }
+ }
+ 
+@@ -542,9 +562,9 @@ __host__ __device__ inline size_t vtiles(int64_t n) { return (size_t) (n / 16);
+ __host__ __device__ inline size_t vlevels_bytes(int64_t n, int bpr) { return vtiles(n) * (size_t) (bpr * 2) * 32 * 16; }
+ 
+ struct VScratch {   // the scoring kernel's last block leaves its part zeroed for the next call
+-    unsigned hist[8][VHIST];
+-    float thr[8];
+     unsigned done_score;
++    float thr[16];
++    unsigned hist[16][VHIST];
+ };
+ 
+ __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+@@ -596,12 +616,13 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
+                                                          const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                          int n_out, VScratch* __restrict__ vs,
+                                                          const int* __restrict__ col_from) {
++    constexpr int NB = (NC + 7) / 8;
+     constexpr int G32 = BPR * 8;
+     constexpr int VQ = BPR * 2;
+     constexpr int QPW = VQ / 4;
+     constexpr int GPW = G32 / 4;
+-    __shared__ float4 xf[G32][4];   // per group and column pair: the two scales, then -1.5 x scale x sum of q
+-    __shared__ float red[4][16][9];
++    __shared__ float4 xf[G32][4 * NB];   // per group and column pair: the two scales, then -1.5 x scale x sum of q
++    __shared__ float red[4][16][8 * NB + 1];
+     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+     const int n_tiles = n_out / 16;
+     int tile = blockIdx.x;
+@@ -616,8 +637,8 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
+     pdl_wait();
+     // no column's pick is used: every block leaves at once (no histogram entry, so the scratch stays clear)
+     if (col_from != nullptr && *(volatile const int*) col_from >= NC) return;
+-    for (int i = tid; i < G32 * 8; i += 128) {
+-        const int grp = i >> 3, col = i & 7;
++    for (int i = tid; i < G32 * 8 * NB; i += 128) {
++        const int grp = i / (8 * NB), col = i % (8 * NB);
+         float dd = 0.0f, xs = 0.0f;
+         if (col < NC) {
+             const Q81Block* b = x + (size_t) col * G32 + grp;
+@@ -632,21 +653,27 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
+         f[col & 1] = dd;
+         f[2 + (col & 1)] = xs;
+     }
+-    uint32_t bf[GPW][2];
++    uint32_t bf[GPW][NB][2];
+ #pragma unroll
+     for (int j = 0; j < GPW; ++j) {
+         const int grp = warp * GPW + j;
+-        if (g < NC) {
+-            const int* q = reinterpret_cast<const int*>(x[(size_t) g * G32 + grp].qs);
+-            bf[j][0] = (uint32_t) __ldg(q + t);
+-            bf[j][1] = (uint32_t) __ldg(q + 4 + t);
+-        } else {
+-            bf[j][0] = bf[j][1] = 0u;
++#pragma unroll
++        for (int b = 0; b < NB; ++b) {
++            const int col = 8 * b + g;
++            if (col < NC) {
++                const int* q = reinterpret_cast<const int*>(x[(size_t) col * G32 + grp].qs);
++                bf[j][b][0] = (uint32_t) __ldg(q + t);
++                bf[j][b][1] = (uint32_t) __ldg(q + 4 + t);
++            } else {
++                bf[j][b][0] = bf[j][b][1] = 0u;
++            }
+         }
+     }
+     __syncthreads();
+-    const int orow = tid & 15, ocol = tid >> 4;
+-    float vmax = __int_as_float(0xff800000);
++    const int orow = tid & 15, ocol_base = tid >> 4;
++    float vmax[NB];
++#pragma unroll
++    for (int b = 0; b < NB; ++b) vmax[b] = __int_as_float(0xff800000);
+     for (; tile < n_tiles; tile += gridDim.x) {
+         const int nt = tile + gridDim.x;
+         uint4 nw[QPW], ns[QPW];
+@@ -657,7 +684,11 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
+                 ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * QPW + j) * 8 + g);
+             }
+         }
+-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++        float acc[NB][4];
++#pragma unroll
++        for (int b = 0; b < NB; ++b)
++#pragma unroll
++            for (int r = 0; r < 4; ++r) acc[b][r] = 0.0f;
+ #pragma unroll
+         for (int j = 0; j < QPW; ++j) {
+             const uint32_t ww[4] = {cw[j].x, cw[j].y, cw[j].z, cw[j].w};
+@@ -667,25 +698,35 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
+                 const int jj = j * 4 + k;
+                 const uint32_t a[4] = {ww[k] & 0x03030303u, (ww[k] >> 2) & 0x03030303u, (ww[k] >> 4) & 0x03030303u,
+                                        (ww[k] >> 6) & 0x03030303u};
+-                int c[4];
+-                mma_s8(c, a, bf[jj][0], bf[jj][1]);
+-                const float4 f = xf[warp * GPW + jj][t];
+                 const float2 s2 = __half22float2(*reinterpret_cast<const half2*>(&ss[k]));
+-                acc[0] += s2.x * fmaf(f.x, (float) c[0], f.z);
+-                acc[1] += s2.x * fmaf(f.y, (float) c[1], f.w);
+-                acc[2] += s2.y * fmaf(f.x, (float) c[2], f.z);
+-                acc[3] += s2.y * fmaf(f.y, (float) c[3], f.w);
++#pragma unroll
++                for (int b = 0; b < NB; ++b) {
++                    int c[4];
++                    mma_s8(c, a, bf[jj][b][0], bf[jj][b][1]);
++                    const float4 f = xf[warp * GPW + jj][4 * b + t];
++                    acc[b][0] += s2.x * fmaf(f.x, (float) c[0], f.z);
++                    acc[b][1] += s2.x * fmaf(f.y, (float) c[1], f.w);
++                    acc[b][2] += s2.y * fmaf(f.x, (float) c[2], f.z);
++                    acc[b][3] += s2.y * fmaf(f.y, (float) c[3], f.w);
++                }
+             }
+         }
+-        red[warp][g][2 * t] = acc[0];
+-        red[warp][g][2 * t + 1] = acc[1];
+-        red[warp][g + 8][2 * t] = acc[2];
+-        red[warp][g + 8][2 * t + 1] = acc[3];
++#pragma unroll
++        for (int b = 0; b < NB; ++b) {
++            red[warp][g][8 * b + 2 * t] = acc[b][0];
++            red[warp][g][8 * b + 2 * t + 1] = acc[b][1];
++            red[warp][g + 8][8 * b + 2 * t] = acc[b][2];
++            red[warp][g + 8][8 * b + 2 * t + 1] = acc[b][3];
++        }
+         __syncthreads();
+-        if (ocol < NC) {
+-            const float v = ((red[0][orow][ocol] + red[1][orow][ocol]) + red[2][orow][ocol]) + red[3][orow][ocol];
+-            y[(size_t) ocol * n_out + (size_t) tile * 16 + orow] = v;
+-            vmax = fmaxf(vmax, v);
++#pragma unroll
++        for (int b = 0; b < NB; ++b) {
++            const int ocol = 8 * b + ocol_base;
++            if (ocol < NC) {
++                const float v = ((red[0][orow][ocol] + red[1][orow][ocol]) + red[2][orow][ocol]) + red[3][orow][ocol];
++                y[(size_t) ocol * n_out + (size_t) tile * 16 + orow] = v;
++                vmax[b] = fmaxf(vmax[b], v);
++            }
+         }
+         __syncthreads();
+ #pragma unroll
+@@ -693,10 +734,15 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
+     }
+     // the block's column maxima (16 lanes per column) into the histogram
+ #pragma unroll
+-    for (int o = 8; o; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+-    if ((lane & 15) == 0 && ocol < NC && vmax > __int_as_float(0xff800000)) {
+-        const int bin = min(VHIST - 1, max(0, (int) floorf(vmax * VBIN) + VHIST / 2));
+-        atomicAdd(&vs->hist[ocol][bin], 1u);
++    for (int b = 0; b < NB; ++b) {
++        float vm = vmax[b];
++#pragma unroll
++        for (int o = 8; o; o >>= 1) vm = fmaxf(vm, __shfl_xor_sync(0xffffffffu, vm, o));
++        const int ocol = 8 * b + ocol_base;
++        if ((lane & 15) == 0 && ocol < NC && vm > __int_as_float(0xff800000)) {
++            const int bin = min(VHIST - 1, max(0, (int) floorf(vm * VBIN) + VHIST / 2));
++            atomicAdd(&vs->hist[ocol][bin], 1u);
++        }
+     }
+     // the last block: each column's threshold, the lower edge of the bin holding the 64th largest block maximum
+     // (so at or below the 64th largest logit) less VDELTA; then the histogram is cleared
+@@ -753,7 +799,7 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock*
+     constexpr int XBLK = BPR * (QK / Q8K);
+     extern __shared__ __align__(16) int2 xv[];   // the columns' q8_1 values, then the block's list
+     uint32_t* list = reinterpret_cast<uint32_t*>(xv + (size_t) ncols * XBLK * 8);
+-    __shared__ float thr[8];
++    __shared__ float thr[16];
+     __shared__ unsigned count;
+     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     pdl_wait();
+@@ -860,7 +906,15 @@ void launch_vhead_bpr(const void* proxy, const void* weights, const void* x_q8_1
+         case 5: vscore_launch<BPR, 5>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+         case 6: vscore_launch<BPR, 6>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+         case 7: vscore_launch<BPR, 7>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+-        default: vscore_launch<BPR, 8>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
++        case 8: vscore_launch<BPR, 8>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
++        case 9: vscore_launch<BPR, 9>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
++        case 10: vscore_launch<BPR, 10>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
++        case 11: vscore_launch<BPR, 11>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
++        case 12: vscore_launch<BPR, 12>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
++        case 13: vscore_launch<BPR, 13>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
++        case 14: vscore_launch<BPR, 14>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
++        case 15: vscore_launch<BPR, 15>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
++        default: vscore_launch<BPR, 16>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+     }
+     static int sms[64] = {};
+     static std::atomic<bool> ready[64];
+@@ -870,7 +924,7 @@ void launch_vhead_bpr(const void* proxy, const void* weights, const void* x_q8_1
+         if (!ready[dev].load(std::memory_order_relaxed)) {
+             cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+             opt_in_check(cudaFuncSetAttribute(q6k_vrescore_kernel<BPR>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+-                                              (int) vrescore_smem(BPR, 8)),
++                                              (int) vrescore_smem(BPR, 16)),
+                          "q6k_vhead");
+             if (sms[dev] <= 0) sms[dev] = 1;
+             ready[dev].store(true, std::memory_order_release);
+@@ -905,16 +959,6 @@ bool q6k_head_mmvq_rows_multi(const void* weights, const int32_t* rows, const vo
+                               int n_rows, int ncols, void* stream) {
+     if (!q6k_head_supported(n_in, ncols) || n_rows <= 0 || !weights || !rows || !x_q8_1 || !y || !stream)
+         return false;
+-    if (ncols > 8) {
+-        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
+-        for (int c0 = 0; c0 < ncols; c0 += 8) {
+-            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+-            if (!q6k_head_mmvq_rows_multi(weights, rows, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+-                                          y + (size_t) c0 * n_rows, n_in, n_rows, nc, stream))
+-                return false;
+-        }
+-        return true;
+-    }
+     const auto s = (cudaStream_t) stream;
+     if (n_in == 2048) launch_rows_mapped_bpr<8>(weights, rows, x_q8_1, y, n_rows, ncols, s);
+     else launch_rows_mapped_bpr<10>(weights, rows, x_q8_1, y, n_rows, ncols, s);
+@@ -931,15 +975,6 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
+         basalt::log::error("basalt", "q6k_head_mmvq: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
+         std::exit(1);
+     }
+-    if (ncols > 8) {
+-        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
+-        for (int c0 = 0; c0 < ncols; c0 += 8) {
+-            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+-            q6k_head_mmvq(weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+-                          y + (size_t) c0 * n_out, n_in, n_out, nc, stream);
+-        }
+-        return;
+-    }
+     const auto s = (cudaStream_t) stream;
+     if (n_in == 2048) launch_mmvq_bpr<8>(weights, x_q8_1, y, n_out, ncols, s);
+     else launch_mmvq_bpr<10>(weights, x_q8_1, y, n_out, ncols, s);
+@@ -1034,7 +1069,10 @@ void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream,
+     }
+ }
+ 
+-size_t q6k_vhead_scratch_bytes() { return sizeof(VScratch); }
++size_t q6k_vhead_scratch_bytes(int max_cols) {
++    const size_t cols = max_cols <= 8 ? 8u : 16u;
++    return offsetof(VScratch, hist) + cols * (size_t) VHIST * sizeof(unsigned);
++}
+ 
+ bool q6k_vhead_supported(int n_in, int n_out, int ncols) {
+     return (n_in == 2048 || n_in == 2560) && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 && ncols <= 16;
+@@ -1042,20 +1080,10 @@ bool q6k_vhead_supported(int n_in, int n_out, int ncols) {
+ 
+ void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                void* scratch, void* stream, const int* col_from) {
+-    if (!q6k_vhead_supported(n_in, n_out, ncols) || (ncols > 8 && col_from != nullptr) ||
+-        !proxy || !weights || !x_q8_1 || !y || !scratch) {
++    if (!q6k_vhead_supported(n_in, n_out, ncols) || !proxy || !weights || !x_q8_1 || !y || !scratch) {
+         basalt::log::error("basalt", "q6k_vhead: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
+         std::exit(1);
+     }
+-    if (ncols > 8) {
+-        const size_t x_col_bytes = (size_t) (n_in / Q8K) * sizeof(Q81Block);
+-        for (int c0 = 0; c0 < ncols; c0 += 8) {
+-            const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+-            q6k_vhead(proxy, weights, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+-                      y + (size_t) c0 * n_out, n_in, n_out, nc, scratch, stream, nullptr);
+-        }
+-        return;
+-    }
+     const auto s = (cudaStream_t) stream;
+     VScratch* vs = (VScratch*) scratch;
+     if (n_in == 2048) launch_vhead_bpr<8>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+diff --git a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
+index b752310e2..720de3200 100644
+--- a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
++++ b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
+@@ -1,5 +1,5 @@
+ // tests/models/qwen4exp/kernels/q6k_head_parity.cpp - q6k_head_mmvq against native_mmvq (Q6_K, the exact layout), bitwise, on random
+-// Q6_K rows and quantized random columns, 1..8 columns; then a microbench of both at the head's shape.  Last, the draft
++// Q6_K rows and quantized random columns, 1..16 columns; then a microbench of both at the head's shape.  Last, the draft
+ // head read through a row map (rows of the whole head) against the same rows gathered into a copy, bitwise: the 2-bit
+ // copy, the two-stage argmax, the one-column head, and the copy's 2..8-column head against the row map one column at a
+ // time.
+@@ -30,7 +30,7 @@ void ck(cudaError_t e, const char* w) {
+ }  // namespace
+ 
+ int run_width(int n_in, int rows, int iters) {
+-    const int MT = 8, blk = 210, bpr = n_in / 256;
++    const int MT = 16, blk = 210, bpr = n_in / 256;
+     std::printf("=== q6k_head_parity n_in=%d (bpr=%d) rows=%d ===\n", n_in, bpr, rows);
+     const size_t wbytes = (size_t) rows * bpr * blk;
+     std::mt19937 rng(5);
+@@ -457,7 +457,7 @@ int run_width(int n_in, int rows, int iters) {
+             ck(cudaMemcpy(b.data(), yb, (size_t) nsub * 4, cudaMemcpyDeviceToHost), "yb");
+             one_bad += std::memcmp(a.data(), b.data(), (size_t) nsub * 4) != 0;
+             // 2..8 columns: the copy's head over T columns against the row map one column at a time
+-            const int T = 2 + tr % 7;
++            const int T = 2 + tr % 15;
+             k::native_mmvq(14, wg, xqm, ya, n_in, nsub, T, s);
+             for (int t = 0; t < T; ++t)
+                 k::native_q6_k_mmvq_rows(w, d_map, (const char*) xqm + (size_t) t * k::native_q8_1_bytes(n_in, 1),
+@@ -492,12 +492,12 @@ int run_width(int n_in, int rows, int iters) {
+         }
+         const double gb = (double) nsub * rb / 1e3;
+         std::printf("draft head by row map, %d of %d rows: 2-bit copy %s, two-stage argmax %d of 24 differ, one column %d of 24 "
+-                    "differ, 2..8 columns %d of 24 differ | one column: copy %.1f us (%.0f GB/s), row map shuffled %.1f us "
++                    "differ, 2..16 columns %d of 24 differ | one column: copy %.1f us (%.0f GB/s), row map shuffled %.1f us "
+                     "(%.0f GB/s), row map in draft vocabulary order (%d + %d ascending) %.1f us (%.0f GB/s)\n",
+                     nsub, rows, pack_eq ? "bitwise" : "DIFFERS", top_bad, one_bad, multi_bad, t_v[0], gb / t_v[0], t_v[1],
+                     gb / t_v[1], nb2, nsub - nb2, t_v[2], gb / t_v[2]);
+         if (!pack_eq || top_bad || one_bad || multi_bad) fail = 1;
+-        // q6k_head_mmvq_rows_multi (DFlash2 Listed mode for Q6_K heads, with -1 sentinels, ncols 1..8)
++        // q6k_head_mmvq_rows_multi (DFlash2 Listed mode for Q6_K heads, with -1 sentinels, ncols 1..16)
+         {
+             const int nsub_m = std::min(rows, 4096);
+             std::vector<int32_t> hmap_m((size_t) nsub_m);
+diff --git a/tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp b/tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp
+index 7ba249cb5..d47464d26 100644
+--- a/tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp
++++ b/tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp
+@@ -1,5 +1,5 @@
+ // tests/models/qwen4exp/kernels/q6k_vhead_parity.cpp - the two-stage verify head (q6k_vhead) against q6k_head_mmvq and a CPU reference,
+-// on random Q6_K rows scaled to a head's logit spread and quantized random columns, 1..8 columns:
++// on random Q6_K rows scaled to a head's logit spread and quantized random columns, 1..16 columns:
+ //   - the copy: a CPU fit of the dequantized rows gives the same levels and scales (a few boundary levels may differ
+ //     under fast math);
+ //   - the rows near each column's top are exact (the bits of q6k_head_mmvq), every other row is the CPU score of the
+@@ -109,7 +109,7 @@ struct Copy {
+ static int run_width(int kNin, int rows, int iters, const std::string& only) {
+     const int kBpr = kNin / 256, kG32 = kBpr * 8, kVq = kBpr * 2;
+     std::printf("=== q6k_vhead_parity n_in=%d (bpr=%d, vq=%d) rows=%d ===\n", kNin, kBpr, kVq, rows);
+-    const int MT = 8;
++    const int MT = 16;
+     const size_t wbytes = (size_t) rows * kBpr * kBlk;
+     std::mt19937 rng(11);
+     std::vector<uint8_t> hw(wbytes);
+@@ -280,7 +280,7 @@ static int run_width(int kNin, int rows, int iters, const std::string& only) {
+             }
+             exact_rows[nc] = (double) n_exact / nc;
+             long skip_bad = 0;   // the discarded-columns contract, at two widths
+-            if (nc == 4 || nc == 8) {
++            if (nc == 4 || nc == 8 || nc == 12 || nc == 16) {
+                 const int kk = nc / 2, all = nc;
+                 ck(cudaMemcpy(d_cf, &kk, sizeof(int), cudaMemcpyHostToDevice), "col_from k");
+                 k::q6k_vhead(proxy, w, xq, y1, kNin, rows, nc, scratch, s, d_cf);
+@@ -330,10 +330,10 @@ static int run_width(int kNin, int rows, int iters, const std::string& only) {
+             if (bad) fail = 1;
+         }
+     };
+-    const float spread[MT] = {1, 1, 1, 1, 1, 1, 1, 1};
++    const float spread[MT] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+     // flat columns first and among the others: alone, one of them lists more rows than a list of every column's
+     // usual near-top rows holds
+-    const float flat[MT] = {0.02f, 1, 0.1f, 1, 0.3f, 1, 0.02f, 1};
++    const float flat[MT] = {0.02f, 1, 0.1f, 1, 0.3f, 1, 0.02f, 1, 0.05f, 1, 0.02f, 1, 0.2f, 1, 0.02f, 1};
+     if (only.empty() || only == "spread") run_set("spread", spread);
+     if (only.empty() || only == "flat") run_set("flat", flat);
+     cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1);
+-- 
+2.39.5
+
