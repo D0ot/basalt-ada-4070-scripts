@@ -1,0 +1,82 @@
+From e4a35da927d46ed1863d76f35d73da475d0440aa Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 19:47:33 +0000
+Subject: [PATCH] fix(qwen4exp): skip mid_chain_parity with 77 on <sm_90 and
+ guard split-shard up_exps
+
+- Expose mid_chain_available() and exit mid_chain_parity with code 77 when
+  mid_chain is unavailable (e.g., on Ada sm_89 where hc_fused_supported()
+  is true while TMA-based mid_chain remains sm_90+ only), matching CTest
+  SKIP_RETURN_CODE 77 and test-iter20.sh run_gate_skip77.
+- Require ffn_up_exps.weight to be present with matching quant type when
+  scanning split-shard GGUF files in dec_moe_parity.
+---
+ include/basalt/models/qwen4exp/kernels/mid_chain.hpp | 2 ++
+ src/models/qwen4exp/kernels/mid_chain.cu             | 5 +++++
+ tests/models/qwen4exp/kernels/dec_moe_parity.cpp     | 3 ++-
+ tests/models/qwen4exp/kernels/mid_chain_parity.cpp   | 5 ++++-
+ 4 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/mid_chain.hpp b/include/basalt/models/qwen4exp/kernels/mid_chain.hpp
+index ad3c3bd..eec4e5f 100644
+--- a/include/basalt/models/qwen4exp/kernels/mid_chain.hpp
++++ b/include/basalt/models/qwen4exp/kernels/mid_chain.hpp
+@@ -33,6 +33,8 @@ constexpr int kMidStampCtas = 170, kMidStampPts = 24;
+ 
+ /// Allocate the kernel's scratch on the current device (outside a stream capture, once).
+ void mid_chain_init();
++/// True when the current device supports the persistent sm_90+ TMA mid_chain kernel.
++bool mid_chain_available();
+ /// The current device and these arguments run the kernel (device, row count, projection types, alignment).
+ bool mid_chain_supported(const MidChainArgs& a);
+ // the pair ring's slot count for a type triple (always even)
+diff --git a/src/models/qwen4exp/kernels/mid_chain.cu b/src/models/qwen4exp/kernels/mid_chain.cu
+index 9f6abc9..a9e7a6b 100644
+--- a/src/models/qwen4exp/kernels/mid_chain.cu
++++ b/src/models/qwen4exp/kernels/mid_chain.cu
+@@ -612,6 +612,11 @@ void mid_chain_init() {
+     }
+ }
+ 
++bool mid_chain_available() {
++    mid_chain_init();
++    return mid_dev().ok;
++}
++
+ int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(type_q, type_z, type_o, 4).ns; }
+ 
+ bool mid_chain_supported(const MidChainArgs& a) {
+diff --git a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+index e687e16..f89b4a4 100644
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -636,8 +636,9 @@ int main(int argc, char** argv) {
+     for (int l = 0; !synth && l < 64; ++l) {
+         const basalt::GgufFile& gguf = *gguf_p;
+         const auto* g = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
++        const auto* u = gguf.find("blk." + std::to_string(l) + ".ffn_up_exps.weight");
+         const auto* d = gguf.find("blk." + std::to_string(l) + ".ffn_down_exps.weight");
+-        if (!g || !d) continue;
++        if (!g || !u || !d || u->type != g->type) continue;
+         if (g->shape.size() == 3) {
+             H = (int64_t) g->shape[0];
+             FF = (int64_t) g->shape[1];
+diff --git a/tests/models/qwen4exp/kernels/mid_chain_parity.cpp b/tests/models/qwen4exp/kernels/mid_chain_parity.cpp
+index 67e6b6f..2bd547a 100644
+--- a/tests/models/qwen4exp/kernels/mid_chain_parity.cpp
++++ b/tests/models/qwen4exp/kernels/mid_chain_parity.cpp
+@@ -132,7 +132,10 @@ int main(int argc, char** argv) {
+         if (std::strcmp(argv[i], "--hold") == 0) hold_ms = std::atoi(argv[i + 1]);
+     K::hc_fused_init();
+     K::mid_chain_init();
+-    if (!K::hc_fused_supported()) { std::printf("mid_chain_parity: no fused hc read on this device\n"); return 77; }
++    if (!K::hc_fused_supported() || !K::mid_chain_available()) {
++        std::printf("mid_chain_parity: mid_chain not available on this device (sm_90+ TMA required); skipped\n");
++        return 77;
++    }
+     std::mt19937 rng(17);
+     std::normal_distribution<float> nd(0.f, 1.f);
+     Bufs b{};
+-- 
+2.39.5
+
