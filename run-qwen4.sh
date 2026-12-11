@@ -78,7 +78,7 @@ Environment variables:
   BASALT_HC_FUSED=0|1           Toggle persistent `hc_fused_a3b` (auto: on for sm_90+ or >=96-SM sm_89; 46-SM 4070 defaults to `hc8_gr` inline-q8)
   BASALT_HC_FFN=0|1             Toggle Half-1 FFN `hc_fused_a3b` IEEE `q8_1` (`1` = default on with 40-layer `dec_moe_glue`)
   BASALT_ASYNC_LOAN_RETURN=0|1  Toggle async TTFT loan return (`1` = default async, `0` = sync refill before decode)
-  BASALT_QSA_PREFILL_FP32=MODE  FP32 QSA prefill scorer threshold (`auto`=256K/4096 blocks default, `1`=always 3xTF32, `0`=always BF16)
+  BASALT_QSA_PREFILL_FP32=MODE  FP32 QSA prefill scorer threshold (`auto`=256K/4096 blocks default, `1`=always 3xTF32, `0`=always BF16, `<blocks>`=custom)
   LOG_FILE=/path/to.log         Tee stdout/stderr to a log file
 
 Examples:
@@ -413,25 +413,53 @@ if [[ -n "$CUDA_LIBDIR" ]]; then
 fi
 
 TMP_CFG=""
-LOG_FIFO=""
 CHILD_PID=""
 TEE_PID=""
 STOPPING=0
+CLEANED_UP=0
 
 cleanup() {
+  local rc=$?
+  set +e
+  if [[ "$CLEANED_UP" -eq 1 ]]; then
+    exit "$rc"
+  fi
+  CLEANED_UP=1
   if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
     kill -TERM "$CHILD_PID" 2>/dev/null || true
     wait "$CHILD_PID" 2>/dev/null || true
   fi
+  if [[ -n "$TMP_CFG" && -f "$TMP_CFG" ]]; then
+    rm -f "$TMP_CFG"
+  fi
   if [[ -n "$TEE_PID" ]]; then
+    exec >&- 2>&-
+    local i=0 stat_line="" st=""
+    while [[ "$i" -lt 40 ]] && kill -0 "$TEE_PID" 2>/dev/null; do
+      if [[ -r "/proc/$TEE_PID/stat" ]]; then
+        IFS= read -r stat_line < "/proc/$TEE_PID/stat" || stat_line=""
+        st="${stat_line##*) }"
+        st="${st%% *}"
+        [[ "$st" == "Z" ]] && break
+      else
+        break
+      fi
+      sleep 0.05
+      i=$((i + 1))
+    done
+    if [[ "$st" != "Z" ]] && kill -0 "$TEE_PID" 2>/dev/null; then
+      kill -TERM "$TEE_PID" 2>/dev/null || true
+    fi
     wait "$TEE_PID" 2>/dev/null || true
   fi
-  [[ -n "$LOG_FIFO" ]] && rm -f "$LOG_FIFO"
-  [[ -n "$TMP_CFG" && -f "$TMP_CFG" ]] && rm -f "$TMP_CFG"
+  exit "$rc"
 }
 
 on_signal() {
   local sig="$1"
+  local code=143
+  [[ "$sig" == "INT" ]] && code=130
+  [[ "$sig" == "HUP" ]] && code=129
   if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
     if [[ "$STOPPING" -eq 0 ]]; then
       STOPPING=1
@@ -441,10 +469,17 @@ on_signal() {
     elif [[ "$sig" == "INT" ]]; then
       kill -KILL "$CHILD_PID" 2>/dev/null || true
     fi
-  else
-    exit 130
+  elif [[ "$STOPPING" -eq 0 ]]; then
+    exit "$code"
   fi
 }
+
+if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" || -n "${LOG_FILE:-}" ]]; then
+  trap cleanup EXIT
+  trap 'on_signal INT' INT
+  trap 'on_signal TERM' TERM
+  trap 'on_signal HUP' HUP
+fi
 
 if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
   if [[ -n "${BASALT_MODEL:-}" && ! -f "$BASALT_MODEL" ]]; then
@@ -456,9 +491,6 @@ if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
     exit 1
   fi
   TMP_CFG="$(mktemp /tmp/basalt-config-XXXXXX.json)"
-  trap cleanup EXIT
-  trap 'on_signal INT' INT
-  trap 'on_signal TERM' TERM HUP
   "$PY" - "$CFG" "$TMP_CFG" "${BASALT_MODEL:-}" "${BASALT_PLE_MODEL:-}" <<'PYEOF'
 import json, os, pathlib, sys
 src, dst, model, ple_model = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
@@ -492,32 +524,21 @@ if [[ -z "$TMP_CFG" && -z "${LOG_FILE:-}" ]]; then
   exec "$BIN" serve --config "$CFG" "${EXTRA_ARGS[@]}" "$@"
 fi
 
-trap cleanup EXIT
-trap 'on_signal INT' INT
-trap 'on_signal TERM' TERM HUP
-
 if [[ -n "${LOG_FILE:-}" ]]; then
   mkdir -p "$(dirname "$LOG_FILE")"
-  LOG_FIFO="$(mktemp -u /tmp/basalt-log-XXXXXX.fifo)"
-  mkfifo "$LOG_FIFO"
-  tee -a "$LOG_FILE" < "$LOG_FIFO" &
+  exec > >(tee -i -a "$LOG_FILE") 2>&1
   TEE_PID=$!
-  "$BIN" serve --config "$CFG" "${EXTRA_ARGS[@]}" "$@" > "$LOG_FIFO" 2>&1 &
-  CHILD_PID=$!
-else
-  "$BIN" serve --config "$CFG" "${EXTRA_ARGS[@]}" "$@" &
-  CHILD_PID=$!
 fi
 
-CHILD_RC=0
-while kill -0 "$CHILD_PID" 2>/dev/null; do
+"$BIN" serve --config "$CFG" "${EXTRA_ARGS[@]}" "$@" &
+CHILD_PID=$!
+
+while true; do
   CHILD_RC=0
   wait "$CHILD_PID" || CHILD_RC=$?
+  if ! kill -0 "$CHILD_PID" 2>/dev/null; then
+    break
+  fi
 done
-wait "$CHILD_PID" 2>/dev/null || true
-if [[ -n "$TEE_PID" ]]; then
-  wait "$TEE_PID" 2>/dev/null || true
-  TEE_PID=""
-fi
 CHILD_PID=""
 exit "$CHILD_RC"

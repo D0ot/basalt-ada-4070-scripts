@@ -657,14 +657,60 @@ with tempfile.TemporaryDirectory() as td:
         pass
     log_txt = log_file.read_text(encoding="utf-8")
     assert "[mock-basalt] graceful SIGTERM shutdown" in log_txt, f"Missing graceful shutdown line in {log_txt!r}"
-print("OK: run-qwen4.sh forwards non-group SIGTERM cleanly, flushes LOG_FILE, reaps child, and removes TMP_CFG.")
+
+    # Sub-test B: pure LOG_FILE mode (no BASALT_MODEL / TMP_CFG="") must exit 0 and flush all trailing output
+    pure_log = td_p / "pure_log.log"
+    mock_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stdout.write('pure-log-line\\n' * 2000)\n"
+        "sys.stdout.flush()\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(0o755)
+    env_pure = dict(os.environ, LOG_FILE=str(pure_log))
+    env_pure.pop("BASALT_MODEL", None)
+    env_pure.pop("BASALT_PLE_MODEL", None)
+    res_pure = subprocess.run(
+        [str(root / "run-qwen4.sh"), "--build", str(mock_bdir), "iq4"],
+        env=env_pure,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10.0,
+    )
+    assert res_pure.returncode == 0, f"Pure LOG_FILE clean exit returned rc={res_pure.returncode} (stderr={res_pure.stderr!r})"
+    assert pure_log.read_text(encoding="utf-8").count("pure-log-line\n") == 2000, "LOG_FILE truncated trailing lines before exit"
+
+    # Sub-test C: instant non-zero child failure (exit 42) must never be swallowed by SIGCHLD / cleanup races
+    mock_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stderr.write('instant fatal error\\n')\n"
+        "sys.exit(42)\n",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(0o755)
+    for trial in range(8):
+        env_fail = dict(env_pure) if (trial % 2 == 0) else dict(os.environ, BASALT_MODEL=str(fake_model), LOG_FILE=str(pure_log))
+        res_fail = subprocess.run(
+            [str(root / "run-qwen4.sh"), "--build", str(mock_bdir), "iq4"],
+            env=env_fail,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10.0,
+        )
+        assert res_fail.returncode == 42, f"Trial {trial}: expected rc=42 on instant child failure, got {res_fail.returncode}"
+print("OK: run-qwen4.sh forwards non-group SIGTERM, preserves pure-LOG_FILE & fast-fail exit codes, flushes tee, and removes TMP_CFG.")
 PYEOF
 
 if command -v g++ >/dev/null 2>&1; then
   run_gate "offline g++ C++20 host unit suite (dual_dflash2_plan_test + v20_fix1_host_test)" bash -c '
     set -euo pipefail
     tb="$(mktemp -d)"
-    trap "rm -rf "$tb"" EXIT
+    trap "rm -rf -- \"\$tb\"" EXIT
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$1/include" -I"$1/src"       "$1/tests/models/qwen4exp/dual_dflash2_plan_test.cpp" "$1/src/spec/draft_policy.cpp" -o "$tb/dual_dflash2_plan_test"
     "$tb/dual_dflash2_plan_test"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$1/include" -I"$1/src"       "$1/tests/models/qwen4exp/v20_fix1_host_test.cpp" "$1/src/spec/draft_policy.cpp" -o "$tb/v20_fix1_host_test"
