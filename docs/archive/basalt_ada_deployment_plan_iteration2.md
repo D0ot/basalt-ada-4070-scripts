@@ -1,6 +1,6 @@
 # Basalt-Ada 深度调优、同口径对标与高精度升级操作方案（Iteration 2 · 面向 `agy` Agent）
 
-本文档承接第一阶段实施报告（`basalt_ada_implementation_report.md`），指导本地 `agy` Agent 在已编译就绪的 `/home/doot/repo/basalt-ada/Basalt-Ada` 基础上完成 **解码性能极限挖掘（对标 Strata 10K 上下文 170 tok/s）**、**视觉投影器原地挂载**、**阶段二高精度权重（`UD-Q5_K_XL` / `UD-Q6_K_XL`）打包验证** 以及 **多档生产配置落盘**。
+本文档承接第一阶段实施报告（[docs/archive/basalt_ada_implementation_report.md](./basalt_ada_implementation_report.md)），指导本地 `agy` Agent 在已编译就绪的 `/home/doot/repo/basalt-ada/Basalt-Ada` 基础上完成 **解码性能极限挖掘（对标 Strata 10K 上下文 170 tok/s）**、**视觉投影器原地挂载**、**阶段二高精度权重（`UD-Q5_K_XL` / `UD-Q6_K_XL`）打包验证** 以及 **多档生产配置落盘**。
 
 ## 1. Iteration 1 实测复盘与性能矛盾根因定性
 

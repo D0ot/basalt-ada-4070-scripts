@@ -1,6 +1,6 @@
 # Basalt-Ada Iteration 15 (`iter/v15`) 实施与确定性验收报告（原生未旋转 `NVFP4` KV Cache + `FP8 E4M3` QSA 稀疏索引器 · Run 1 初测与 Run 2 修复收口）
 
-- **方案文档与结果账本**：[basalt_ada_deployment_plan_iteration15.md](./basalt_ada_deployment_plan_iteration15.md)、[basalt_ada_test_results_iteration15.md](./basalt_ada_test_results_iteration15.md)
+- **方案文档与结果账本**：[basalt_ada_deployment_plan_iteration15.md](./basalt_ada_deployment_plan_iteration15.md)、`docs/basalt_ada_test_results_iteration15.md`（由 `tests/test-iter15.sh` 本地生成）
 - **硬件与系统基线**：`NVIDIA GeForce RTX 4070 12 GB`（`sm_89`, 46 SMs, Driver `620.85.02`, `11,901 MHz` cap, `200.00 W`, 空闲显存 `11,922 MiB`）+ `AMD Ryzen 9 9950X` + `64 GB DDR5-6000` + `Samsung 990 Pro NVMe`（`Linux 7.3.7-arch1-1 x86_64`, `ulimit -l = 8192`）
 - **生产无损不变量**：`relaxed-drafting = 0.0`（100% 严格无损），`"vision": "off"`，`<= 512K` 原生 1M RoPE（零 YaRN），全线 `"ple-io": "direct"` + `"ple-row-cache": 4194304` + 独立共享 `Qwen4-35B-A3B-ngram-Q8_0.gguf`，`Seed = 42`
 - **验收轮次**：
@@ -13,7 +13,7 @@
 
 在原版 `iter/v15` 上执行 Run 1 完整验收后，全部 `52/52` 正确性/Parity 门禁与解码/长上下文精度均达标，但实测暴露出一个重大性能缺陷：`--kv nvfp4` 预填充吞吐全线暴跌 **`-25% ~ -26%`**（`pp16384` `5,163 → 3,832 tok/s`，`64K/192K` 甚至慢于 `k8v4` `-12%`）。
 
-根因定位至 [qsa_prompt_attn.cu](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/qsa_prompt_attn.cu) 中 `prompt_attn_warp_kernel<2, G>`（`WMODE=2`）缺少 `cp.async` 双缓冲预取流水线。修复为 **原始 `144 B` `row_nvfp4_256` 双缓冲 `cp.async` + 寄存器原位 0-ULP `FP16` 解码 + `G=8` 共享内存压降至 `45.5 KiB`（`sm_89` 2 blocks/SM 双倍占用率）** 后，Run 2 实测结果实现全面反超：
+根因定位至 `qsa_prompt_attn.cu` 中 `prompt_attn_warp_kernel<2, G>`（`WMODE=2`）缺少 `cp.async` 双缓冲预取流水线。修复为 **原始 `144 B` `row_nvfp4_256` 双缓冲 `cp.async` + 寄存器原位 0-ULP `FP16` 解码 + `G=8` 共享内存压降至 `45.5 KiB`（`sm_89` 2 blocks/SM 双倍占用率）** 后，Run 2 实测结果实现全面反超：
 
 | 关键指标（`--kv nvfp4 --qsa-idx fp8`） | Run 1（修复前） | Run 2（修复后） | Run 2 vs Run 1 | Run 2 vs 同档基线（`int8` / `k8v4`） |
 | :--- | ---: | ---: | :---: | :--- |
@@ -140,7 +140,7 @@
 
 ## 2. 修复方案明细（Run 1 → Run 2）
 
-### 2.1 核心引擎修复（`patch/0019` · `Basalt-Ada@cfeb28e5304c`）：[qsa_prompt_attn.cu](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/qsa_prompt_attn.cu)（`+190 / -39` 行）
+### 2.1 核心引擎修复（`patch/0019` · `Basalt-Ada@cfeb28e5304c`）：`qsa_prompt_attn.cu`（`+190 / -39` 行）
 
 紧扣方案文档 2.1 节的设计思路（利用 `row_nvfp4_256` `alignas(16)` `144 B` 紧凑布局 + `sm_89` 硬件 `FP8 E4M3` 转换 + `0-ULP` 无分支 `half2` 解码 + `m16n8k16` FP16 Tensor Core），重写 `prompt_attn_warp_kernel<2, G>`（`WMODE = 2`, `NVFP4`）为全异步流水线内核：
 
@@ -154,7 +154,7 @@
    - **P·V 路径**：对打包 `128 B` V 行直接执行 4 次 `ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16`（覆盖全部 256 维），每个 lane 的 `r0/r1` 天然对齐 4 个 nibble 槽（`shift = 0, 4, 8, 12`），同一线程 `gid` 下 4 个 nibble 共享单一微块索引 `g = 2*ch + (gid >> 2)`，经 `nvfp4_decode_v_nibble` 与 `s01/s89` 解码后直接执行 `mma16816`，最后按 4 连续维 `float4` 向量化写入 `S.merge`。
    - **精度验证**：`qsa_prompt_attn_parity` 输出误差与原版 FP16 SMEM 版本**逐位一致**（`ctx=8192`: `0.00333 / 0.00485`；`ctx=1500`: `0.00354 / 0.00565`；`batch-independent: yes`）。
 
-### 2.2 外层验收脚本修复：[test-iter15.sh](file:///home/doot/repo/basalt-ada/tests/test-iter15.sh)
+### 2.2 外层验收脚本修复：[test-iter15.sh](../tests/test-iter15.sh)
 
 - 修正第 11、173、486、549、648 行的 `patch/0017` / `17-Patch` 笔误为 `patch/0018` 与 `19-Patch`（同步将 Stage 0 补丁门禁升级为校验 `0001..0019` 共 19 枚纯文本补丁）。
 - 修正第 1218 行结束提示 `Iteration 14 verification complete.` 为 `Iteration 15 verification complete.`。
@@ -164,7 +164,7 @@
 ## 3. Run 2 终版完整验收记录（`Basalt-Ada@cfeb28e5304c` · `Scripts@iter/v15`）
 
 - **Timestamp**：`2026-12-08T19:25:22+08:00` · **Duration**：`23m41s` · **Exit Code**：`0`
-- **Workdir**：`/tmp/basalt-iter15-results-20261208-192522` · **Generated Ledger**：[basalt_ada_test_results_iteration15.md](./basalt_ada_test_results_iteration15.md)
+- **Workdir**：`/tmp/basalt-iter15-results-20261208-192522` · **Generated Ledger**：`docs/basalt_ada_test_results_iteration15.md`
 
 ### 3.1 Run 2 Stage 0 & Stage 1 门禁结果（`52/52` PASS）
 
@@ -249,4 +249,4 @@
 
 1. **正确性与精度**：Run 1 与 Run 2 全部 **`52/52` Stage 0/1 门禁 PASS**，Run 2 Stage 3 **`16/16` Rare ID PASS**，Stage 4 `gsq-512k`（`nvfp4+fp8`）两轮在 64K/192K 均实现 **`3/3` 针 100% 召回**；修改后的 `prompt_attn_warp_kernel<2, G>` 与修复前 FP16 解包路径误差**逐位一致**（0-ULP）。
 2. **显存与预填充/解码全面胜出**：在 512K 上下文节省 **`1.6 GiB` 常驻 KV 显存**（192K 实测多保住 **`+596 ~ +601` 个热专家槽**）的同时，修复后的 `NVFP4 + FP8` 预填充较 Run 1 暴涨 **`+38% ~ +41%`**，在三档主干 `pp2048`/`pp16384`/`12.8K` 上均反超 `int8`（`+3.1% ~ +3.5%`），在 `64K`/`192K` 长上下文上较 `k8v4` 预填充领先 **`+22.4% ~ +24.7%`**（192K TTFT 省 `7.0 s`、较 Run 1 省 `12.1 s`）、192K 解码领先 **`+47.3%`**（`348.9` vs `236.8 tok/s`）。
-3. **双仓收口与补丁栈对齐**：内层引擎修复已提交为 `Basalt-Ada@cfeb28e5304c`（`iter/v15`）并归档至 [0019-perf-qsa-pipeline-NVFP4-prompt_attn_warp_kernel-with.patch](file:///home/doot/repo/basalt-ada/patch/0019-perf-qsa-pipeline-NVFP4-prompt_attn_warp_kernel-with.patch)；外层仓库同步更新 [test-iter15.sh](file:///home/doot/repo/basalt-ada/tests/test-iter15.sh)（19 枚补丁栈审计）与本报告并推送至双仓 `origin/iter/v15`。
+3. **双仓收口与补丁栈对齐**：内层引擎修复已提交为 `Basalt-Ada@cfeb28e5304c`（`iter/v15`）并归档至 [0019-perf-qsa-pipeline-NVFP4-prompt_attn_warp_kernel-with.patch](../patch/0019-perf-qsa-pipeline-NVFP4-prompt_attn_warp_kernel-with.patch)；外层仓库同步更新 [test-iter15.sh](../tests/test-iter15.sh)（19 枚补丁栈审计）与本报告并推送至双仓 `origin/iter/v15`。

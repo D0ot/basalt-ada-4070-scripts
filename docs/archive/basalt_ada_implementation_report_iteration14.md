@@ -4,7 +4,7 @@
 - **双仓版本对齐**：
   - 内层引擎 `D0ot/Basalt-Ada`：`iter/v14@2afc12bc0702`（在 `kurryn/main@620095845f86` 之上共 **17 笔正交主题提交** `patch/0001..0017-*.patch`，`git am` 0-byte source tree diff）
   - 外层脚本与配置 `D0ot/basalt-ada-4070-scripts`：`iter/v14`（9 套生产配置、`run-qwen4.sh`、`build-basalt.sh`、`tests/test-iter14.sh` 与 17 补丁栈完全对齐）
-- **配套文档与结果账本**：[basalt_ada_deployment_plan_iteration14.md](./basalt_ada_deployment_plan_iteration14.md)、[basalt_ada_test_results_iteration14.md](./basalt_ada_test_results_iteration14.md)
+- **配套文档与结果账本**：[basalt_ada_deployment_plan_iteration14.md](./basalt_ada_deployment_plan_iteration14.md)、`docs/basalt_ada_test_results_iteration14.md`（由 `tests/test-iter14.sh` 本地生成，`.gitignore` 默认忽略中间迭代结果）
 - **硬件与系统基线**：`NVIDIA GeForce RTX 4070 12 GB`（`sm_89`, 46 SMs, Driver `620.85.02`, `11,901 MHz` cap, `200.00 W`, 空闲显存 `11,921 MiB`）+ `AMD Ryzen 9 9950X` + `64 GB DDR5-6000` + `Samsung 990 Pro NVMe`（`Linux 7.3.7-arch1-1 x86_64`, `ulimit -l = 8192`）
 - **生产无损不变量**：`relaxed-drafting = 0.0`（100% 严格无损），`"vision": "off"`，`<= 512K` 原生 1M RoPE（零 YaRN），`Seed = 42`
 
@@ -40,10 +40,10 @@
 
 | # | 位置 | 发现问题（实机复现） | 修复方案与验证 |
 | :---: | :--- | :--- | :--- |
-| 1 | [qfn_run.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/load/qfn_run.cpp#L177-L191) | 用 `GgufModel({ple_src})` 预检 `--ple-model`，导致所有携带 `split.no=1, split.count=2` 的独立 shard-2 Engram GGUF（如 `Qwen4-35B-A3B-ngram-Q8_0.gguf`）直接报错 `is shard 1 of 2, but it was opened as a whole model` 无法启动。 | 改用单文件 `GgufFile(ple_src)` 打开（与 `PleTable::open` 一致），同时兼容虚拟 `.basalt` 视图与独立 shard-2 `.gguf`。已通过全部 9 套配置 + 3 档新包实机验证。 |
-| 2 | [ple_io.hpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/load/ple_io.hpp#L22-L47) | 当 `--ple-model` 通过**软链接**或**含 `..` 相对路径**指向 `--model` 自身时，`qfn_run.cpp:79` 因 `same_ple_model_path()` 为真跳过了虚拟视图注册，但 `ple_model_source()` 仍返回未注册别名路径，导致 `gguf_virtual_registry()` 未命中并报 `not a GGUF file (bad magic)`。 | 在 `ple_model_source(o)` 中当 `o.ple_model.empty() || same_ple_model_path(o.ple_model, o.model)` 时规范化返回 `o.model`。已补单测到 [ple_io_test.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/tests/models/qwen4exp/load/ple_io_test.cpp) 并实机验证 symlink + `..` 路径全通过。 |
-| 3 | [serve/config.py](file:///home/doot/repo/basalt-ada/Basalt-Ada/serve/config.py#L72-L99) & [convert.py](file:///home/doot/repo/basalt-ada/Basalt-Ada/tools/convert/convert.py) | (a) JSON 配置中若 `"ple-model"` 使用相对路径，不会相对配置文件目录展开；(b) `convert.py` 缺少 `--no-ple` 选项，无法从 shard-1 GGUF 干净生成不含内嵌 PLE 的 `.basalt` 主干。 | (a) 在 `engine_words` 中新增 `ENGINE_CONFIG_PATHS = {"ple-model"}` 相对路径解析；(b) 为 `convert.py` / `model_sections.py` / `verify_pack.py` 新增原生 `--no-ple` 支持（记录 `meta.ple.embedded=false`，`verify_pack` 自动识别校验），并在 `test_convert.py` 新增单测（99/99 Python 单测 PASS）。 |
-| 4 | [run-qwen4.sh](file:///home/doot/repo/basalt-ada/run-qwen4.sh#L69) & [tests/test-iter14.sh](file:///home/doot/repo/basalt-ada/tests/test-iter14.sh) | `run-qwen4.sh:69` 帮助示例将环境变量写在命令后；`test-iter14.sh` 残存 `build-v13` / `BASELINE_VER=v12` 旧默认值且跑 `v13` 基线缺 `BASALT_PLE_MODEL=self`，且未适配无内嵌 PLE 的纯净主干包。 | 全部修正：更新 9 套 `configs/qwen4-*.json`、修复 `run-qwen4.sh` 示例，并在 `test-iter14.sh` 新增 `PLE_Q8_GGUF` 与 `pack_has_ple()` 自动判定。 |
+| 1 | `qfn_run.cpp` (`L177-L191`) | 用 `GgufModel({ple_src})` 预检 `--ple-model`，导致所有携带 `split.no=1, split.count=2` 的独立 shard-2 Engram GGUF（如 `Qwen4-35B-A3B-ngram-Q8_0.gguf`）直接报错 `is shard 1 of 2, but it was opened as a whole model` 无法启动。 | 改用单文件 `GgufFile(ple_src)` 打开（与 `PleTable::open` 一致），同时兼容虚拟 `.basalt` 视图与独立 shard-2 `.gguf`。已通过全部 9 套配置 + 3 档新包实机验证。 |
+| 2 | `ple_io.hpp` (`L22-L47`) | 当 `--ple-model` 通过**软链接**或**含 `..` 相对路径**指向 `--model` 自身时，`qfn_run.cpp:79` 因 `same_ple_model_path()` 为真跳过了虚拟视图注册，但 `ple_model_source()` 仍返回未注册别名路径，导致 `gguf_virtual_registry()` 未命中并报 `not a GGUF file (bad magic)`。 | 在 `ple_model_source(o)` 中当 `o.ple_model.empty() || same_ple_model_path(o.ple_model, o.model)` 时规范化返回 `o.model`。已补单测到 `ple_io_test.cpp` 并实机验证 symlink + `..` 路径全通过。 |
+| 3 | `serve/config.py` (`L72-L99`) & `convert.py` | (a) JSON 配置中若 `"ple-model"` 使用相对路径，不会相对配置文件目录展开；(b) `convert.py` 缺少 `--no-ple` 选项，无法从 shard-1 GGUF 干净生成不含内嵌 PLE 的 `.basalt` 主干。 | (a) 在 `engine_words` 中新增 `ENGINE_CONFIG_PATHS = {"ple-model"}` 相对路径解析；(b) 为 `convert.py` / `model_sections.py` / `verify_pack.py` 新增原生 `--no-ple` 支持（记录 `meta.ple.embedded=false`，`verify_pack` 自动识别校验），并在 `test_convert.py` 新增单测（99/99 Python 单测 PASS）。 |
+| 4 | [run-qwen4.sh](../../run-qwen4.sh#L69) & [tests/test-iter14.sh](../../tests/test-iter14.sh) | `run-qwen4.sh:69` 帮助示例将环境变量写在命令后；`test-iter14.sh` 残存 `build-v13` / `BASELINE_VER=v12` 旧默认值且跑 `v13` 基线缺 `BASALT_PLE_MODEL=self`，且未适配无内嵌 PLE 的纯净主干包。 | 全部修正：更新 9 套 `configs/qwen4-*.json`、修复 `run-qwen4.sh` 示例，并在 `test-iter14.sh` 新增 `PLE_Q8_GGUF` 与 `pack_has_ple()` 自动判定。 |
 
 ---
 
@@ -74,7 +74,7 @@
 
 ## 3. 实验验证与关键指标分析
 
-> 完整原始数据表格已归档至 [basalt_ada_test_results_iteration14.md](./basalt_ada_test_results_iteration14.md)。
+> 完整原始数据表格由 `./tests/test-iter14.sh` 输出至本地 `docs/basalt_ada_test_results_iteration14.md`。
 
 ### 3.1 正确性门禁、异常保护与磁盘快照隔离
 - **40/40 Stage 0 & Stage 1 单元/CUDA Bitwise 门禁全通过**（在最终提交 `Basalt-Ada@2afc12bc0702` 上重跑确认，含 17 补丁校验、99 项 Python 单测、`ple_reader_test`、`qwen4exp_ple_io_test` 及全部 `sm_89` MoE/GDN/QSA/KV/DFlash2 parity）。

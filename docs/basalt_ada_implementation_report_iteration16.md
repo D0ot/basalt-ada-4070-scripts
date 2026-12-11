@@ -49,16 +49,16 @@
 1. **缺陷 #1：`record_gdn.cpp` 在 GCC 15 (`-std=c++20`) 下编译报错**
    - **现象**：`./build-basalt.sh v16 --testing` 首次构建在 `src/models/qwen4exp/decode/verify/record_gdn.cpp` 报错 `jump to label 'gdn_done' crosses initialization of 'want_pair', 'pair_ok', 'ab_aligned'`。
    - **根因**：`patch/0022` 在函数体内引入 `const bool want_pair / pair_ok / ab_aligned` 后，保留了此前跨越变量作用域的 4 处 `goto gdn_done;`。
-   - **修复**：在 [record_gdn.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/verify/record_gdn.cpp) 将 4 处 `goto gdn_done;` 全部替换为直接 `return true;`（与函数第 102 行风格一致），移除冗余 `gdn_done:` 标签并补齐 `(void) l;` 消除未使用形参警告。
+   - **修复**：在 `record_gdn.cpp` 将 4 处 `goto gdn_done;` 全部替换为直接 `return true;`（与函数第 102 行风格一致），移除冗余 `gdn_done:` 标签并补齐 `(void) l;` 消除未使用形参警告。
 
 2. **缺陷 #2：`qsa_seg_parity 20` 全部 24 组用例失败（未旋转 NVFP4 误开 FWHT 旋转）**
    - **现象**：Stage 1 运行 `qsa_seg_parity 20` 时，`nvfp4` 模式所有 `k/v` 与 `kcur` 逐元素不相等，并因共享缓冲区残留脏数据连带导致后续 `int8`/`fp16` 的 `cmp_state` 全败（`0/24`）。
-   - **根因**：`QsaDecKvPost::kv_rot` 默认值为 `true`。`patch/0023` 在 [qsa_dec_fused.cu](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/qsa_dec_fused.cu#L352-L358) 的 `take_slot()` 中拷贝了 `a.nvfp4 = sl.nvfp4`，但遗漏清除 `a.kv_rot = false`，导致多槽未旋转 NVFP4 路径意外执行了 Hadamard 旋转；同时 [qsa_seg_parity.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp#L303-L309) 的 `seg_kv` 亦未在 `mode == 6` 时将 `a.kv_rot` 置 `false`。
+   - **根因**：`QsaDecKvPost::kv_rot` 默认值为 `true`。`patch/0023` 在 `qsa_dec_fused.cu` (`L352-L358`) 的 `take_slot()` 中拷贝了 `a.nvfp4 = sl.nvfp4`，但遗漏清除 `a.kv_rot = false`，导致多槽未旋转 NVFP4 路径意外执行了 Hadamard 旋转；同时 `qsa_seg_parity.cpp` (`L303-L309`) 的 `seg_kv` 亦未在 `mode == 6` 时将 `a.kv_rot` 置 `false`。
    - **修复**：在 `take_slot()` 中补充 `if (sl.nvfp4) a.kv_rot = false;`，并在 `qsa_seg_parity.cpp` `mode == 6` 显式设置 `a.nvfp4 = true; a.kv_rot = false;`。复测 **`24/24` 逐位 PASS**（覆盖 `nvfp4/int8/fp16` × `S=1,2,5,8` × `G=8 & G=12`）。
 
 3. **缺陷 #3：`hc_fused_parity 20 1 8 --a3b` 阶段测时崩溃**
    - **现象**：正确性校验通过后，在阶段测时阶段抛出 `basalt: error: hc_fused_read: the router part is built at Flash-Next's width only` 并退出。
-   - **根因**：[hc_fused_parity.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/tests/models/qwen4exp/kernels/hc_fused_parity.cpp#L720-L728) 第 723 行循环 `for (int rt = 0; rt < 2; ++rt)` 且跳过 `rt == 0`，在 `--a3b` 模式下强行启用了 `router = true`。
+   - **根因**：`hc_fused_parity.cpp` (`L720-L728`) 第 723 行循环 `for (int rt = 0; rt < 2; ++rt)` 且跳过 `rt == 0`，在 `--a3b` 模式下强行启用了 `router = true`。
    - **修复**：将循环上界改为 `rt < (a3b ? 1 : 2)` 并将跳过条件修正为 `if (!a3b && !rot && rt == 0) continue;`。复测 PASS（`0 stuck reads`）。
 
 4. **缺陷 #4：`hc_fused_a3b` `480 B` 栈溢出与 46-SM RTX 4070 解码 `-12.3%` 严重回退**
@@ -66,18 +66,18 @@
      - Run 1 编译后 `check_kernel_stack.cmake` 显示 `hc_fused_a3b.cu.o` 在 `T=8` 溢出高达 **`480 B`** 线程栈（`T=7: 352 B`, `T=6: 208 B`），突破 Bundle A1 `<= 448 B` 红线。
      - 端到端实测 `GSQ-RCO tg struct` 较 `v15` 从 `520.0` 暴跌至 **`455.9 tok/s`（`-12.3%`）**，Stage 3 HTTP 归一化吞吐下跌 `-6% ~ -11.5%`，`gsq-dual` 跌至 `208.9 tok/s`。
    - **根因剖析**：
-     1. **栈溢出根因**：[hc_fused.cu](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/hc_fused.cu#L497-L502) 中 `cn_x` 计算 `NV = CN_W / 4 / THREADS + 1` 对 `N=2048`（`CN_W=1024, THREADS=256`）错误得到 `NV = 2`（实际仅需 `1`），令寄存器数组 `r[T][NV]/bb[T][NV]` 翻倍溢出本地栈；同时 `HC_FUSED_VARIANT`（A3B 无 router）仍将死代码分支 `top-10 / router` 编入核函数，推高寄存器与栈压。
+     1. **栈溢出根因**：`hc_fused.cu` (`L497-L502`) 中 `cn_x` 计算 `NV = CN_W / 4 / THREADS + 1` 对 `N=2048`（`CN_W=1024, THREADS=256`）错误得到 `NV = 2`（实际仅需 `1`），令寄存器数组 `r[T][NV]/bb[T][NV]` 翻倍溢出本地栈；同时 `HC_FUSED_VARIANT`（A3B 无 router）仍将死代码分支 `top-10 / router` 编入核函数，推高寄存器与栈压。
      2. **微架构波次串行根因**：修复 `NV` 与死代码后，`hc_fused_a3b` 栈帧由 `480 B` 骤降至 **`96 B`**，`T=8` 冷延迟由 `62.6 us` 降至 **`40.5 us`**（`GSQ tg struct` 升至 `499.7 tok/s`，仍慢于 `v15` `-3.9%`）。根因在于 `hc_fused_a3b` 采用持久化 1-CTA/SM 工作队列（`SMEM = 98 KiB`，仅 25% 占用率 = `8 warps/SM`，`72 down + 64 up = 136` 个工作项）：在 `>= 96–170 SM` 卡（RTX 4090 / 5090 + `sm_90+` TMA）上 down/up 可单波重叠；而在 **46-SM 无 TMA 的 RTX 4070 (`sm_89`)** 上被迫串行 3–4 波，全部 64 个 up 项以 `__ldcg` 无 L1 缓存读取 `L.cnp`/`L.cns`，实测在全宽度 `T=1..8` 上均慢于 `iter/v10+v12` 的高占用率 `hc8_gr` 内联 `q8_1` 路径 **`+17% ~ +26%`**（热态 `T=1: 16.4 vs 13.2 us`、`T=8: 33.5 vs 28.5 us`；冷态 `T=1: 27.9 vs 23.1 us`、`T=8: 40.5 vs 32.4 us`）。
    - **修复**：
      - 保留对 `hc_fused_a3b` 的栈帧与死代码修复（`NV = (CN_W / 4 + THREADS - 1) / THREADS` + `#ifndef HC_FUSED_VARIANT` 隔离 router/top-10 与 `d.t10`/`d.lg` 显存分配），使 `>=96 SM` 与 `sm_90+` 硬件同时受益。
-     - 在 [hc_fused.hpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/include/basalt/models/qwen4exp/kernels/hc_fused.hpp#L124-L128)、[hc_fused.cu](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/hc_fused.cu#L1601-L1609)、[record.hpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/verify/record.hpp#L84-L87)、[forward.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/mtp/forward.cpp#L16-L19)、[lifecycle.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/verify/lifecycle.cpp#L216) 和 [load.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/mtp/load.cpp#L347) 中新增与 `record_gdn.cpp` `dense_tc_pair` 同源的 SM 门控 `hc_fused_auto_enabled()`（`major >= 9 || sms >= 96` 默认开启，46-SM RTX 4070 默认走更快的 `hc8_gr` 内联 `q8_1` 且完整保留 40 层 `dec_moe_glue`，支持 `BASALT_HC_FUSED=0|1` 运行时强切），并同步更新 [run-qwen4.sh](file:///home/doot/repo/basalt-ada/run-qwen4.sh#L72) 帮助说明。
+     - 在 `hc_fused.hpp` (`L124-L128`)、`hc_fused.cu` (`L1601-L1609`)、`record.hpp` (`L84-L87`)、`forward.cpp` (`L16-L19`)、`lifecycle.cpp` (`L216`) 和 `load.cpp` (`L347`) 中新增与 `record_gdn.cpp` `dense_tc_pair` 同源的 SM 门控 `hc_fused_auto_enabled()`（`major >= 9 || sms >= 96` 默认开启，46-SM RTX 4070 默认走更快的 `hc8_gr` 内联 `q8_1` 且完整保留 40 层 `dec_moe_glue`，支持 `BASALT_HC_FUSED=0|1` 运行时强切），并同步更新 [run-qwen4.sh](../run-qwen4.sh#L72) 帮助说明。
 
 5. **缺陷 #5（高危）：`CMakeLists.txt` 栈帧审计遗漏 `model_qwen4exp_moe_fused` 静态库**
    - **现象**：消除 `hc_fused_a3b` 的 `480 B` 栈溢出后，`check_kernel_stack.cmake` 将 `kKernelStackLimitSingleGpuBytes` 自动压低至 **`288 B`**（实测 `280 B`）。
-   - **根因**：核查全部 `.a` 归档时发现，[CMakeLists.txt](file:///home/doot/repo/basalt-ada/Basalt-Ada/CMakeLists.txt#L201-L204) 的 `_qwen4exp_kernel_archives` 遗漏了被 `model_qwen4exp_prefill` 链接的 `model_qwen4exp_moe_fused`，而其中 `moe_fused_iq.cu` 的 `v2_kernel<21, true>` 实际需要 **`376 B`** 线程栈——一旦在预填充路径触发，将在 `288 B` 限额下直接引发静默 GPU 栈越界！
+   - **根因**：核查全部 `.a` 归档时发现，`CMakeLists.txt` (`L201-L204`) 的 `_qwen4exp_kernel_archives` 遗漏了被 `model_qwen4exp_prefill` 链接的 `model_qwen4exp_moe_fused`，而其中 `moe_fused_iq.cu` 的 `v2_kernel<21, true>` 实际需要 **`376 B`** 线程栈——一旦在预填充路径触发，将在 `288 B` 限额下直接引发静默 GPU 栈越界！
    - **修复**：将 `model_qwen4exp_moe_fused` 补入 `_qwen4exp_kernel_archives`。重编后 `check_kernel_stack.cmake` 精确检出 **`single-GPU 376 bytes (limit 384)`**（多卡 `1,152 B`），既彻底杜绝栈溢出风险，又稳居 `<= 448 B` 显存收益红线之内。
 
-### 1.2 外层验收脚本修复（[test-iter16.sh](file:///home/doot/repo/basalt-ada/tests/test-iter16.sh) & [bench-longctx.py](file:///home/doot/repo/basalt-ada/tests/bench-longctx.py)）
+### 1.2 外层验收脚本修复（[test-iter16.sh](../tests/test-iter16.sh) & [bench-longctx.py](../tests/bench-longctx.py)）
 
 6. **缺陷 #6：`POST /v1/trim` 冒烟返回 HTTP 415**
    - **根因**：`serve/handler.py` 将 `/v1/trim` 划入 `OWN_PAGE_ROUTES`，要求请求携带 `Content-Type: application/json`；原脚本 `curl -X POST` 未附带 JSON 请求头与空对象体。
@@ -85,7 +85,7 @@
 
 7. **缺陷 #7：追加型 `engine.log` 头部 `re.search` 误读历史 `v15` 槽位与累积 `BDONE`**
    - **根因**：`engine.log` 在多次服务启停间以追加方式增长，旧代码读取文件前 `512 KiB` 并执行 `re.search`，命中了早期 `v15` 残留的 `7343 / 4927` 槽位；双并发 `run_dual_mode` 也对历史文件全文累加了 `BDONE`。此外脚本内还存在旧 `v15` 构建回退路径、默认端口文案 `18095`、重复调用 `qwen4exp_kv_batch_test` 及结尾提示 `Iteration 15` 等拷贝残留。
-   - **修复**：在 [test-iter16.sh](file:///home/doot/repo/basalt-ada/tests/test-iter16.sh) 与 [bench-longctx.py](file:///home/doot/repo/basalt-ada/tests/bench-longctx.py) 中统一改为 `seek(max(0, fsize - 524288))` 读取日志尾部并取 `re.findall(...)[-1]`，用 `eng_off` 增量截取当次请求的 `BDONE`/命中率；同时在 `test-iter16.sh` 中增加双槽交叉污染隔离断言（`Isolation` 列）、`KV Pool` 规格列，并将补丁门禁升级为校验 `0001..0025` 共 25 枚正交补丁。
+   - **修复**：在 [test-iter16.sh](../tests/test-iter16.sh) 与 [bench-longctx.py](../tests/bench-longctx.py) 中统一改为 `seek(max(0, fsize - 524288))` 读取日志尾部并取 `re.findall(...)[-1]`，用 `eng_off` 增量截取当次请求的 `BDONE`/命中率；同时在 `test-iter16.sh` 中增加双槽交叉污染隔离断言（`Isolation` 列）、`KV Pool` 规格列，并将补丁门禁升级为校验 `0001..0025` 共 25 枚正交补丁。
 
 ---
 
@@ -206,7 +206,7 @@
 
 - **关于 `batch_identity --slots 4` 的专项排查结论**：
   - 在 `GSQ-RCO` 4 槽压测中，发现 `v15 int8`、`v16 int8`、`v16 nvfp4` 均呈现完全相同的形态：`slot 0/1 IDENTICAL`，`slot 2 (prose) / slot 3 (conv) DIFFERS`，且 **`v15 int8` 与 `v16 int8` 在全部 4 个槽位的输出 100.000% 逐 token 相同**（证实绝非 `v16` 回归）。
-  - 源码溯源定位至 [request_restore.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/program/serve/request_restore.cpp#L107) 的既有 `batch_first` 机制：单槽 `alone` 与多槽 `slot 0` 全量走 prefill 核产出 token 0；而并发入队的 `slot 1..3` 预填充 `N-1` 个 token 后，将末位 prompt token 交由多槽 `decode_batch` 核产出 token 0，两套核（`MMQ/qsa_prefill` vs `dec_moe/qsa_dec_fused`）间的 `~1e-3` 量化舍入差异会在 2.65 bpw 模型的开头格式近邻 logit 处翻转贪心选择。而在生产 `parallel=2` 下，`int8` 与 `nvfp4+fp32` 均在固定槽位下实现 100% `BATCH IDENTICAL`。
+  - 源码溯源定位至 `request_restore.cpp` (`L107`) 的既有 `batch_first` 机制：单槽 `alone` 与多槽 `slot 0` 全量走 prefill 核产出 token 0；而并发入队的 `slot 1..3` 预填充 `N-1` 个 token 后，将末位 prompt token 交由多槽 `decode_batch` 核产出 token 0，两套核（`MMQ/qsa_prefill` vs `dec_moe/qsa_dec_fused`）间的 `~1e-3` 量化舍入差异会在 2.65 bpw 模型的开头格式近邻 logit 处翻转贪心选择。而在生产 `parallel=2` 下，`int8` 与 `nvfp4+fp32` 均在固定槽位下实现 100% `BATCH IDENTICAL`。
 
 ### 5.2 Stage 2 全词表精确 PPL & KL-Divergence（锚定 `build-v15`）
 

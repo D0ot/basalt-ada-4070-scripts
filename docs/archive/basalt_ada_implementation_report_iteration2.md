@@ -2,7 +2,7 @@
 
 > **实施日期**：2026-12-05  
 > **参考方案**：`basalt_ada_deployment_plan_iteration2.md`  
-> **前置基线**：`basalt_ada_implementation_report.md`（commit `f6b27767fd`，零重编）  
+> **前置基线**：[docs/archive/basalt_ada_implementation_report.md](./basalt_ada_implementation_report.md)（commit `f6b27767fd`，零重编）  
 > **本轮范围**：按用户确认执行 **Step 1（纯用户态极限调优 + 10K 真实代码上下文对标）** 与 **Step 4（极速 512K 配置预设落盘与校验）**；**Step 2** 中 `memlock unlimited` 跳过，NVML 显存偏移保留用户已手动生效的配置（实时负载 `11,651 MHz` / 峰值 `11,901 MHz`）；**Step 3**（视觉投影器与高精度权重转换）因高精度权重尚未下载完成暂缓。
 
 ---

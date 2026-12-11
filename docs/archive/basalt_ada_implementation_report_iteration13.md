@@ -2,7 +2,7 @@
 
 - **实施与终版验收时间**：`2026-12-08T12:12:19+08:00`（Run 3 收口准出态）· 前置归因复测：Run 2 纯净复测（`2026-12-08T10:58:51+08:00`）与 Run 1 初测（`2026-12-08T09:47:58+08:00`）
 - **双仓版本对齐**：内层 `D0ot/Basalt-Ada` `iter/v13@45fd3ac949be`（基于 `kurryn/main@620095845f86` 的 15 笔正交主题提交 `patch/0001..0015-*.patch`，0-byte tree diff） <-> 外层 `D0ot/basalt-ada-4070-scripts` `iter/v13`
-- **参考方案与自动化脚本**：[basalt_ada_deployment_plan_iteration13.md](./basalt_ada_deployment_plan_iteration13.md)、[build-basalt.sh](../build-basalt.sh)（默认构建全部 39 个可链接引擎与单元/CUDA parity 目标）、[test-iter13.sh](../tests/test-iter13.sh)（本地自动汇总输出 `docs/basalt_ada_test_results_iteration13.md`，工作目录 `/tmp/basalt-iter13-results-20261208-121219`）
+- **参考方案与自动化脚本**：[basalt_ada_deployment_plan_iteration13.md](./basalt_ada_deployment_plan_iteration13.md)、[build-basalt.sh](../../build-basalt.sh)（默认构建全部 39 个可链接引擎与单元/CUDA parity 目标）、[test-iter13.sh](../../tests/test-iter13.sh)（本地自动汇总输出 `docs/basalt_ada_test_results_iteration13.md`，工作目录 `/tmp/basalt-iter13-results-20261208-121219`）
 - **硬件与系统基线**：`NVIDIA GeForce RTX 4070 12 GB`（`sm_89`, 46 SMs, Driver `620.85.02`, `11,901 MHz` cap / CUDA P2 `11,651 MHz`, `200.00 W`, 空闲显存 `11,925 MiB`）+ `AMD Ryzen 9 9950X` + `64 GB DDR5-6000` + `Samsung 990 Pro NVMe`（`Linux 7.3.7-arch1-1 x86_64`, `ulimit -l = 8192`）
 - **生产无损不变量**：`relaxed-drafting = 0.0`（100% 严格无损），`"vision": "off"`，`<= 512K` 原生 1M RoPE（零 YaRN），`Seed = 42`
 

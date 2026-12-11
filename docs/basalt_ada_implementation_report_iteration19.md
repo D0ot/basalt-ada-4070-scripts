@@ -43,8 +43,8 @@
 
 1. **缺陷 #1（阻断）：`QfnSlotSession::draft_batch` 传递空 CUDA 流触发原生 MMVQ 异常崩溃**
    - **现象**：首次运行 Stage 2A `tools/batch_identity.py`（`gsq_v19_dflash2_int8`）在启动首轮草稿时立即退出，日志报 `basalt crash: error: unhandled exception (native MMVQ requires an explicit non-null CUDA stream) in decode`。
-   - **根因**：Patch `0035` 在 [slot_session.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/serve/slot_session.cpp#L221-L226) 中调用 `rt.dflash2.draft_batch_launch(..., nullptr, ...)` 时未传递显式非空 CUDA 流，而 `DFlash2` 的原生 `wgemm/mmvq` 路径强制校验 `stream != nullptr`，且传统默认流 `0` 不支持 `cudaStreamBeginCapture`。
-   - **修复**：在 [dflash2.hpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/include/basalt/models/qwen4exp/decode/dflash2.hpp#L54-L55) 与 [dflash2.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/dflash2.cpp#L771-L775) 中为 `QfnDflash2` 分配并管理独立的高优先级非阻塞 `draft_stream_`（`cudaStreamCreateWithPriority(..., cudaStreamNonBlocking, prio_hi)`），在 `draft_launch` / `draft_wait` / `draft_batch_launch` / `draft_batch_wait`（[dflash2.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/dflash2.cpp#L1593-L1597)、[L1974-L1978](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/dflash2.cpp#L1974-L1978)）中自动将 `nullptr` 回退至 `draft_stream_`，并在 [slot_session.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/serve/slot_session.cpp#L225) 显式传入 `rt.dflash2.draft_stream()`。
+   - **根因**：Patch `0035` 在 `slot_session.cpp` (`L221-L226`) 中调用 `rt.dflash2.draft_batch_launch(..., nullptr, ...)` 时未传递显式非空 CUDA 流，而 `DFlash2` 的原生 `wgemm/mmvq` 路径强制校验 `stream != nullptr`，且传统默认流 `0` 不支持 `cudaStreamBeginCapture`。
+   - **修复**：在 `dflash2.hpp` (`L54-L55`) 与 `dflash2.cpp` (`L771-L775`) 中为 `QfnDflash2` 分配并管理独立的高优先级非阻塞 `draft_stream_`（`cudaStreamCreateWithPriority(..., cudaStreamNonBlocking, prio_hi)`），在 `draft_launch` / `draft_wait` / `draft_batch_launch` / `draft_batch_wait`（`dflash2.cpp` (`L1593-L1597`)、`dflash2.cpp:L1974-L1978`）中自动将 `nullptr` 回退至 `draft_stream_`，并在 `slot_session.cpp` (`L225`) 显式传入 `rt.dflash2.draft_stream()`。
 
 2. **缺陷 #2（高危阻断）：`ov_active` 重叠长提示词预填充期间多线程 CUDA Graph 捕获竞争崩溃**
    - **现象**：中间试修版将 `rt.main_stream` 传入 `draft_batch_launch` 后，Stage 2A 与 Stage 3A–3C 均通过，但在 Stage 3D `ov_active`（槽 1 解码同时后台侧线程对 27K 提示词执行 `Prefill::run`）时触发 `HTTP 503`，服务端日志报：
@@ -52,43 +52,43 @@
    - **根因**：`Prefill::run` 在 `prompt.cpp:49` 与 `load/prefill.cpp:77` 中绑定在 `rt.main_stream` 上运行。当 `ov_active == true` 时，侧线程 `th` 在 `main_stream` 上发射 `prefill fused experts`，与此同时主线程在 `dflash2` 草稿路径上若对同一 `main_stream` 调用 `cudaStreamBeginCapture`（或在新宽度触发全局捕获），就会与另一线程对同一流的内核发射产生竞争导致整流进入错误态。
    - **修复**：
      1. 确立严格正交的 **4 流并发拓扑**：`Prefill` 独占 `main_stream`、`Verifier` 独占 `cs_`、`DFlash2 commit` 独占 `commit_stream_`、`DFlash2 draft` 独占 `draft_stream_`。
-     2. 在 [dflash2.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/dflash2.cpp#L1507-L1511)、[L1576-L1580](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/dflash2.cpp#L1576-L1580)、[L1955-L1959](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/dflash2.cpp#L1955-L1959) 中，将**尚未捕获的新图**的捕获条件收紧为 `if (!g && !defer_prefill_commit_)`——在 `ov_active` 期间已捕获的图继续零开销回放，未捕获的稀有形状直接走即时核而不触碰流捕获且不永久关闭 `graphs_on_`。复测 `gsq-dual`（`ov=84w/5c`）与 `iq4-dual`（`ov=135w/4c`）全程零报错。
+     2. 在 `dflash2.cpp` (`L1507-L1511`)、`dflash2.cpp:L1576-L1580`、`dflash2.cpp:L1955-L1959` 中，将**尚未捕获的新图**的捕获条件收紧为 `if (!g && !defer_prefill_commit_)`——在 `ov_active` 期间已捕获的图继续零开销回放，未捕获的稀有形状直接走即时核而不触碰流捕获且不永久关闭 `graphs_on_`。复测 `gsq-dual`（`ov=84w/5c`）与 `iq4-dual`（`ov=135w/4c`）全程零报错。
 
 3. **缺陷 #3：非零采样温度下 `draft_batch` 跳过双槽 CUDA Graph 捕获**
    - **现象**：生产配置（`temperature = 0.6`）下 `draft_batch` 传入 `temps_df[i] = sp.greedy ? 0.0f : sp.temperature`，导致 `run_batch2_greedy` 门控 `t0 == 0.0f && t1 == 0.0f` 全部失效，回落非图路径且降低无损草稿命中率。
-   - **根因**：与单流 [qfn_decode.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/serve/qfn_decode.cpp#L517)（始终传贪心 `0.0f` 生成草稿、再由目标模型按真实温度执行严格无损接受/拒绝采样）不一致。
-   - **修复**：在 [slot_session.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/serve/slot_session.cpp#L221) 中将 `temps_df[i]` 固定为 `0.0f`，在保证目标采样分布 100% 严格无损的前提下，使所有非零温度生产对话均可全量命中 `run_batch2_greedy` CUDA Graph。
+   - **根因**：与单流 `qfn_decode.cpp` (`L517`)（始终传贪心 `0.0f` 生成草稿、再由目标模型按真实温度执行严格无损接受/拒绝采样）不一致。
+   - **修复**：在 `slot_session.cpp` (`L221`) 中将 `temps_df[i]` 固定为 `0.0f`，在保证目标采样分布 100% 严格无损的前提下，使所有非零温度生产对话均可全量命中 `run_batch2_greedy` CUDA Graph。
 
 4. **缺陷 #4（重大性能回退）：多槽共享窗口时间污染每槽 `DraftPolicy` 导致斜率反转与过度投机**
    - **现象**：修通流崩溃后，初测发现 `batch_identity`（`gsq_v19_dflash2_int8`）仅 `212.3 tok/s`，引擎日志显示 `avg 9.30 rows`，草稿提议高达 **`659` 次仅接受 `270` 次（接受率 `41%`）**；Stage 3B `conv+conv` 槽 2 接受率跌至 **`24%`**，整体吞吐仅 `240.8 tok/s`。
-   - **根因**：原 [slot_session.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/serve/slot_session.cpp#L139-L146) 在 `decode_kept` 中把跨窗墙钟 `now_t - s.last_kept_t_` 直接传入单槽 `s.dpolicy_->observe_window(s.dp_, Tw, a, slot_ms)`。在 `n == 2` 并发或新槽 `87–133 ms` 提示词入队时，某槽本轮请求小宽度 `Tw = 2..3` 却观测到因伙伴槽占 `8` 行或入队停顿拉高的巨大 `slot_ms`，导致 `DraftPolicy::base_[t]` 出现 `base_[3] > base_[8]` 的倒挂，`base_from()` 将每行边际增量耗时钳位至 `0.0`，策略引擎误判“多投机几乎零成本”而持续过度提议至上限 `8` 行，白白拉高 CPU 冷专家并集与两拍验证开销。
+   - **根因**：原 `slot_session.cpp` (`L139-L146`) 在 `decode_kept` 中把跨窗墙钟 `now_t - s.last_kept_t_` 直接传入单槽 `s.dpolicy_->observe_window(s.dp_, Tw, a, slot_ms)`。在 `n == 2` 并发或新槽 `87–133 ms` 提示词入队时，某槽本轮请求小宽度 `Tw = 2..3` 却观测到因伙伴槽占 `8` 行或入队停顿拉高的巨大 `slot_ms`，导致 `DraftPolicy::base_[t]` 出现 `base_[3] > base_[8]` 的倒挂，`base_from()` 将每行边际增量耗时钳位至 `0.0`，策略引擎误判“多投机几乎零成本”而持续过度提议至上限 `8` 行，白白拉高 CPU 冷专家并集与两拍验证开销。
    - **修复**：
-     1. 在 [qfn_state.hpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/serve/qfn_state.hpp#L442-L444) 与 [batch.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/serve/batch.cpp#L210-L227) 中记录当轮纯净的 `last_win_ms` / `last_commit_ms` / `last_draft_ms`。
-     2. 在 [slot_session.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/serve/slot_session.cpp#L139-L146) 中按活跃槽数分流：多槽共享窗口（`n > 1`）仅调用 `DraftPolicy::observe_chances(s.dp_, Tw, a)` 更新该槽接受率曲线、保留干净单槽延迟模型；单槽窗口（`n == 1`）仅馈入扣除入队抖动后的纯净 `clean_solo_ms = last_win_ms + last_commit_ms + last_draft_ms`。
-     3. 在 [dual_dflash2_plan_test.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/tests/models/qwen4exp/dual_dflash2_plan_test.cpp#L127-L137) 补充多槽 `observe_chances` 单调性与非对称收缩单元测试。
+     1. 在 `qfn_state.hpp` (`L442-L444`) 与 `batch.cpp` (`L210-L227`) 中记录当轮纯净的 `last_win_ms` / `last_commit_ms` / `last_draft_ms`。
+     2. 在 `slot_session.cpp` (`L139-L146`) 中按活跃槽数分流：多槽共享窗口（`n > 1`）仅调用 `DraftPolicy::observe_chances(s.dp_, Tw, a)` 更新该槽接受率曲线、保留干净单槽延迟模型；单槽窗口（`n == 1`）仅馈入扣除入队抖动后的纯净 `clean_solo_ms = last_win_ms + last_commit_ms + last_draft_ms`。
+     3. 在 `dual_dflash2_plan_test.cpp` (`L127-L137`) 补充多槽 `observe_chances` 单调性与非对称收缩单元测试。
    - **实测收益**：`batch_identity`（192t/槽快测对比）提议草稿由 **`659 -> 397`（`-40%` 冗余草稿）**，平均行数由 `9.30 -> 5.83`，墙钟由 `212.3 -> 243.3 tok/s`（`nvfp4`: `206.9 -> 251.0 tok/s`，**`+21.3%`**）；全量 256t/槽实测 **`257.0 tok/s`**；Stage 3B `conv+conv` 槽 2 接受率由 **`24% -> 44%`**，吞吐提升 **`+20%`**。
 
 5. **缺陷 #5：解码期 10 个中间批量宽度触发懒图捕获抖动**
-   - **现象**：[batch_sessions.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/decode/verify/batch_sessions.cpp#L215) 仅在启动时预热 `{1, 2, 4, 8, 12, 16}`，导致非对称双并发下最常命中的 `3, 5, 6, 7, 9, 10, 11, 13, 14, 15` 行窗口全部在首秒解码或 `ov_active` 期间懒捕获。
+   - **现象**：`batch_sessions.cpp` (`L215`) 仅在启动时预热 `{1, 2, 4, 8, 12, 16}`，导致非对称双并发下最常命中的 `3, 5, 6, 7, 9, 10, 11, 13, 14, 15` 行窗口全部在首秒解码或 `ov_active` 期间懒捕获。
    - **修复**：将 `warm_all` 默认值改为 `true`（启动仅耗时 `~25 ms` 即完成全部 `1..16` 批量验证图预热，保留 `BASALT_WARM_ALL_BATCH_GRAPHS=0` 显式关闭开关）。
 
-### 1.2 外层启动与验收脚本修复（[run-qwen4.sh](file:///home/doot/repo/basalt-ada/run-qwen4.sh) & [tests/test-iter19.sh](file:///home/doot/repo/basalt-ada/tests/test-iter19.sh)）
+### 1.2 外层启动与验收脚本修复（[run-qwen4.sh](../run-qwen4.sh) & [tests/test-iter19.sh](../tests/test-iter19.sh)）
 
 6. **缺陷 #6：`run-qwen4.sh` 对绝对路径 `--build` 参数误拼仓库前缀**
-   - **根因**：[run-qwen4.sh](file:///home/doot/repo/basalt-ada/run-qwen4.sh#L114-L116) 的 `resolve_bin_dir()` 无条件将入参拼接为 `$BASALT_DIR/$sel`，当 `test-iter19.sh` 传入绝对路径 `--build /home/doot/.../build-v19` 时生成非法路径。
+   - **根因**：[run-qwen4.sh](../run-qwen4.sh#L114-L116) 的 `resolve_bin_dir()` 无条件将入参拼接为 `$BASALT_DIR/$sel`，当 `test-iter19.sh` 传入绝对路径 `--build /home/doot/.../build-v19` 时生成非法路径。
    - **修复**：增加 `if [[ "$sel" == /* ]]; then echo "$sel"; return; fi` 绝对路径直通分支。
 
 7. **缺陷 #7：`test-iter19.sh` Stage 2B `basalt-bench` JSON 报告解析字段错配**
-   - **根因**：[tests/test-iter19.sh](file:///home/doot/repo/basalt-ada/tests/test-iter19.sh#L282-L351) 原先读取不存在的 `tok_per_s`/`tps`/`accept_rate` 及带下划线的 `tg_conv`/`tg_struct`/`tg_prose`，导致 Stage 2B 汇总表出现空白 `—` 单元格。
+   - **根因**：[tests/test-iter19.sh](../tests/test-iter19.sh#L282-L351) 原先读取不存在的 `tok_per_s`/`tps`/`accept_rate` 及带下划线的 `tg_conv`/`tg_struct`/`tg_prose`，导致 Stage 2B 汇总表出现空白 `—` 单元格。
    - **修复**：对齐 `basalt-bench` 真实 JSON schema（`summary[].tok_s_mean`, `accept_pct_mean`, `draft_len_mean`, 空格键 `'tg conv'`/`'tg struct'`/`'tg prose'`），完整输出冷/热态、接受率与平均有效窗长。
 
 8. **缺陷 #8：`test-iter19.sh` Stage 3 缺失追加型 `engine.log` 尾部追踪与 `/health` 就绪竞态**
    - **根因**：① `wait_http_ready` 仅检查 `/health` 返回 HTTP 200，但服务端在权重加载完成前即返回 `{"loaded": false}`，导致紧随其后的 `/props` 探针误读 `total_slots=1` 失败；② Stage 3 汇总仅检索 `http_srv_*.log` 未追踪 `[server] engine log: <path>` 中自末次 `basalt: system:` 启动标记后的尾部内容，导致 `init_slots=0` 与 `dflash2` 断言失败。
-   - **修复**：在 [tests/test-iter19.sh](file:///home/doot/repo/basalt-ada/tests/test-iter19.sh#L497-L510) 中将 `wait_http_ready` 升级为校验 JSON `loaded == True`；在 [L1038-L1056](file:///home/doot/repo/basalt-ada/tests/test-iter19.sh#L1038-L1056) 按末次 `basalt: system:` 切取 `engine.log` 尾部以准确提取 `init_slots`、`dflash2` 激活态与 `overlapped prompt read:` 窗口/分块数。
+   - **修复**：在 [tests/test-iter19.sh](../tests/test-iter19.sh#L497-L510) 中将 `wait_http_ready` 升级为校验 JSON `loaded == True`；在 [L1038-L1056](../tests/test-iter19.sh#L1038-L1056) 按末次 `basalt: system:` 切取 `engine.log` 尾部以准确提取 `init_slots`、`dflash2` 激活态与 `overlapped prompt read:` 窗口/分块数。
 
 9. **缺陷 #9：`test-iter19.sh` Stage 3E 弹性 KV `/v1/vram` 互斥与宿主内存 `SLEEP` 门控适配 + 新增 Stage 3F 独立 `SLEEP -> WAKE` 门禁**
    - **根因**：① `*-dual.json` 启用 `"kv-pool": true`（弹性分段 KV 独占专家缓存尾部，引擎 `sessions.cpp:176-180` 刻意令 `/v1/vram` 返回 HTTP `400` 拒绝与 `--vram-elastic` 混用），原脚本断言 `200` 属误报；② 本机桌面常驻进程占用约 `31 GiB` 主机内存，使带 `resident-experts`（`11.71 GiB` RAM）的 `gsq-dual` 仅剩 `~10.4 GiB` 空闲 RAM，低于 `serve/service.py` 的安全阈值 `free_ram - gpu_state >= 8192 MiB`（`10,386 - 5,174 < 8,192`），触发引擎安全保护保持唤醒。
-   - **修复**：在 [tests/test-iter19.sh](file:///home/doot/repo/basalt-ada/tests/test-iter19.sh#L985-L1035) 中根据 `/props` 的 `vram.elastic` 精确校验 `/v1/vram` 互斥返回码 `400`，并识别宿主 RAM 安全阀日志；同时在 [L1076-L1145](file:///home/doot/repo/basalt-ada/tests/test-iter19.sh#L1076-L1145) 新增独立的 **Stage 3F `--mmap-experts --idle-sleep 3` 双槽 16 行 DFlash2 `SLEEP -> WAKE` 门禁**，在充足主机 RAM 下实测验证完整 `SLEEP (0.7s, VRAM=5182.0 MiB) -> WAKE (2.9s) -> 2-slot concurrent decode`，并将 Stage 0 补丁审计更新为 `0001..0036` 共 36 枚纯文本补丁。
+   - **修复**：在 [tests/test-iter19.sh](../tests/test-iter19.sh#L985-L1035) 中根据 `/props` 的 `vram.elastic` 精确校验 `/v1/vram` 互斥返回码 `400`，并识别宿主 RAM 安全阀日志；同时在 [L1076-L1145](../tests/test-iter19.sh#L1076-L1145) 新增独立的 **Stage 3F `--mmap-experts --idle-sleep 3` 双槽 16 行 DFlash2 `SLEEP -> WAKE` 门禁**，在充足主机 RAM 下实测验证完整 `SLEEP (0.7s, VRAM=5182.0 MiB) -> WAKE (2.9s) -> 2-slot concurrent decode`，并将 Stage 0 补丁审计更新为 `0001..0036` 共 36 枚纯文本补丁。
 
 ---
 
@@ -167,7 +167,7 @@
    - 在 `gsq-dual` 上观测 `CUDA0 GPU-reach wait` 随平均行数 `R` 的变化：`R = 6.21`（大多 `<= 8` 单拍）为 `9.23 ms`，`R = 9.12`（跨过 `8` 进入第二拍但拍 2 仅 `1–2` 行）跃升至 `11.42 ms`，而满载 `R = 15.13`（完整两拍 `[0, 8) + [8, 15)`，CPU 专家仅 `1.06 ms`）为 **`17.44 ms`**（较 `v18` 单拍 `7.94` 行的 `10.54 ms` 净增 **`+6.90 ms`**）。
    - 原因在于 Patch `0034` 为了维持 `sm_89` 核函数零重模板化与 **`0 B` 栈帧膨胀**，对 `fused_gr`、`dense_tc`、`native_mmvq`、`native_bf16` 及 `q6k_vhead` 采用了宿主端顺序两拍切片，令拍 2 重新搬运一次稠密投影与 LM Head 权重。这一设计在 `iter/v19` 中成功零风险交付了 `2.28×–2.36×` 的双流实盘提速，同时也清晰指明了 `iter/v20` 的最高 ROI 优化点。
 3. **`q5-dual` `27K` 预填充触发 `beside_ = false` 独占回退机制**：
-   - 经源码核实 [prompt_read.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/serve/prompt_read.cpp#L10-L18)，当 `q5-dual`（`22.5 GiB` 权重）为 `27K` 提示词划出 `32,760` 弹性 KV 单元后，可用专家槽收窄至 `3,008` 槽，`lend()` 自动置 `beside_ = false` 令该次长提示词独占 GPU 与 CPU 池高速读完（`4,518.9 tok/s`），随后无缝恢复双槽 16 行 `DFlash2` 并发解码（`145.5 tok/s`），避免在低显存余量下因频繁驱逐专家导致吞吐雪崩。
+   - 经源码核实 `prompt_read.cpp` (`L10-L18`)，当 `q5-dual`（`22.5 GiB` 权重）为 `27K` 提示词划出 `32,760` 弹性 KV 单元后，可用专家槽收窄至 `3,008` 槽，`lend()` 自动置 `beside_ = false` 令该次长提示词独占 GPU 与 CPU 池高速读完（`4,518.9 tok/s`），随后无缝恢复双槽 16 行 `DFlash2` 并发解码（`145.5 tok/s`），避免在低显存余量下因频繁驱逐专家导致吞吐雪崩。
 
 ---
 

@@ -26,7 +26,7 @@
   - **`v15` 前历史归档（`./docs/archive/`）**：
     - **Iter 14**（独立共享 `Q8_0` Engram 表 + `4M` Direct 行缓存）：[方案](./docs/archive/basalt_ada_deployment_plan_iteration14.md) · [报告](./docs/archive/basalt_ada_implementation_report_iteration14.md)
     - **Iter 13**（窄窗 `gu2/sub8` 预取 + Monolithic DFlash2 Graph）：[方案](./docs/archive/basalt_ada_deployment_plan_iteration13.md) · [报告](./docs/archive/basalt_ada_implementation_report_iteration13.md)
-    - **早期归档（`v1`–`v12`）**：[Iter 12](./docs/archive/basalt_ada_implementation_report_iteration12.md) · [MTP v2 实测](./docs/archive/basalt_ada_mtp_v2_eval_report.md) · [Iter 11](./docs/archive/basalt_ada_implementation_report_iteration11.md) · [Iter 10-GSQ](./docs/archive/basalt_ada_implementation_report_iteration10_gsq.md) · [Iter 10](./docs/archive/basalt_ada_implementation_report_iteration10.md) · [Iter 9](./docs/archive/basalt_ada_implementation_report_iteration9.md) · [Iter 8](./docs/archive/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/archive/basalt_ada_implementation_report_iteration7.md) · [上游 PR 路线图](./docs/archive/upstream_pr_roadmap_v12.md)
+    - **早期归档（`v1`–`v12`）**：[Iter 12](./docs/archive/basalt_ada_implementation_report_iteration12.md) · [MTP v2 实测](./docs/archive/basalt_ada_mtp_v2_eval_report.md) · [Iter 11](./docs/archive/basalt_ada_implementation_report_iteration11.md) · [Iter 10-GSQ](./docs/archive/basalt_ada_implementation_report_iteration10_gsq.md) · [Iter 10](./docs/archive/basalt_ada_implementation_report_iteration10.md) · [Iter 9](./docs/archive/basalt_ada_implementation_report_iteration9.md) · [Iter 8](./docs/archive/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/archive/basalt_ada_implementation_report_iteration7.md) · [Iter 1 初始归档](./docs/archive/basalt_ada_implementation_report.md) · [上游 PR 路线图](./docs/archive/upstream_pr_roadmap_v12.md)
 
 ## 1. 快速开始
 
@@ -85,12 +85,12 @@ curl -s http://127.0.0.1:8080/v1/status
 ## 3. 版本化构建、确定性门禁与能力回溯评测
 
 ```bash
-# 1. 编译 iter/v20 到隔离目录 Basalt-Ada/build-v20/（含全部 67 个引擎与 CUDA Parity 目标）
+# 1. 编译当前迭代到隔离目录（含全部 87 个引擎与 CUDA Parity 目标，可选 --basalt-version <VER> 注入版本号）
 #    注：若双仓已切至 main 分支，重编时附加 --allow-mismatch，或直接执行 ./build-basalt.sh --use v20
-./build-basalt.sh v20 --testing
+./build-basalt.sh --testing
 
-# 2. 运行 Iteration 20 四阶段确定性门禁（23 项单测/0B 栈审计 + 10 组双槽贪心逐位 + 单流 512K + 实盘 HTTP 双并发）
-./tests/test-iter20.sh --stage0-only   # 仅跑离线配置、58 补丁审计、静态门禁与单测自检（不占 GPU）
+# 2. 运行 Iteration 20 四阶段确定性门禁（全量微算子/0B 栈审计 + 10 组双槽贪心逐位 + 单流 512K + 实盘 HTTP 双并发）
+./tests/test-iter20.sh --stage0-only   # 仅跑离线配置、58 补丁审计、静态架构门禁与 Python/C++20 主机单测（不占 GPU）
 ./tests/test-iter20.sh                 # 完整四阶段硬件验收（自动合成 docs/reports/basalt_ada_test_results_iteration20_<scripts12>_<engine12>.md）
 
 # 3. 跨代能力防退化与全词表 KLD/PPL 验收 / 有损 relaxed-drafting 独立精度评测

@@ -14,10 +14,10 @@
    - **禁止**在无版本号分支上直接堆叠新引擎补丁，也禁止出现外层与内层迭代号不一致的状态。
 2. **不侵入修改构建输出目录，通过外层 `./build-basalt.sh` 实现 CMake 构建目录与二进制版本化**：
    - **严禁为了改输出路径而侵入修改 `Basalt-Ada` 的输出路径约定**，内层补丁纯粹聚焦于引擎、算子与单元测试修复。
-   - 每一轮 `iter/v<N>` 必须通过外层脚本 `./build-basalt.sh v<N> --testing` 编译到独立的 **`Basalt-Ada/build-v<N>/`** 目录（如 `Basalt-Ada/build-v19/`、`Basalt-Ada/build-v20/`，共 74 个构建与 CUDA Parity 目标），同时强制通过 `check_kernel_stack.cmake` 单卡 `<= 288 B` 栈帧红线。
+   - 每一轮 `iter/v<N>` 必须通过外层脚本 `./build-basalt.sh v<N> --testing` 编译到独立的 **`Basalt-Ada/build-v<N>/`** 目录（如 `Basalt-Ada/build-v20/`、`Basalt-Ada/build-v20-fix3/`，共 87 个构建与 CUDA Parity 目标，支持 `--basalt-version <VER>` 向 CMake 透传 `-DBASALT_VERSION`），同时强制通过 `check_kernel_stack.cmake` 单卡 `<= 288 B` 栈帧红线。
    - `./build-basalt.sh` 自动将 `{basalt, basalt-bench, basalt-probe, basalt-vision}` 与 `basalt-device`、`BUILD_INFO.txt` 归档进 `Basalt-Ada/build-v<N>/`；`./run-qwen4.sh` 支持 `--build v20`（或 `BASALT_BUILD=v20`），未显式指定时自动优先匹配当前 `iter/v<N>` 或最高已构建目录 `build-v20`。当双仓切回 `main` 分支时，运行 `./build-basalt.sh --use v20` 同步激活 `Basalt-Ada/bin/`，在 `main` 上重编则传 `./build-basalt.sh v20 --allow-mismatch`。
 3. **语义化正交主题提交栈（Conventional Commits，纯文本 `patch/*.patch` 归档）**：
-   - 自 `iter/v12` 起，内层 `Basalt-Ada` 以 `kurryn/main@620095845f868e4cb618fd3e092905a35fe31ecb` 为干净上游锚点维护线性正交主题提交栈。至 `iter/v20` 全栈共 **58 枚纯文本 `patch/0001..0058-*.patch`**（严禁归档 `.tgz` 压缩包），从 `620095845f86` 顺序执行 `git am --3way patch/*.patch` 必须零冲突且与内层 HEAD 零字节差异（`REPLAY_51_PATCH_DIFF_BYTES = 0`）。
+   - 自 `iter/v12` 起，内层 `Basalt-Ada` 以 `kurryn/main@620095845f868e4cb618fd3e092905a35fe31ecb` 为干净上游锚点维护线性正交主题提交栈。至 `iter/v20` 全栈共 **58 枚纯文本 `patch/0001..0058-*.patch`**（严禁归档 `.tgz` 压缩包），从 `620095845f86` 顺序执行 `git am --3way patch/*.patch` 必须零冲突且与内层 `iter/v20` HEAD 零字节差异（`REPLAY_58_PATCH_DIFF_BYTES = 0`）。
 4. **人工与本地 Agent 执行等价性红线（每轮必须归档 `./tests/test-iter<N>.sh`）**：
    - 本地测试同时面向**用户手动运行**与**本地 Agent 自动运行**，执行主体不同**绝不能影响任何测试指标或结论**。
    - 每一轮 `iter/v<N>` 必须在 `tests/` 下归档自包含、固定随机种子（`--seed 42`）、自动启停服务并自动产出完整 Markdown 结果报告的脚本 `./tests/test-iter<N>.sh`。
@@ -37,7 +37,8 @@
 | **`v17`** | `iter/v17` (`2d4d14362673`) | `iter/v17` (`d85b6d816ce5`, `+27` patches) | `build-v17/` | `0026..0027`：新增 3 份 `*-1m.json`（扩为 **12 套正交配置**），`1M`（`1,048,576`）双层流式 `nvfp4+fp32` KV（`128K` 热窗）+ Clock-Sweep 直通预填充 + `SLEEP` 分段加固（`1,013K` 36/36 哨兵全中） |
 | **`v18`** | `iter/v18` (`a7d332d3de8d`) | `iter/v18` (`ee303709d516`, `+32` patches) | `build-v18/` | `0028..0032`：单趟 BF16 MMA 稀疏索引打分 + 分区基数 Top-K + `2048×512` v2 融合 IQ2/IQ3 预填充 + 异步归还期推迟 `adapt_fast`（`pp16384` 跃升至 `7,166 tok/s`，`1,013K` 冷预填充 `2,916 tok/s`） |
 | **`v19`** | `iter/v19` (`2af2408d6897`) | `iter/v19` (`c60f47a2b09c`, `+36` patches) | `build-v19/` | `0033..0036`：3-store 双槽 16 行批量无损 `DFlash2` + `kVerifyMaxT=8 / kBatchVerifyMaxT=16` 双常量单流 `+0 B` 显存隔离 + 独立 `draft_stream_` 与 `ov_active` 图捕获隔离（双并发吞吐翻倍至 `~642–732 tok/s`） |
-| **`v20`** | `iter/v20` / `main` | `iter/v20` / `main` (`483a7d59daed`, **`+58` patches**) | `build-v20/` | **`0037..0058`（当前主线）**：`sm_89` 原生单拍 `1..16` 行验证核（`dense_tc` `launch_s` + `PairMat` `0 B`、`q6k_vhead` `NB=2`、`hc8_gr` 双子趟 `R=3` + 双流配对宽核、`bf16_mmvf_multi_nr` `NR=2/4`）；**`353/353` 受检核严格 `0 B` 栈帧**，`gsq-dual` 达 HTTP `652.4` / 引擎 `720.1 tok/s`（`code+code` `+25.6%`），`iq4-dual` 达 `567.0 / 631.8 tok/s` |
+| **`v20`** | `iter/v20` / `main` | `iter/v20` (`483a7d59daed`, **`+58` patches**) | `build-v20/` | **`0037..0058`（当前主线）**：`sm_89` 原生单拍 `1..16` 行验证核 + `1M` 4 段 FP32 RoPE + `16x` NVFP4 V-bias + 可选 `sm_89` Tensor Core QSA/BF16 投影 + 静态架构与 16 行微算子全矩阵门禁；**`353/353` 受检核严格 `0 B` 栈帧**，`gsq-dual` 达 HTTP `652.4` / 引擎 `720.1 tok/s` |
+| **`v20-fix3`** | `iter/v20-fix3` | `iter/v20-fix3` (`dbb309db855b`) | `build-v20-fix3/` | **当前分支修补（基于 `iter/v20`）**：统一跨平台锁存环境变量 `basalt::platform::env`（涵盖 `BASALT_QSA_PREFILL_FP32`、`BASALT_NVFP4_VBIAS`、`BASALT_BF16_MMA`、`BASALT_QSA_DEC_TC` 等全量开关）+ 启动活跃覆盖日志 + `-DBASALT_VERSION` / `--version` CLI；解耦 `BASALT_DEC_MOE_GLUE` 与 `DmRouteArgs::skip_xq` 正交 Half-1 FFN 消融；同步双仓帮助、注释、脚本与文档卫生 |
 
 ## 2. 硬件与工具链基线
 
@@ -53,14 +54,14 @@
 
 | 路径 | 角色与状态 |
 | :--- | :--- |
-| `build-basalt.sh` | **版本化构建与切换脚本**（默认 `--testing` 编译含 `dense_tc_parity`、`q6k_vhead_parity`、`hc8_parity`、`gr_parity`、`route_window_parity`、`qsa_seg_parity`、`dec_moe_parity` 在内的全部 **74 个目标**，支持 `--use v20` 与 `--list`） |
-| `run-qwen4.sh` | **统一服务启动脚本**（面向 Coding / GSQ 超长上下文 / Q5 调研 / Hermes 双并发路由 **12 套正交 v2 JSON 配置**及 `*-nvfp4`、`*-dual-nvfp4`、`*-1m-256k`、`*-1m-fp8` 零文件 CLI 叠加态，自动优先选用 `build-v20`） |
+| `build-basalt.sh` | **版本化构建与切换脚本**（默认 `--testing` 编译含 `platform_env_test`、`dense_tc_parity`、`q6k_vhead_parity`、`hc8_parity`、`gr_parity`、`route_window_parity`、`qsa_seg_parity`、`dec_moe_parity` 在内的全部 **87 个目标**，支持 `--basalt-version <VER>`、`--use v20` 与 `--list`） |
+| `run-qwen4.sh` | **统一服务启动脚本**（面向 Coding / GSQ 超长上下文 / Q5 调研 / Hermes 双并发路由 **12 套正交 v2 JSON 配置**及 `*-nvfp4`、`*-dual-nvfp4`、`*-1m-256k`、`*-1m-fp8` 零文件 CLI 叠加态，自动优先选用当前分支构建目录） |
 | `configs/qwen4-{iq4,gsq,q5}-{256k,512k,1m,dual}.json` | **12 套精简正交 v2 生产配置**（全部锁定 `"vision": "off"`、`rd=0.0` 严格无损、共享 `Q8_0` Direct PLE + `4M` 行缓存） |
 | `patch/0001..0058-*.patch` | `iter/v20` 相对 `kurryn/main@620095845f86` 的 **58 份正交纯文本 `git format-patch` 序列**（`0` 个 `.tgz`，`git am --3way` 零冲突重放 0 字节差异） |
 | `docs/reports/*_<scripts12>_<basalt12>.md` | **双仓 12 位提交哈希绑定的测试与性能报告归档目录**（最新全量 `69/69` 账本：`docs/reports/basalt_ada_test_results_iteration20_f99cab019227_483a7d59daed.md`） |
 | `docs/basalt_ada_{deployment_plan,implementation_report}_iteration20.md` | **Iteration 20 方案规划与微架构/测试体系闭环报告（`patch/0037..0058`）** |
 | `docs/archive/` | **`v15` 之前（`v1`–`v14`）全部历史部署规划、实施报告与专题评测冷归档** |
-| `tests/test-iter20.sh` | **Iteration 20 四阶段确定性门禁套件**（Stage 0 配置与 51 补丁审计、Stage 1 单测与 `353` 核 `0 B` 栈帧审计、Stage 2A `10/10` 双槽贪心逐位等价 + Stage 2B 单流 `512K` `+0 B` 隔离、Stage 3 实盘双并发 + `ov_active` + `SLEEP/WAKE`） |
+| `tests/test-iter20.sh` | **Iteration 20 四阶段确定性门禁套件**（Stage 0 配置、58 补丁、静态架构与 126 模块 Python / 12 二进制主机单测、Stage 1 全量微算子与 `353` 核 `0 B` 栈帧审计、Stage 2A `10/10` 双槽贪心逐位等价 + Stage 2B 单流 `512K` `+0 B` 隔离、Stage 3 实盘双并发 + `ov_active` + `SLEEP/WAKE`） |
 | `tests/test-capability-guard.py`、`docs/basalt_ada_capability_and_historical_guard.md` | **跨代能力防退化与最初上游 `620095845f86` 全词表 KLD/PPL 回溯验收套件与手册** |
 | `tests/bench-longctx.py`、`tests/eval-relaxed-drafting.py` | `64K -> 1,013K` 增量前缀缓存超长上下文 3-Needle 评测套件与有损投机 `relaxed-drafting` 独立编译级精度评估套件 |
 | `container/` | **无根 Podman + NVIDIA CDI 双容器隔离方案**（`basalt-ada-dev` 交互开发容器与 `basalt-ada-guest` 访客只读密钥 SSH 沙箱，已同步支持全部 12 套 `qwen4-*.json` 预设） |
@@ -74,7 +75,7 @@ cd /home/doot/repo/basalt-ada
 git fetch origin && git checkout iter/v20 && git pull --ff-only
 git -C Basalt-Ada fetch origin && git -C Basalt-Ada checkout iter/v20 && git -C Basalt-Ada pull --ff-only
 
-# 2. 编译到独立的 Basalt-Ada/build-v20/（含全部 74 个构建与 CUDA Parity 目标；若在 main 分支下重编加 --allow-mismatch）
+# 2. 编译到独立的 Basalt-Ada/build-v20/（含全部 87 个构建与 CUDA Parity 目标；若在 main 分支下重编加 --allow-mismatch）
 ./build-basalt.sh v20 --testing
 
 # 3. 运行 Iteration 20 离线门禁或完整四阶段硬件验收
@@ -96,14 +97,16 @@ git -C Basalt-Ada fetch origin && git -C Basalt-Ada checkout iter/v20 && git -C 
 import sys, glob
 sys.path.insert(0, '/home/doot/repo/basalt-ada/Basalt-Ada')
 from serve.config import build_parser, check_engine_flags, engine_flags_of, model_settings
+from serve.engine.flags import flag_value
 known = engine_flags_of('/home/doot/repo/basalt-ada/Basalt-Ada/build-v20/basalt')
 cfgs = [x for x in sorted(glob.glob('/home/doot/repo/basalt-ada/configs/*.json')) if not x.endswith('.totals.json')]
 assert len(cfgs) == 12, f'Expected 12 configs, got {len(cfgs)}'
 for p in cfgs:
     ap = build_parser()
     a, extra, file_eng, cli_eng = model_settings(ap, ['--config', p])[0]
-    check_engine_flags(file_eng, known, p)
-    print('OK:', p.split('/')[-1], 'alias=', a.alias, 'ctx=', file_eng.get('max-context'), 'kv=', file_eng.get('kv'), 'vision=', a.vision, 'parallel=', a.parallel)
+    if known is not None:
+        check_engine_flags(file_eng, known, p)
+    print('OK:', p.split('/')[-1], 'alias=', a.alias, 'ctx=', flag_value(file_eng, '--max-context'), 'kv=', flag_value(file_eng, '--kv'), 'vision=', a.vision, 'parallel=', a.parallel)
 "
 ```
 

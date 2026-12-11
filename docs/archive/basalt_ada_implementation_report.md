@@ -1,7 +1,7 @@
 # Basalt-Ada 本地工作站部署实施报告
 
 > **实施日期**：2026-12-05  
-> **参考方案**：`basalt_ada_deployment_plan.md`  
+> **参考方案**：[basalt_ada_deployment_plan.md](./basalt_ada_deployment_plan.md)  
 > **实施状态**：阶段一（零下载复用 `UD-IQ4_XS` 编译、转换、验证、基准测试与双协议联调）**已完成**；阶段二（高精度权重升级）因权重仍在下载中暂缓；Step 7（`systemd --user` 服务注册）按用户要求跳过。
 
 ---

@@ -51,7 +51,7 @@
 
 ## 3. Stage 0 & Stage 1 正确性门禁与关键算子微基准（`31/31` PASS）
 
-全部 **31 项**门禁详细结果记录于 [basalt_ada_test_results_iteration12.md](file:///home/doot/repo/basalt-ada/docs/basalt_ada_test_results_iteration12.md#L8-L74)（总计 `31/31 PASS`，无一失败）。以下摘录 3 项新增核心微基准相对 `iter/v11` 的量化对比：
+全部 **31 项**门禁详细结果记录于 `basalt_ada_test_results_iteration12.md` (`L8-L74`)（总计 `31/31 PASS`，无一失败）。以下摘录 3 项新增核心微基准相对 `iter/v11` 的量化对比：
 
 ### 3.1 Commit `0008` + `0010` 真权重 14 种量化组合微基准（`dec_moe_parity <GSQ_GGUF> --bench`）
 
@@ -150,7 +150,7 @@
 
 ## 6. Stage 4 `relaxed-drafting` 编译级精度–吞吐帕累托评测（`260` 次完整请求）
 
-在 `build-v12` `gsq`（`T=0.6`, `seeds=42..46`, `g++-15 -std=c++20 -O2 -Wall -Wextra`, `--max-tokens 6144 --reasoning-budget 3072`）上，对 `rd ∈ {0.00 (无损), 0.40, 0.35, 0.30, 0.20}` 执行全部 8 道 C++20 编译+单测题（`40` 样本/档）、4 组 32K 10 步多跳状态账本（`8` 样本/档）与 2 组 `<think>+<tool_call>` 护栏审计（`4` 样本/档），共计 **260 次请求**（完整逐题明细见 [basalt_ada_relaxed_drafting_eval_v12.md](file:///home/doot/repo/basalt-ada/docs/basalt_ada_relaxed_drafting_eval_v12.md) 与 [basalt_ada_relaxed_drafting_eval_v12.json](file:///home/doot/repo/basalt-ada/docs/basalt_ada_relaxed_drafting_eval_v12.json)）：
+在 `build-v12` `gsq`（`T=0.6`, `seeds=42..46`, `g++-15 -std=c++20 -O2 -Wall -Wextra`, `--max-tokens 6144 --reasoning-budget 3072`）上，对 `rd ∈ {0.00 (无损), 0.40, 0.35, 0.30, 0.20}` 执行全部 8 道 C++20 编译+单测题（`40` 样本/档）、4 组 32K 10 步多跳状态账本（`8` 样本/档）与 2 组 `<think>+<tool_call>` 护栏审计（`4` 样本/档），共计 **260 次请求**（完整逐题明细见 [basalt_ada_relaxed_drafting_eval_v12.md](./basalt_ada_relaxed_drafting_eval_v12.md) 与 [basalt_ada_relaxed_drafting_eval_v12.json](./basalt_ada_relaxed_drafting_eval_v12.json)）：
 
 | `rd` (`P`) | C++20 截断数 | C++20 编译率 | C++20 `Pass@1` | C++20 `Pass@5` | 32K 多跳账本 EM | `<tool_call>` 合法率 | 均值 Decode `tok/s` | 均值 `dl` | `relaxed_kept` 占比 | 相对 `rd=0.0` 提速 |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

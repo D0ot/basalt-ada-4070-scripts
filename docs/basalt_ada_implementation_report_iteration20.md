@@ -50,8 +50,8 @@
 
 1. **缺陷 #1（构建阻断）：`gr_parity` 链接缺失 `model_qwen4exp_engine`**
    - **现象**：运行 `./build-basalt.sh v20 --testing` 在链接第 67 个目标 `gr_parity` 时失败，报错 `libmodel_qwen4exp_kernels.a(fused_gr.cu.o): undefined reference to 'basalt::core::active_geometry()'`。
-   - **根因**：Patch `0039` 更新 `fused_gr.cu` 后，其目标文件引用了定义在 `model_qwen4exp_engine` 中的 `active_geometry()`，而 [CMakeLists.txt](file:///home/doot/repo/basalt-ada/Basalt-Ada/CMakeLists.txt#L1413-L1416) 仅将 `model_qwen4exp_kernels` 链接进 `gr_parity`。
-   - **修复**：在 [CMakeLists.txt](file:///home/doot/repo/basalt-ada/Basalt-Ada/CMakeLists.txt#L1415) 为 `gr_parity` 增加 `model_qwen4exp_engine`。修复后 67/67 目标全编通过，`gr_parity --selftest` 含 `max-T=16` LDS 发射与动态 CUDA Graph 回放全部 PASS（`0 failures`）。
+   - **根因**：Patch `0039` 更新 `fused_gr.cu` 后，其目标文件引用了定义在 `model_qwen4exp_engine` 中的 `active_geometry()`，而 `CMakeLists.txt` (`L1413-L1416`) 仅将 `model_qwen4exp_kernels` 链接进 `gr_parity`。
+   - **修复**：在 `CMakeLists.txt` (`L1415`) 为 `gr_parity` 增加 `model_qwen4exp_engine`。修复后 67/67 目标全编通过，`gr_parity --selftest` 含 `max-T=16` LDS 发射与动态 CUDA Graph 回放全部 PASS（`0 failures`）。
 
 2. **缺陷 #2（严重性能回退 + 7 个核函数栈溢出）：`hc8_gr.cu` 9..16 行宽核 L2 放大、152 KiB SASS 指令缓存抖动与寄存器溢出**
    - **现象**：
@@ -60,26 +60,26 @@
    - **根因（经独立 SASS 反汇编与微基准分解定位）**：
      - **`hc8_down`（`44.57 us`）**：原版 `TB=9..16` 将每 CTA 处理行数从 `R=3` 降至 `R=2`，CTA 数量由 `87` 激增至 `130`，导致 `130 CTA × 512 KiB (xn) = 66.6 MB` L2 重复读取，同时寄存器暴涨至 `REG=168`（仅 1 CTA/SM 驻留）。
      - **`hc8_up_q8`（`33.56 us`）**：原版对 `c=0..3` 四流与 `lo` 加载全部 `#pragma unroll`，生成了 **`19,030` 行 SASS（`152 KiB` 代码体！）** 彻底撑爆 SM L0/L1 指令缓存，同时每条流独立重读 4 遍 `slo4` `LDS.128` 共享内存。
-   - **修复**（[hc8_gr.cu](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/hc8_gr.cu#L360-L966)）：
-     - 保留 `TB = 1..8` 原有高效单趟核不变，仅对 `hc8_down_kernel<6, 3, true>` 固定 `kMinFast = 4`（[L925-L927](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/hc8_gr.cu#L925-L927)）消除 `8 B` 溢出。
-     - 为 `TB = 9..16` 新增单发射两子趟核 **`hc8_down_wide_kernel<TB, R=3, FastXn, FastXn ? 3 : 2>`**（[L360](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/hc8_gr.cu#L360)）：在单次启动内将 16 列分为编译期 `<= 8` 列两趟执行，保持 `R = 3`（87 CTAs，削减 `xn` L2 流量 `1.5×`，第二趟 `w_down` 全命中 36 MiB L2），耗时由 `44.57 us` 降至 **`30.11 us`**、`STACK = 0 B`。
-     - 为 `TB = 9..16` 新增 **`hc8_up_wide_kernel<TB>`**（[L818](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/hc8_gr.cu#L818)）与 **`hc8_up_q8_wide_kernel<TB, IEEE_Q8>`**（[L835](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/hc8_gr.cu#L835)）：移除外层过度展开（`#pragma unroll 1`）将 SASS 代码体压回指令缓存内，并在 `lr == 256`（`ng == 8`）热路径上按 `(c0, c0+1)` 双流配对加载 `slo4`（权重只读一次、`LDS.128` 减半，同时保留 `ng != 8` 与奇数 `hc` 通用回退分支），耗时由 `33.56 us` 降至 **`24.64 us`**、`STACK = 0 B`。
+   - **修复**（`hc8_gr.cu` (`L360-L966`)）：
+     - 保留 `TB = 1..8` 原有高效单趟核不变，仅对 `hc8_down_kernel<6, 3, true>` 固定 `kMinFast = 4`（`hc8_gr.cu:L925-L927`）消除 `8 B` 溢出。
+     - 为 `TB = 9..16` 新增单发射两子趟核 **`hc8_down_wide_kernel<TB, R=3, FastXn, FastXn ? 3 : 2>`**（`hc8_gr.cu:L360`）：在单次启动内将 16 列分为编译期 `<= 8` 列两趟执行，保持 `R = 3`（87 CTAs，削减 `xn` L2 流量 `1.5×`，第二趟 `w_down` 全命中 36 MiB L2），耗时由 `44.57 us` 降至 **`30.11 us`**、`STACK = 0 B`。
+     - 为 `TB = 9..16` 新增 **`hc8_up_wide_kernel<TB>`**（`hc8_gr.cu:L818`）与 **`hc8_up_q8_wide_kernel<TB, IEEE_Q8>`**（`hc8_gr.cu:L835`）：移除外层过度展开（`#pragma unroll 1`）将 SASS 代码体压回指令缓存内，并在 `lr == 256`（`ng == 8`）热路径上按 `(c0, c0+1)` 双流配对加载 `slo4`（权重只读一次、`LDS.128` 减半，同时保留 `ng != 8` 与奇数 `hc` 通用回退分支），耗时由 `33.56 us` 降至 **`24.64 us`**、`STACK = 0 B`。
    - **验证**：`2048×256 T=16 cold+q8` 从 **`87.15 us -> 54.36 us`（`1.60×` 提速，反超 `v19` 两拍 `20.1 us`）**；`2560×320 T=16` 从 `119.5 -> 83.7 us`；全量 `hc8_parity`（含 `null-xn`、FTZ 与 IEEE inline `q8_1`）100% bitwise PASS。
 
 3. **缺陷 #3（性能回退）：`bf16_f32_mmvf_multi_kernel` 16 行激活超 128 KiB 击穿 SM L1**
    - **现象**：`--profile` 显示 10 层 QSA `q8+kv-idx`（含 `wq` `dense_tc` + `wk/wv/wiq/wik` `bf16_mmvf_multi`）在 Run 1 中完全没有收益（`1.07 -> 1.10 ms`）。独立微基准测得 `2048×512 T=16` 高达 **`39.34 us`**，反慢于 `v19` 两拍 `29.11 us`（`+10.2 us/次`，40 次即 `+0.41 ms/win`）。
    - **根因**：单行单 CTA 核 `bf16_f32_mmvf_multi_kernel<256, 16>` 每个 CTA 遍历 `16 × 2048 × 4 B = 128 KiB` 激活向量 `x`，超过了 `sm_89` 128 KiB 统一缓存扣除 smem 后的有效 L1 容量（`~116 KiB`），512 个 CTA 彼此逐出 L1 造成 `65.5 MB` L2 重复搬运（而权重矩阵自身仅 `2 MB`）。
-   - **修复**：在 [native_bf16.cu](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/kernels/cuda/native_bf16.cu#L127-L231) 中保持 `n_tok <= 8` 原核不动，为 `9..16` 行新增多输出行激活复用核 **`bf16_f32_mmvf_multi_nr_kernel<BLOCK_SIZE, NR, NT>`**（`9..12` 行用 `NR=2`；`13..16` 行在 `n_out >= 184` 时用 `NR=4`，否则 `NR=2`），在寄存器内将每次 `float2` 激活读取复用至 `NR` 行（严格保留 `BLOCK_SIZE` 步进、`__fmaf_rn` 顺序与归约树以保证逐位等价），将 `x` 缓存压力砍低 `4×`；同步在 [route_window_parity.cpp](file:///home/doot/repo/basalt-ada/Basalt-Ada/tests/models/qwen4exp/kernels/route_window_parity.cpp#L31-L32) 将单元测试覆盖扩充至 `n_out ∈ {256, 512, 129, 1}`、`T ∈ {2..16}`。
+   - **修复**：在 `native_bf16.cu` (`L127-L231`) 中保持 `n_tok <= 8` 原核不动，为 `9..16` 行新增多输出行激活复用核 **`bf16_f32_mmvf_multi_nr_kernel<BLOCK_SIZE, NR, NT>`**（`9..12` 行用 `NR=2`；`13..16` 行在 `n_out >= 184` 时用 `NR=4`，否则 `NR=2`），在寄存器内将每次 `float2` 激活读取复用至 `NR` 行（严格保留 `BLOCK_SIZE` 步进、`__fmaf_rn` 顺序与归约树以保证逐位等价），将 `x` 缓存压力砍低 `4×`；同步在 `route_window_parity.cpp` (`L31-L32`) 将单元测试覆盖扩充至 `n_out ∈ {256, 512, 129, 1}`、`T ∈ {2..16}`。
    - **验证**：`2048×512 T=16` 从 **`39.34 us -> 24.62 us`（`1.60×` 提速）**，`T=12` 从 `22.52 -> 19.42 us`，QSA `q8+kv-idx` 实盘从 `1.10 -> 0.82 ms`（`-0.28 ms`），`STACK = 0 B`，`route_window_parity` 全量 bit-identical PASS。
 
 4. **缺陷 #4（微架构 L1 饥饿 + 12 个 `dense_tc*` 内核栈溢出）：`dense_tc.cu` `sm_89` 策略与栈帧清零**
    - **现象**：
      1. 整块 `cp.async` 核 `launch_tile` 在 `sm_89`（100 KiB/SM、无 TMA）下 `NB=2` 时单 CTA 占用 `45 KiB` 共享内存（2 CTA/SM = `90 KiB`），仅留 `28 KiB` L1 无法容纳 `36 KiB` 的 16 列 `q8_1` 激活；反观 3 阶段分块流式核 `launch_s` 仅占 `12–15 KiB` 共享内存（4–6 CTA/SM + `>=64 KiB` L1），实测在 `T=1..16` 全范围均快于 `launch_tile`（如 `Q4_K 2048×8192`: `T=8 35.82 -> 33.12 us`, `T=16 50.12 -> 40.35 us`）。
      2. `cuobjdump` 全量核对暴露出 12 个 `dense_tc*` 栈溢出：`dense_tc_kernel<13,3,1,1,1>`（`Q5_K NB=1`, `8 B`）、`dense_tc_tile_kernel<11,0,*,2>`（`Q3_K NB=2`, `8 B`），以及长期潜伏在 `dense_tc_pair_block` 的 10 个 `dense_tc_pair_kernel` 实例化均含 **`48 B` 栈帧**（因 `const PairMat& m = second ? m1 : m0;` 对两个 24 B 值参结构体取引用，迫使 `nvcc` 将 `m0, m1` 物化到局部内存）。
-   - **修复**（[dense_tc.cu](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/dense_tc.cu)）：
-     - 将 `sm_80/sm_89` 分支的 `dense_tc_tile_max_smem()` 设为 `0`（[L1350-L1358](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/dense_tc.cu#L1350-L1358)），默认走高 L1 余量的 `launch_s`（保留 `BASALT_DTC_TILE=1` 环境变量供 A/B 对照），`sm_90+` TMA 路径保持原样。
-     - 为 `dense_tc_kernel<13,3,1,1,1>` 指定 `__launch_bounds__(MT*KS*128, 5)`（[L558](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/dense_tc.cu#L558)）、为 `dense_tc_tile_kernel` 指定 `__launch_bounds__(256, 1)`（[L774](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/dense_tc.cu#L774)），消除两处 `8 B` 寄存器溢出。
-     - 将 `dense_tc_pair_block` 中 3 处 `const PairMat& m = second ? m1 : m0;` 替换为纯标量三目选择（[L1019-L1169](file:///home/doot/repo/basalt-ada/Basalt-Ada/src/models/qwen4exp/kernels/dense_tc.cu#L1019-L1169)），彻底消除 10 个 `dense_tc_pair_kernel` 的 `48 B` 局部栈物化。
+   - **修复**（`dense_tc.cu`）：
+     - 将 `sm_80/sm_89` 分支的 `dense_tc_tile_max_smem()` 设为 `0`（`dense_tc.cu:L1350-L1358`），默认走高 L1 余量的 `launch_s`（保留 `BASALT_DTC_TILE=1` 环境变量供 A/B 对照），`sm_90+` TMA 路径保持原样。
+     - 为 `dense_tc_kernel<13,3,1,1,1>` 指定 `__launch_bounds__(MT*KS*128, 5)`（`dense_tc.cu:L558`）、为 `dense_tc_tile_kernel` 指定 `__launch_bounds__(256, 1)`（`dense_tc.cu:L774`），消除两处 `8 B` 寄存器溢出。
+     - 将 `dense_tc_pair_block` 中 3 处 `const PairMat& m = second ? m1 : m0;` 替换为纯标量三目选择（`dense_tc.cu:L1019-L1169`），彻底消除 10 个 `dense_tc_pair_kernel` 的 `48 B` 局部栈物化。
    - **验证**：`dense_tc_parity`（全部 53 个单矩阵 + 16 个成对矩阵 across `T=1..16`）100% bitwise PASS，全部 `dense_tc*` 内核严格 **`0 B` STACK**。
 
 ### 1.2 外层验收脚本修复（[tests/test-iter20.sh](../tests/test-iter20.sh)）
