@@ -4,9 +4,6 @@ set -euo pipefail
 if [[ "${BASALT_PRECISION_MODE:-fp32-exact}" == "fast-mma" ]]; then
   export BASALT_BF16_MMA="${BASALT_BF16_MMA:-1}"
   export BASALT_QSA_DEC_TC="${BASALT_QSA_DEC_TC:-1}"
-else
-  export BASALT_BF16_MMA="${BASALT_BF16_MMA:-0}"
-  export BASALT_QSA_DEC_TC="${BASALT_QSA_DEC_TC:-0}"
 fi
 
 WORKSPACE="${WORKSPACE:-/home/doot/repo/basalt-ada}"
@@ -42,23 +39,24 @@ Available modes (default: iq4):
      iq4 | code | 256k | default          configs/qwen4-iq4-256k.json (256K int8 + DFlash2 + Direct Q8_0 PLE)
      iq4-512k | 512k                      configs/qwen4-iq4-512k.json (512K unrotated nvfp4 + fp32 indexer)
      iq4-1m | 1m | code-1m                configs/qwen4-iq4-1m.json   (1M streamed nvfp4 + 128K hot VRAM window)
-     iq4-dual | hermes | dual             configs/qwen4-iq4-dual.json (parallel=2 + 16-row single-beat DFlash2)
+     iq4-dual | hermes | dual             configs/qwen4-iq4-dual.json (parallel=2 + 256K unrotated nvfp4 + fp32 indexer + 16-row DFlash2)
 
   2. GSQ-RCO-IQ3_XXS (High-residency 3.25-bpw RCO):
      gsq | iq3 | gsq-256k                 configs/qwen4-gsq-256k.json (256K int8 + ~7,333 VRAM slots)
      gsq-512k | iq3-512k                  configs/qwen4-gsq-512k.json (512K unrotated nvfp4 + 7,549 VRAM slots)
      gsq-1m | iq3-1m                      configs/qwen4-gsq-1m.json   (1M streamed nvfp4 + ~5,818 VRAM slots)
-     gsq-dual | gsq-hermes | iq3-dual     configs/qwen4-gsq-dual.json (parallel=2 + 16-row single-beat DFlash2)
+     gsq-dual | gsq-hermes | iq3-dual     configs/qwen4-gsq-dual.json (parallel=2 + 256K unrotated nvfp4 + fp32 indexer + 16-row DFlash2)
 
   3. UD-Q5_K_XL (5-bit Research & Deep Learning):
      q5 | research | q5-256k              configs/qwen4-q5-256k.json  (256K int8 + Direct Q8_0 PLE)
      q5-512k                              configs/qwen4-q5-512k.json  (512K unrotated nvfp4 + fp32 indexer)
      q5-1m | research-1m                  configs/qwen4-q5-1m.json    (1M streamed nvfp4 + 128K hot VRAM window)
-     q5-dual | q5-hermes                  configs/qwen4-q5-dual.json  (parallel=2 + 16-row single-beat DFlash2)
+     q5-dual | q5-hermes                  configs/qwen4-q5-dual.json  (parallel=2 + 256K unrotated nvfp4 + fp32 indexer + 16-row DFlash2)
 
   4. Zero-file CLI overlays:
      {iq4,gsq,q5}-nvfp4                   256K + --kv nvfp4 --qsa-idx fp32
-     {iq4,gsq,q5}-dual-nvfp4              dual 256K + --kv nvfp4 --qsa-idx fp32
+     {iq4,gsq,q5}-dual-int8               dual 256K + --kv int8 --qsa-idx fp32 (int8 dual-slot A/B baseline)
+     {iq4,gsq,q5}-dual-nvfp4              compatibility aliases for default *-dual (256K nvfp4 + fp32 indexer)
      {iq4,gsq,q5}-1m-256k                 1M streamed + --kv-resident 262144 (256K hot window)
      {iq4,gsq,q5}-1m-fp8                  1M streamed + --qsa-idx fp8
      {iq4,gsq,q5}-mtp                     256K + --drafter mtp
@@ -68,6 +66,7 @@ Optional environment variables:
   HOST=0.0.0.0                            Bind address inside container
   PORT=8080                               Bind port inside container
   BASALT_MODEL=/mnt/storage/doot/models/basalt/xxx.basalt
+  BASALT_PLE_MODEL=/mnt/storage/...|self|none|off  Override external PLE model (`self` embedded, `none`/`off` --no-ple-model)
   LOG_FILE=./container/runtime/serve.log  Tee stdout/stderr to a log file
 
 Examples:
@@ -122,6 +121,9 @@ case "$MODE" in
     MODE_OVERRIDES+=(--qsa-idx fp8) ;;
   iq4-dual|hermes|dual|parallel|p2|dual-cache)
     CFG="$CFG_DIR/qwen4-iq4-dual.json"; CANON_MODE="iq4-dual"; TIER="iq4" ;;
+  iq4-dual-int8|hermes-int8|dual-int8)
+    CFG="$CFG_DIR/qwen4-iq4-dual.json"; CANON_MODE="iq4-dual-int8"; TIER="iq4"
+    MODE_OVERRIDES+=(--kv int8 --qsa-idx fp32) ;;
   iq4-dual-nvfp4|hermes-nvfp4|dual-nvfp4)
     CFG="$CFG_DIR/qwen4-iq4-dual.json"; CANON_MODE="iq4-dual-nvfp4"; TIER="iq4"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
@@ -149,6 +151,9 @@ case "$MODE" in
     MODE_OVERRIDES+=(--qsa-idx fp8) ;;
   gsq-dual|gsq-hermes|iq3-dual)
     CFG="$CFG_DIR/qwen4-gsq-dual.json"; CANON_MODE="gsq-dual"; TIER="gsq" ;;
+  gsq-dual-int8|gsq-hermes-int8|iq3-dual-int8)
+    CFG="$CFG_DIR/qwen4-gsq-dual.json"; CANON_MODE="gsq-dual-int8"; TIER="gsq"
+    MODE_OVERRIDES+=(--kv int8 --qsa-idx fp32) ;;
   gsq-dual-nvfp4|gsq-hermes-nvfp4|iq3-dual-nvfp4)
     CFG="$CFG_DIR/qwen4-gsq-dual.json"; CANON_MODE="gsq-dual-nvfp4"; TIER="gsq"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
@@ -176,6 +181,9 @@ case "$MODE" in
     MODE_OVERRIDES+=(--qsa-idx fp8) ;;
   q5-dual|q5-hermes|q5-p2|q5-parallel)
     CFG="$CFG_DIR/qwen4-q5-dual.json"; CANON_MODE="q5-dual"; TIER="q5" ;;
+  q5-dual-int8|q5-hermes-int8)
+    CFG="$CFG_DIR/qwen4-q5-dual.json"; CANON_MODE="q5-dual-int8"; TIER="q5"
+    MODE_OVERRIDES+=(--kv int8 --qsa-idx fp32) ;;
   q5-dual-nvfp4|q5-hermes-nvfp4)
     CFG="$CFG_DIR/qwen4-q5-dual.json"; CANON_MODE="q5-dual-nvfp4"; TIER="q5"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
@@ -224,46 +232,151 @@ cleanup() {
   [[ -n "$TMP_CFG" && -f "$TMP_CFG" ]] && rm -f "$TMP_CFG"
 }
 
-if [[ -n "${BASALT_MODEL:-}" ]]; then
-  if [[ ! -f "$BASALT_MODEL" ]]; then
+if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
+  if [[ -n "${BASALT_MODEL:-}" && ! -f "$BASALT_MODEL" ]]; then
     echo "[basalt-serve] BASALT_MODEL not found: $BASALT_MODEL" >&2
     exit 1
   fi
-  MODEL_BASE="$(basename "$BASALT_MODEL")"
-  PROFILE_SAVE="$PROFILE_DIR/${MODEL_BASE}.prof"
+  if [[ -n "${BASALT_PLE_MODEL:-}" && "${BASALT_PLE_MODEL}" != "self" && "${BASALT_PLE_MODEL}" != "none" && "${BASALT_PLE_MODEL}" != "off" && ! -f "$BASALT_PLE_MODEL" ]]; then
+    echo "[basalt-serve] BASALT_PLE_MODEL not found: $BASALT_PLE_MODEL" >&2
+    exit 1
+  fi
+  if [[ -n "${BASALT_MODEL:-}" ]]; then
+    MODEL_BASE="$(basename "$BASALT_MODEL")"
+    PROFILE_SAVE="$PROFILE_DIR/${MODEL_BASE}.prof"
+  fi
   TMP_CFG="$(mktemp /tmp/basalt-container-config-XXXXXX.json)"
   trap cleanup EXIT INT TERM
-  "$PY" - "$CFG" "$TMP_CFG" "$BASALT_MODEL" "$PROFILE_SAVE" <<'PYEOF'
-import json, sys
-src, dst, model, prof_save = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+  "$PY" - "$CFG" "$TMP_CFG" "${BASALT_MODEL:-}" "$PROFILE_SAVE" "${BASALT_PLE_MODEL:-}" "$BASALT_DIR" <<'PYEOF'
+import json, os, pathlib, sys
+src, dst, model, prof_save, ple_model, basalt_dir = sys.argv[1:7]
+sys.path.insert(0, basalt_dir)
+base_paths = {
+    "api-key-file", "tls-cert", "tls-key", "totals-file",
+    "model", "mmproj", "draft-model", "ple-model",
+    "expert-profile", "expert-profile-save", "conversation-cache-dir", "control-vector",
+}
+try:
+    from serve.config import CONFIG_PATHS, ENGINE_CONFIG_PATHS
+    path_keys = base_paths | set(CONFIG_PATHS) | set(ENGINE_CONFIG_PATHS)
+except Exception:
+    path_keys = base_paths
+src_dir = os.path.dirname(os.path.abspath(src))
+
+def norm_one(v: str) -> str:
+    if not v:
+        return v
+    exp = os.path.expanduser(v)
+    return exp if os.path.isabs(exp) else os.path.normpath(os.path.join(src_dir, exp))
+
+def norm_section(sec):
+    if not isinstance(sec, dict):
+        return
+    for raw_k, val in list(sec.items()):
+        if not isinstance(raw_k, str):
+            continue
+        canon = raw_k.strip().lower().replace("_", "-")
+        if canon == "control-vector-scaled":
+            if isinstance(val, str) and ":" in val:
+                p, _, sc = val.rpartition(":")
+                if p:
+                    sec[raw_k] = f"{norm_one(p)}:{sc}"
+            elif isinstance(val, list):
+                sec[raw_k] = [f"{norm_one(x.rpartition(':')[0])}:{x.rpartition(':')[2]}" if isinstance(x, str) and ":" in x and x.rpartition(":")[0] else x for x in val]
+        elif canon in path_keys:
+            if isinstance(val, str) and val:
+                sec[raw_k] = norm_one(val)
+            elif isinstance(val, list):
+                sec[raw_k] = [norm_one(x) if isinstance(x, str) and x else x for x in val]
+
 with open(src, "r", encoding="utf-8") as f:
     data = json.load(f)
-data["models"][0]["model"] = model
-if "expert-profile-save" in data["models"][0]:
-    data["models"][0]["expert-profile-save"] = prof_save
+norm_section(data)
+norm_section(data.get("server"))
+norm_section(data.get("engine"))
+for entry in (data.get("models") or []):
+    norm_section(entry)
+
+m = data["models"][0] if isinstance(data.get("models"), list) and data["models"] else data
+def find_key(sec, target):
+    for k in list(sec.keys()):
+        if isinstance(k, str) and k.strip().lower().replace("_", "-") == target:
+            return k
+    return None
+
+if model:
+    mk = find_key(m, "model") or "model"
+    m[mk] = os.path.abspath(model)
+    eps_k = find_key(m, "expert-profile-save")
+    if eps_k is not None:
+        m[eps_k] = prof_save
+    ple_k = find_key(m, "ple-model")
+    if not ple_model and ple_k is not None and isinstance(m.get(ple_k), str) and not os.path.isfile(m[ple_k]):
+        sib = pathlib.Path(m[mk]).parent / os.path.basename(m[ple_k])
+        if sib.is_file():
+            m[ple_k] = str(sib)
+        else:
+            m.pop(ple_k, None)
+ple_k = find_key(m, "ple-model")
+if ple_model in ("self", "none", "off"):
+    if ple_k is not None:
+        m.pop(ple_k, None)
+    if ple_model in ("none", "off"):
+        m["no-ple-model"] = True
+elif ple_model:
+    m[ple_k or "ple-model"] = os.path.abspath(ple_model)
 with open(dst, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2, ensure_ascii=False)
 PYEOF
   CFG="$TMP_CFG"
 fi
 
+is_loopback_host() {
+  "$PY" - "$1" <<'PYLB'
+import ipaddress, sys
+v = (sys.argv[1] or "").strip().lower()
+if v.startswith("[") and v.endswith("]"):
+    v = v[1:-1]
+v = v.rstrip(".")
+if v == "localhost":
+    sys.exit(0)
+try:
+    ip = ipaddress.ip_address(v)
+    sys.exit(0 if (getattr(ip, "ipv4_mapped", None) or ip).is_loopback else 1)
+except ValueError:
+    sys.exit(1)
+PYLB
+}
+
 AUTH_ARGS=()
 HAS_CLI_AUTH=0
-for arg in "$@"; do
+EFFECTIVE_HOST="$HOST"
+idx=0
+CLI_ARR=("$@")
+while (( idx < ${#CLI_ARR[@]} )); do
+  arg="${CLI_ARR[$idx]}"
   case "$arg" in
     --api-key|--api-key=*|--api-key-file|--api-key-file=*|--allow-unauthenticated)
       HAS_CLI_AUTH=1 ;;
+    --host)
+      if (( idx + 1 < ${#CLI_ARR[@]} )); then
+        EFFECTIVE_HOST="${CLI_ARR[$((idx + 1))]}"
+      fi ;;
+    --host=*)
+      EFFECTIVE_HOST="${arg#--host=}" ;;
   esac
+  idx=$((idx + 1))
 done
+_allow_unauth_lc="$(printf '%s' "${BASALT_ALLOW_UNAUTHENTICATED:-0}" | tr '[:upper:]' '[:lower:]')"
 if [[ "$HAS_CLI_AUTH" -eq 0 ]]; then
   if [[ -n "${BASALT_API_KEY_FILE:-}" ]]; then
     AUTH_ARGS+=(--api-key-file "$BASALT_API_KEY_FILE")
   elif [[ -n "${BASALT_API_KEY:-}" ]]; then
     AUTH_ARGS+=(--api-key "$BASALT_API_KEY")
-  elif [[ "${BASALT_ALLOW_UNAUTHENTICATED:-0}" == "1" ]]; then
+  elif [[ "$_allow_unauth_lc" == "1" || "$_allow_unauth_lc" == "true" || "$_allow_unauth_lc" == "on" || "$_allow_unauth_lc" == "yes" ]]; then
     AUTH_ARGS+=(--allow-unauthenticated)
-  elif [[ "$HOST" != "127.0.0.1" && "$HOST" != "localhost" && "$HOST" != "::1" ]]; then
-    echo "[basalt-serve] ERROR: Refusing to bind non-loopback HOST=$HOST without authentication." >&2
+  elif ! is_loopback_host "$EFFECTIVE_HOST"; then
+    echo "[basalt-serve] ERROR: Refusing to bind non-loopback HOST=$EFFECTIVE_HOST without authentication." >&2
     echo "[basalt-serve] Pass --api-key KEY (or BASALT_API_KEY / BASALT_API_KEY_FILE), set HOST=127.0.0.1, or set BASALT_ALLOW_UNAUTHENTICATED=1." >&2
     exit 2
   fi

@@ -552,7 +552,7 @@ wait_http_ready() {
 # ------------------------------------------------------------------------------
 echo "[Stage 0] Validating 12 JSON presets (isolated prof/cache, temp=1.0, dual nvfp4+fp32, 1M kv-resident=131072), orthogonal patches, and offline tests..."
 
-run_gate "12-config serve.config + dual parallel=2 + 57-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "12-config serve.config + dual parallel=2 + 61-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, os, pathlib, subprocess, sys
 
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
@@ -609,7 +609,7 @@ assert len(set(all_caches)) == 3 and all(len(v) == 1 for v in caches_by_fam.valu
 
 patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
 tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
-assert len(patches) >= 57, f"Expected >= 57 orthogonal topic patches (0001..0057+) in patch/, found {len(patches)}"
+assert len(patches) >= 61, f"Expected >= 61 orthogonal topic patches (0001..0061+) in patch/, found {len(patches)}"
 if (basalt_dir / ".git").exists():
     rev = subprocess.run(
         ["git", "-C", str(basalt_dir), "rev-list", "--count", "620095845f868e4cb618fd3e092905a35fe31ecb..HEAD"],
@@ -782,7 +782,7 @@ print("OK: run-qwen4.sh forwards non-group SIGTERM, preserves pure-LOG_FILE & fa
 PYEOF
 
 gate_host_cpp_unit_suite() {
-  bash -n "$ROOT/run-qwen4.sh" "$ROOT/build-basalt.sh" "$ROOT/tests/test-iter20.sh" "$ROOT/tests/test-iter20-fix2.sh"
+  bash -n "$ROOT/run-qwen4.sh" "$ROOT/build-basalt.sh" "$ROOT/container/scripts/basalt-serve" "$ROOT/tests/test-iter20.sh" "$ROOT/tests/test-iter20-fix2.sh"
   local tdir
   tdir="$(mktemp -d "${TMPDIR:-/tmp}/basalt-v20-host-XXXXXX")"
   trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$tdir"' RETURN
@@ -877,10 +877,56 @@ PYRUN
     "$tdir/platform_env_test"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/serve/draft_round_state_test.cpp" -o "$tdir/draft_round_state_test"
     "$tdir/draft_round_state_test"
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/platform/compiler_test.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/platform_compiler_test"
+    "$tdir/platform_compiler_test"
   fi
+  "$PY" - "$ROOT" "$tdir" "$BASALT_DIR" <<'PYWRAP'
+import json, os, pathlib, subprocess, sys
+root, tdir, bdir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+# 1. Verify build-basalt.sh has no .bin-backup or BIN_DIR unlink logic on --no-activate
+bb_txt = (root / "build-basalt.sh").read_text(encoding="utf-8")
+assert ".bin-backup-" not in bb_txt and "rm -f \"${SHIPPED_EXES[@]/#/$BIN_DIR/}\"" not in bb_txt, "build-basalt.sh still mutates BIN_DIR"
+# 2. Verify run-qwen4.sh default fp32-exact mode leaves BASALT_BF16_MMA / BASALT_QSA_DEC_TC unset, fast-mma sets =1, and iq4-dual-int8 sets --kv int8
+env_dump_bin = tdir / "envbin"
+env_dump_bin.mkdir(exist_ok=True)
+(env_dump_bin / "basalt").write_text(
+    "#!/usr/bin/env python3\nimport json, os, sys\n"
+    "print(json.dumps({'argv': sys.argv[1:], 'bf16': os.environ.get('BASALT_BF16_MMA'), 'qsa_tc': os.environ.get('BASALT_QSA_DEC_TC')}))\n",
+    encoding="utf-8",
+)
+(env_dump_bin / "basalt").chmod(0o755)
+clean_env = {k: v for k, v in os.environ.items() if k not in ("BASALT_BF16_MMA", "BASALT_QSA_DEC_TC", "BASALT_PRECISION_MODE", "BASALT_MODEL", "BASALT_PLE_MODEL", "LOG_FILE")}
+clean_env["BASALT_DIR"] = str(bdir)
+r_def = json.loads(subprocess.check_output([str(root / "run-qwen4.sh"), "--build", str(env_dump_bin), "iq4-dual-int8"], env=clean_env, text=True).strip())
+assert r_def["bf16"] is None and r_def["qsa_tc"] is None, f"fp32-exact polluted env: {r_def}"
+assert "--kv" in r_def["argv"] and r_def["argv"][r_def["argv"].index("--kv") + 1] == "int8", r_def["argv"]
+fast_env = dict(clean_env, BASALT_PRECISION_MODE="fast-mma")
+r_fast = json.loads(subprocess.check_output([str(root / "run-qwen4.sh"), "--build", str(env_dump_bin), "iq4"], env=fast_env, text=True).strip())
+assert r_fast["bf16"] == "1" and r_fast["qsa_tc"] == "1", f"fast-mma missing =1 exports: {r_fast}"
+# 3. Verify container/scripts/basalt-serve loopback CIDR (127.0.0.2 allowed, 0.0.0.0 refused without key) + BASALT_PLE_MODEL=none
+c_bdir = tdir / "c_basalt"
+(c_bdir / "bin").mkdir(parents=True, exist_ok=True)
+(c_bdir / "bin" / "basalt").write_text(
+    "#!/usr/bin/env python3\nimport json, os, pathlib, sys\n"
+    "if '--version' in sys.argv: sys.exit(0)\n"
+    "cfg_p = sys.argv[sys.argv.index('--config') + 1]\n"
+    "print(json.dumps({'argv': sys.argv[1:], 'cfg': json.loads(pathlib.Path(cfg_p).read_text()), 'bf16': os.environ.get('BASALT_BF16_MMA')}))\n",
+    encoding="utf-8",
+)
+(c_bdir / "bin" / "basalt").chmod(0o755)
+c_env = dict(clean_env, WORKSPACE=str(root), BASALT_DIR=str(c_bdir), BASALT_PYTHON=sys.executable, RUNTIME_DIR=str(tdir / "c_rt"))
+bad_res = subprocess.run([str(root / "container/scripts/basalt-serve"), "iq4"], env=dict(c_env, HOST="0.0.0.0"), capture_output=True, text=True)
+assert bad_res.returncode == 2, f"Expected HOST=0.0.0.0 without auth to fail with 2, got {bad_res.returncode}"
+ok_res = subprocess.check_output([str(root / "container/scripts/basalt-serve"), "iq4-dual-int8"], env=dict(c_env, HOST="127.0.0.2", BASALT_PLE_MODEL="none"), text=True)
+c_parsed = json.loads(ok_res.strip())
+assert c_parsed["bf16"] is None and c_parsed["cfg"]["models"][0].get("no-ple-model") is True, c_parsed
+assert "ple-model" not in c_parsed["cfg"]["models"][0], c_parsed["cfg"]["models"][0]
+assert "--kv" in c_parsed["argv"] and c_parsed["argv"][c_parsed["argv"].index("--kv") + 1] == "int8", c_parsed["argv"]
+print("Wrapper env cleanliness, *-dual-int8, container loopback CIDR & BASALT_PLE_MODEL, and build-basalt safety OK")
+PYWRAP
 }
 
-run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/AVX-512 unit suite (11 binaries)" gate_host_cpp_unit_suite
+run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/AVX-512 unit suite (12 binaries)" gate_host_cpp_unit_suite
 
 if [[ "$STAGE0_ONLY" -eq 1 ]]; then
   synthesize_report "$WORK_DIR" "$OUT_MD" "$RUNNER"

@@ -1,0 +1,311 @@
+From ee820c8ce498c167ea36aaa62a142420fdd6401a Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 20:59:43 +0000
+Subject: [PATCH 60/61] refactor(cpu): remove unreferenced kq_avx512_bf16
+ router dot compilation unit
+
+- Drop zero-caller src/kernels/cpu/kq_avx512_bf16.cpp, bf16_rows_dot_multi_avx512_bf16,
+  cpu_avx512_bf16_ok(), and _isa_avx512bf16_flags across CMakeLists.txt, cmake/arm64.cmake,
+  kq_avx512.hpp, kq_avx2.cpp, x86_absent.cpp, expert_layout.{hpp,cpp}, and router_dot_parity.cpp;
+  BF16 router dot products remain served by 16-wide ZMM FP32 FMA bf16_rows_dot_multi_avx512.
+- Preserve the MSVC CPUID leaf-7 subleaf-1 probe fix in platform::cpu_has_avx512_bf16()
+  used by vision gemm_cpu_avx512.
+---
+ CMakeLists.txt                               |   5 +-
+ cmake/arm64.cmake                            |   2 +-
+ include/basalt/kernels/cpu/expert_layout.hpp |   2 -
+ include/basalt/kernels/cpu/kq_avx512.hpp     |   5 +-
+ src/kernels/cpu/expert_layout.cpp            |   5 -
+ src/kernels/cpu/kq_avx2.cpp                  |   5 -
+ src/kernels/cpu/kq_avx512_bf16.cpp           | 136 -------------------
+ src/kernels/cpu/x86_absent.cpp               |   3 -
+ tests/kernels/cpu/router_dot_parity.cpp      |   6 +-
+ 9 files changed, 5 insertions(+), 164 deletions(-)
+ delete mode 100644 src/kernels/cpu/kq_avx512_bf16.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 16a1208..7929332 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -109,14 +109,12 @@ endfunction()
+ # alone because -mavx2 and -mavx512* do not enable BMI2 either, so that branch is out on both platforms.
+ if(MSVC)
+   set(_isa_avx512_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1;-D__AVX512VBMI__=1")
+-  set(_isa_avx512bf16_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512BF16__=1")
+   set(_isa_avx2_flags "/arch:AVX2;-D__F16C__=1")
+   set(_isa_avxvnni_flags "/arch:AVX2;-D__F16C__=1")
+   set(_isa_avxvnniint8_flags "/arch:AVX2;-D__F16C__=1;-D__AVXVNNIINT8__=1")
+   set(_isa_avx1_flags "/arch:AVX")
+ else()
+   set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+-  set(_isa_avx512bf16_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512bf16;-mf16c;-mfma")
+   set(_isa_avx2_flags "-mavx2;-mfma;-mf16c")
+   set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
+   # -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
+@@ -2033,7 +2031,7 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
+                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
+                                           src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
+                                          src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx512.cpp
+-                                         src/kernels/cpu/kq_avx512_bf16.cpp src/kernels/cpu/dequant_avx512.cpp
++                                         src/kernels/cpu/dequant_avx512.cpp
+                                          src/kernels/cpu/hash_avx512.cpp
+                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
+                                          $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
+@@ -2060,7 +2058,6 @@ set_source_files_properties(src/kernels/cpu/mxfp4_avx2.cpp PROPERTIES COMPILE_OP
+ set_source_files_properties(src/kernels/cpu/mxfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
+ set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+ set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
+-set_source_files_properties(src/kernels/cpu/kq_avx512_bf16.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512bf16_flags}")
+ set_source_files_properties(src/kernels/cpu/dequant_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
+ set_source_files_properties(src/kernels/cpu/hash_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
+ # the router lookahead's AVX1 dot (called behind cpu_avx1_ok)
+diff --git a/cmake/arm64.cmake b/cmake/arm64.cmake
+index ec7cd4d..25dd33d 100644
+--- a/cmake/arm64.cmake
++++ b/cmake/arm64.cmake
+@@ -31,7 +31,7 @@ endfunction()
+ # the dot products, and the x86 kernels' names (probes that say no) in.
+ function(basalt_arm64_kernels_cpu)
+   # the AVX kernels carry a tier suffix past the ISA: `_vnni` (AVX-VNNI-INT8) and `_dpbusd` (the NVFP4 rows' AVX-VNNI rung)
+-  basalt_drop_sources(kernels_cpu "(_avx[0-9]*(_vnni|_dpbusd|_bf16)?\\.cpp$|/expert\\.cpp$|f16c_scalar_msvc\\.c$|TARGET_OBJECTS:ggml_dots_avx)")
++  basalt_drop_sources(kernels_cpu "(_avx[0-9]*(_vnni|_dpbusd)?\\.cpp$|/expert\\.cpp$|f16c_scalar_msvc\\.c$|TARGET_OBJECTS:ggml_dots_avx)")
+   set_target_properties(ggml_dots_avx2 ggml_dots_avx512 PROPERTIES EXCLUDE_FROM_ALL ON)
+   add_library(ggml_dots_neon OBJECT src/kernels/cpu/ggml/ggml_cpu_dots_neon.c)
+   target_include_directories(ggml_dots_neon PRIVATE include src/kernels/cpu/ggml)
+diff --git a/include/basalt/kernels/cpu/expert_layout.hpp b/include/basalt/kernels/cpu/expert_layout.hpp
+index 816b135..9391c99 100644
+--- a/include/basalt/kernels/cpu/expert_layout.hpp
++++ b/include/basalt/kernels/cpu/expert_layout.hpp
+@@ -35,8 +35,6 @@ struct ExpertLayout {
+ /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, DQ, BW, VL, VNNI, VBMI, FMA, F16C, and BMI2).
+ /// Probed in a file compiled without AVX-512, so asking is safe everywhere.
+ bool cpu_avx512_ok();
+-/// Whether this CPU (and its OS) also supports AVX512_BF16 (`vdpbf16ps`, `vcvtneps2bf16`).
+-bool cpu_avx512_bf16_ok();
+ /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
+ /// (q2_avx2.cpp, iq_avx2.cpp, and the ggml dot products).
+ bool cpu_avx2_ok();
+diff --git a/include/basalt/kernels/cpu/kq_avx512.hpp b/include/basalt/kernels/cpu/kq_avx512.hpp
+index bebb259..4b04138 100644
+--- a/include/basalt/kernels/cpu/kq_avx512.hpp
++++ b/include/basalt/kernels/cpu/kq_avx512.hpp
+@@ -1,4 +1,4 @@
+-// include/basalt/kernels/cpu/kq_avx512.hpp - AVX-512 VNNI / BF16 multi-token dot products for K-quant, Q5_0, Q5_1,
++// include/basalt/kernels/cpu/kq_avx512.hpp - AVX-512 VNNI multi-token dot products for K-quant, Q5_0, Q5_1,
+ // Q8_0, and BF16 router rows.  Every K-quant / Q5 / Q8 row kernel is bit-exact against ggml-cpu's single-token vec_dot.
+ #pragma once
+ 
+@@ -19,7 +19,4 @@ void kq512_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const
+ /// 512-bit ZMM FP32 FMA BF16 router dot product for `nt` tokens, out[t * rows + r].
+ void bf16_rows_dot_multi_avx512(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out);
+ 
+-/// AVX-512 BF16 (`vdpbf16ps`) two-limb FP32 x BF16 router dot product (rel < 1e-6 vs FP64), out[t * rows + r].
+-void bf16_rows_dot_multi_avx512_bf16(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out);
+-
+ }  // namespace basalt::kernels::cpu
+diff --git a/src/kernels/cpu/expert_layout.cpp b/src/kernels/cpu/expert_layout.cpp
+index 0ebf613..31cdd2e 100644
+--- a/src/kernels/cpu/expert_layout.cpp
++++ b/src/kernels/cpu/expert_layout.cpp
+@@ -40,11 +40,6 @@ bool cpu_avx512_ok() {
+     return ok;
+ }
+ 
+-bool cpu_avx512_bf16_ok() {
+-    static const bool ok = cpu_avx512_ok() && platform::cpu_has_avx512_bf16();
+-    return ok;
+-}
+-
+ bool cpu_avx2_ok() {
+     static const bool ok = [] {
+         if (cpu_isa_cap() < 2) return false;
+diff --git a/src/kernels/cpu/kq_avx2.cpp b/src/kernels/cpu/kq_avx2.cpp
+index 2b5601e..5a8dc8d 100644
+--- a/src/kernels/cpu/kq_avx2.cpp
++++ b/src/kernels/cpu/kq_avx2.cpp
+@@ -508,12 +508,7 @@ bool kq256_supported(int type) noexcept {
+ }
+ 
+ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
+-    static const bool avx512_bf16 = cpu_avx512_bf16_ok();
+     static const bool avx512 = cpu_avx512_ok();
+-    if (avx512_bf16 && rows >= 1024 && nt >= 3) {
+-        bf16_rows_dot_multi_avx512_bf16(w, rows, cols, x, nt, out);
+-        return;
+-    }
+     if (avx512) {
+         bf16_rows_dot_multi_avx512(w, rows, cols, x, nt, out);
+         return;
+diff --git a/src/kernels/cpu/kq_avx512_bf16.cpp b/src/kernels/cpu/kq_avx512_bf16.cpp
+deleted file mode 100644
+index 49dab25..0000000
+--- a/src/kernels/cpu/kq_avx512_bf16.cpp
++++ /dev/null
+@@ -1,136 +0,0 @@
+-// src/kernels/cpu/kq_avx512_bf16.cpp - AVX-512 BF16 (`vdpbf16ps`) multi-token router dot product.
+-// Compiled with -mavx512f -mavx512bw -mavx512vl -mavx512bf16 -mfma; reached only when cpu_avx512_bf16_ok() is true.
+-//
+-// Input activations `x` are FP32 and router weights `w` are BF16.  Decomposing `x` once per call into two BF16 limbs
+-// `x_hi = bf16(x)` and `x_lo = bf16(x - fp32(x_hi))` retains 16+ mantissa bits (~5e-7 relative error vs FP64) while
+-// streaming 32 BF16 weights (64 B = one full cache line) per ZMM load without integer widen/shift instructions.
+-#include "basalt/kernels/cpu/kq_avx512.hpp"
+-
+-#include <immintrin.h>
+-
+-#include <algorithm>
+-#include <cmath>
+-#include <cstring>
+-#include <vector>
+-
+-namespace basalt::kernels::cpu {
+-
+-void bf16_rows_dot_multi_avx512_bf16(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
+-    if (rows <= 0 || nt <= 0 || cols <= 0) return;
+-    const int cols32 = (cols + 31) & ~31;
+-    thread_local std::vector<uint16_t> x_hi_buf, x_lo_buf;
+-    const size_t total = (size_t) nt * (size_t) cols32;
+-    if (x_hi_buf.size() < total) {
+-        x_hi_buf.resize(total);
+-        x_lo_buf.resize(total);
+-    }
+-    for (int t = 0; t < nt; ++t) {
+-        const float* xt = x + (size_t) t * (size_t) cols;
+-        uint16_t* hi = x_hi_buf.data() + (size_t) t * (size_t) cols32;
+-        uint16_t* lo = x_lo_buf.data() + (size_t) t * (size_t) cols32;
+-        int c = 0;
+-        for (; c + 16 <= cols; c += 16) {
+-            const __m512 xv = _mm512_loadu_ps(xt + c);
+-            const __m256bh hb = _mm512_cvtneps_pbh(xv);
+-            const __m512 hf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32((__m256i) hb), 16));
+-            const __m256bh lb = _mm512_cvtneps_pbh(_mm512_sub_ps(xv, hf));
+-            _mm256_storeu_si256((__m256i*) (hi + c), (__m256i) hb);
+-            _mm256_storeu_si256((__m256i*) (lo + c), (__m256i) lb);
+-        }
+-        if (c < cols) {
+-            const __mmask16 mk = (__mmask16) ((1u << (cols - c)) - 1u);
+-            const __m512 xv = _mm512_maskz_loadu_ps(mk, xt + c);
+-            const __m256bh hb = _mm512_cvtneps_pbh(xv);
+-            const __m512 hf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32((__m256i) hb), 16));
+-            const __m256bh lb = _mm512_cvtneps_pbh(_mm512_sub_ps(xv, hf));
+-            _mm256_storeu_si256((__m256i*) (hi + c), (__m256i) hb);
+-            _mm256_storeu_si256((__m256i*) (lo + c), (__m256i) lb);
+-            c += 16;
+-        }
+-        for (; c < cols32; ++c) {
+-            hi[c] = 0;
+-            lo[c] = 0;
+-        }
+-    }
+-
+-    constexpr int kChunkT = 4;
+-    for (int t0 = 0; t0 < nt; t0 += kChunkT) {
+-        const int m = std::min(kChunkT, nt - t0);
+-        int r = 0;
+-        for (; r + 4 <= rows; r += 4) {
+-            __m512 acc[4][kChunkT];
+-            for (int i = 0; i < 4; ++i)
+-                for (int t = 0; t < m; ++t) acc[i][t] = _mm512_setzero_ps();
+-            const uint16_t* wr[4] = {
+-                w + (size_t) (r + 0) * (size_t) cols,
+-                w + (size_t) (r + 1) * (size_t) cols,
+-                w + (size_t) (r + 2) * (size_t) cols,
+-                w + (size_t) (r + 3) * (size_t) cols,
+-            };
+-            int c = 0;
+-            for (; c + 32 <= cols; c += 32) {
+-                const __m512bh w0 = (__m512bh) _mm512_loadu_si512(wr[0] + c);
+-                const __m512bh w1 = (__m512bh) _mm512_loadu_si512(wr[1] + c);
+-                const __m512bh w2 = (__m512bh) _mm512_loadu_si512(wr[2] + c);
+-                const __m512bh w3 = (__m512bh) _mm512_loadu_si512(wr[3] + c);
+-                for (int t = 0; t < m; ++t) {
+-                    const size_t off = (size_t) (t0 + t) * (size_t) cols32 + c;
+-                    const __m512bh xh = (__m512bh) _mm512_loadu_si512(x_hi_buf.data() + off);
+-                    const __m512bh xl = (__m512bh) _mm512_loadu_si512(x_lo_buf.data() + off);
+-                    acc[0][t] = _mm512_dpbf16_ps(_mm512_dpbf16_ps(acc[0][t], xh, w0), xl, w0);
+-                    acc[1][t] = _mm512_dpbf16_ps(_mm512_dpbf16_ps(acc[1][t], xh, w1), xl, w1);
+-                    acc[2][t] = _mm512_dpbf16_ps(_mm512_dpbf16_ps(acc[2][t], xh, w2), xl, w2);
+-                    acc[3][t] = _mm512_dpbf16_ps(_mm512_dpbf16_ps(acc[3][t], xh, w3), xl, w3);
+-                }
+-            }
+-            if (c < cols) {
+-                const __mmask32 mk = (__mmask32) ((1ull << (cols - c)) - 1ull);
+-                const __m512bh w0 = (__m512bh) _mm512_maskz_loadu_epi16(mk, wr[0] + c);
+-                const __m512bh w1 = (__m512bh) _mm512_maskz_loadu_epi16(mk, wr[1] + c);
+-                const __m512bh w2 = (__m512bh) _mm512_maskz_loadu_epi16(mk, wr[2] + c);
+-                const __m512bh w3 = (__m512bh) _mm512_maskz_loadu_epi16(mk, wr[3] + c);
+-                for (int t = 0; t < m; ++t) {
+-                    const size_t off = (size_t) (t0 + t) * (size_t) cols32 + c;
+-                    const __m512bh xh = (__m512bh) _mm512_loadu_si512(x_hi_buf.data() + off);
+-                    const __m512bh xl = (__m512bh) _mm512_loadu_si512(x_lo_buf.data() + off);
+-                    acc[0][t] = _mm512_dpbf16_ps(_mm512_dpbf16_ps(acc[0][t], xh, w0), xl, w0);
+-                    acc[1][t] = _mm512_dpbf16_ps(_mm512_dpbf16_ps(acc[1][t], xh, w1), xl, w1);
+-                    acc[2][t] = _mm512_dpbf16_ps(_mm512_dpbf16_ps(acc[2][t], xh, w2), xl, w2);
+-                    acc[3][t] = _mm512_dpbf16_ps(_mm512_dpbf16_ps(acc[3][t], xh, w3), xl, w3);
+-                }
+-            }
+-            for (int i = 0; i < 4; ++i)
+-                for (int t = 0; t < m; ++t)
+-                    out[(size_t) (t0 + t) * (size_t) rows + r + i] = _mm512_reduce_add_ps(acc[i][t]);
+-        }
+-        for (; r < rows; ++r) {
+-            const uint16_t* wr = w + (size_t) r * (size_t) cols;
+-            __m512 acc[kChunkT];
+-            for (int t = 0; t < m; ++t) acc[t] = _mm512_setzero_ps();
+-            int c = 0;
+-            for (; c + 32 <= cols; c += 32) {
+-                const __m512bh wv = (__m512bh) _mm512_loadu_si512(wr + c);
+-                for (int t = 0; t < m; ++t) {
+-                    const size_t off = (size_t) (t0 + t) * (size_t) cols32 + c;
+-                    const __m512bh xh = (__m512bh) _mm512_loadu_si512(x_hi_buf.data() + off);
+-                    const __m512bh xl = (__m512bh) _mm512_loadu_si512(x_lo_buf.data() + off);
+-                    acc[t] = _mm512_dpbf16_ps(_mm512_dpbf16_ps(acc[t], xh, wv), xl, wv);
+-                }
+-            }
+-            if (c < cols) {
+-                const __mmask32 mk = (__mmask32) ((1ull << (cols - c)) - 1ull);
+-                const __m512bh wv = (__m512bh) _mm512_maskz_loadu_epi16(mk, wr + c);
+-                for (int t = 0; t < m; ++t) {
+-                    const size_t off = (size_t) (t0 + t) * (size_t) cols32 + c;
+-                    const __m512bh xh = (__m512bh) _mm512_loadu_si512(x_hi_buf.data() + off);
+-                    const __m512bh xl = (__m512bh) _mm512_loadu_si512(x_lo_buf.data() + off);
+-                    acc[t] = _mm512_dpbf16_ps(_mm512_dpbf16_ps(acc[t], xh, wv), xl, wv);
+-                }
+-            }
+-            for (int t = 0; t < m; ++t)
+-                out[(size_t) (t0 + t) * (size_t) rows + r] = _mm512_reduce_add_ps(acc[t]);
+-        }
+-    }
+-}
+-
+-}  // namespace basalt::kernels::cpu
+diff --git a/src/kernels/cpu/x86_absent.cpp b/src/kernels/cpu/x86_absent.cpp
+index 34d118a..7963b3c 100644
+--- a/src/kernels/cpu/x86_absent.cpp
++++ b/src/kernels/cpu/x86_absent.cpp
+@@ -103,9 +103,6 @@ void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float
+ void bf16_rows_dot_multi(const uint16_t*, int, int, const float*, int, float*) { absent("bf16_rows_dot_multi"); }
+ void bf16_rows_dot_multi_avx2(const uint16_t*, int, int, const float*, int, float*) { absent("bf16_rows_dot_multi_avx2"); }
+ void bf16_rows_dot_multi_avx512(const uint16_t*, int, int, const float*, int, float*) { absent("bf16_rows_dot_multi_avx512"); }
+-void bf16_rows_dot_multi_avx512_bf16(const uint16_t*, int, int, const float*, int, float*) {
+-    absent("bf16_rows_dot_multi_avx512_bf16");
+-}
+ void dequant_row_q8_0_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_q8_0_avx512"); }
+ void dequant_row_iq4_nl_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_iq4_nl_avx512"); }
+ void dequant_row_bf16_avx512(const uint8_t*, float*, int) noexcept { absent("dequant_row_bf16_avx512"); }
+diff --git a/tests/kernels/cpu/router_dot_parity.cpp b/tests/kernels/cpu/router_dot_parity.cpp
+index e5b801f..458b33d 100644
+--- a/tests/kernels/cpu/router_dot_parity.cpp
++++ b/tests/kernels/cpu/router_dot_parity.cpp
+@@ -62,10 +62,8 @@ int main() {
+         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / it;
+         std::printf("  %-5s one layer's router, 4 tokens: %.3f ms\n", tag, ms);
+     };
+-    std::printf("router_dot_parity: %s (avx512_bf16 %d, avx512 %d, avx2 %d, avx %d)\n", cpu::cpu_name().c_str(),
+-                (int) cpu::cpu_avx512_bf16_ok(), (int) cpu::cpu_avx512_ok(), (int) cpu::cpu_avx2_ok(),
+-                (int) cpu::cpu_avx1_ok());
+-    if (cpu::cpu_avx512_bf16_ok()) run("bf16", cpu::bf16_rows_dot_multi_avx512_bf16);
++    std::printf("router_dot_parity: %s (avx512 %d, avx2 %d, avx %d)\n", cpu::cpu_name().c_str(),
++                (int) cpu::cpu_avx512_ok(), (int) cpu::cpu_avx2_ok(), (int) cpu::cpu_avx1_ok());
+     if (cpu::cpu_avx512_ok()) run("avx512", cpu::bf16_rows_dot_multi_avx512);
+     if (cpu::cpu_avx2_ok()) {
+         run("auto", cpu::bf16_rows_dot_multi);

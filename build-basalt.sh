@@ -360,30 +360,6 @@ if [[ ! -x "$C_COMPILER" || ! -x "$CXX_COMPILER" ]]; then
   exit 1
 fi
 
-BACKUP_DIR=""
-restore_bin_on_error() {
-  local rc=$?
-  if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
-    mkdir -p "$BIN_DIR"
-    cp -fp "$BACKUP_DIR"/* "$BIN_DIR"/ 2>/dev/null || true
-    rm -rf "$BACKUP_DIR"
-  fi
-  exit "$rc"
-}
-trap restore_bin_on_error EXIT INT TERM
-
-if [[ -d "$BIN_DIR" ]]; then
-  BACKUP_DIR="$(mktemp -d "$BASALT_DIR/.bin-backup-XXXXXX")"
-  for exe in "${SHIPPED_EXES[@]}" BUILD_INFO.txt; do
-    [[ -f "$BIN_DIR/$exe" ]] && cp -fp "$BIN_DIR/$exe" "$BACKUP_DIR/$exe"
-  done
-  if [[ -d "$BUILD_DIR" ]]; then
-    for exe in "${SHIPPED_EXES[@]}"; do
-      [[ -f "$BUILD_DIR/$exe" ]] && cp -fp "$BUILD_DIR/$exe" "$BIN_DIR/$exe"
-    done
-  fi
-fi
-
 echo "[build-basalt] Configuring build-$VER (Basalt-Ada=$ENGINE_BR@$ENGINE_SHA, scripts=$SCRIPTS_BR@$SCRIPTS_SHA, testing=$TESTING_FLAG, cuda=$CUDA_ROOT, arch=$CUDA_ARCH, cxx=$CXX_COMPILER)"
 cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -398,11 +374,10 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   "-DBASALT_MODELS=${MODELS}" \
   "-DBASALT_RUNTIME_OUTPUT_DIR=${BUILD_DIR}"
 
-# When BUILD_TESTING=ON, upstream CMakeLists.txt omits model_qwen4exp_engine on 2560-dim-only
-# targets (prefill_fused_moe_test, mid_chain_parity) under Linux GNU ld
-# (unresolved basalt::core::active_geometry()). Build shipped binaries + Qwen4-35B-A3B's complete
-# linkable unit, PLE/Direct-IO, NVFP4/FP8-Indexer, BF16-MMA/Partitioned-TopK, v2 2048x512 Fused-IQ,
-# and CUDA prefill/decode parity suite explicitly.
+# BASALT_RUNTIME_OUTPUT_DIR=${BUILD_DIR} isolates compiled outputs inside ${BUILD_DIR} without
+# mutating ${BIN_DIR} when --no-activate is set. When BUILD_TESTING=ON, prefill_fused_moe_test
+# omits model_qwen4exp_engine under Linux GNU ld (unresolved basalt::core::active_geometry()),
+# while mid_chain_parity is now decoupled and built alongside the full Qwen4-35B-A3B suite.
 BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
 if [[ "$TESTING_FLAG" == "ON" ]]; then
   BUILD_TARGETS+=(
@@ -414,14 +389,14 @@ if [[ "$TESTING_FLAG" == "ON" ]]; then
     qwen4exp_ple_io_test qwen4exp_pin_plan_test qwen4exp_kv_batch_test qwen4exp_tier_rank_test
     expert_cache_seg_start_test expert_cache_segmented_test
     prefill_layout_test prefill_fused_iq_test sampler_parity quantize_act_parity iq_parity iq_multi_parity
-    grammar_guard_test iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
-    draft_policy_test platform_system_test platform_env_test qwen4exp_draft_round_state_test avx512_aux_test tokenizer_test
+    grammar_guard_test iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test router_dot_parity
+    draft_policy_test platform_compiler_test platform_system_test platform_env_test qwen4exp_draft_round_state_test avx512_aux_test tokenizer_test
     ple_reader_test ple_q5_1_parity ple_bf16_parity
     prefill_mmq_kq_test prefill_mmq_iq1s_test
     qsa_parity qsa_scores_parity dual_dflash2_plan_test v20_fix1_host_test qsa_topk_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
     kv_stream_parity qsa_dec_fused_parity qsa_prompt_attn_parity qsa_seg_parity qsa_mid_parity
     gdn_seg_split_parity dense_ops_parity dense_tc_parity bf16_gemv_parity gqa_attn_parity shared_expert_parity
-    rope_parity route_window_parity dec_gdn_parity gr_parity hc8_parity hc_fused_parity q6k_head_parity q6k_vhead_parity q80_vhead_parity
+    rope_parity route_window_parity dec_gdn_parity gr_parity hc8_parity hc_fused_parity mid_chain_parity q6k_head_parity q6k_vhead_parity q80_vhead_parity
     native_grouped_parity qsa_dec_attn_parity dec_moe_parity
   )
 fi
@@ -430,13 +405,13 @@ echo "[build-basalt] Compiling targets (${#BUILD_TARGETS[@]}) in $BUILD_DIR (-j 
 cmake --build "$BUILD_DIR" --target "${BUILD_TARGETS[@]}" -j "$JOBS"
 
 for exe in "${SHIPPED_EXES[@]}"; do
-  if [[ -f "$BUILD_DIR/$exe" ]]; then
-    [[ "$ACTIVATE" -eq 1 ]] && mkdir -p "$BIN_DIR" && cp -fp "$BUILD_DIR/$exe" "$BIN_DIR/$exe"
-  elif [[ -f "$BIN_DIR/$exe" ]]; then
-    cp -fp "$BIN_DIR/$exe" "$BUILD_DIR/$exe"
-  else
-    echo "ERROR: Expected linked output $BUILD_DIR/$exe (or $BIN_DIR/$exe) not found" >&2
+  if [[ ! -f "$BUILD_DIR/$exe" ]]; then
+    echo "ERROR: Expected linked output $BUILD_DIR/$exe not found" >&2
     exit 1
+  fi
+  if [[ "$ACTIVATE" -eq 1 ]]; then
+    mkdir -p "$BIN_DIR"
+    cp -fp "$BUILD_DIR/$exe" "$BIN_DIR/$exe"
   fi
 done
 
@@ -454,21 +429,12 @@ timestamp=$(date -Is)
 EOF
 
 if [[ "$ACTIVATE" -eq 1 ]]; then
+  mkdir -p "$BIN_DIR"
   cp -fp "$BUILD_DIR/BUILD_INFO.txt" "$BIN_DIR/BUILD_INFO.txt"
   echo "[build-basalt] Archived to $BUILD_DIR/ and activated in $BIN_DIR/"
 else
-  rm -f "${SHIPPED_EXES[@]/#/$BIN_DIR/}" "$BIN_DIR/BUILD_INFO.txt"
-  if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
-    cp -fp "$BACKUP_DIR"/* "$BIN_DIR"/ 2>/dev/null || true
-  fi
   echo "[build-basalt] Archived to $BUILD_DIR/ (kept previous $BIN_DIR/ untouched)"
 fi
-
-if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
-  rm -rf "$BACKUP_DIR"
-  BACKUP_DIR=""
-fi
-trap - EXIT INT TERM
 
 if [[ -x "$BUILD_DIR/basalt-device" ]]; then
   CUDA_LIBDIR="$(detect_cuda_libdir "$CUDA_ROOT")"

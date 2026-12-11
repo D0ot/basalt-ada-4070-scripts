@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Precision contract: preserve FP32 bitwise parity by default; opt into sm_89 MMA decode via BASALT_PRECISION_MODE=fast-mma
+# Precision contract: preserve FP32 bitwise parity by default (engine defaults BASALT_BF16_MMA=0, BASALT_QSA_DEC_TC=0);
+# opt into sm_89 MMA decode via BASALT_PRECISION_MODE=fast-mma without polluting default startup env overrides.
 if [[ "${BASALT_PRECISION_MODE:-fp32-exact}" == "fast-mma" ]]; then
   export BASALT_BF16_MMA="${BASALT_BF16_MMA:-1}"
   export BASALT_QSA_DEC_TC="${BASALT_QSA_DEC_TC:-1}"
-else
-  export BASALT_BF16_MMA="${BASALT_BF16_MMA:-0}"
-  export BASALT_QSA_DEC_TC="${BASALT_QSA_DEC_TC:-0}"
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,19 +32,20 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (12 JSON configs:
      q5-1m                    1M (1,048,576) streamed nvfp4 KV + fp32 indexer + 128K hot VRAM window (~2,852 slots, 0 SSD spill, qwen4-q5-1m.json)
 
   3. Daily Multi-Task Agent / Hermes Agent (parallel=2 · kv-pool=true · shared Q8_0 Engram):
-     iq4-dual | hermes | dual 2 concurrent slots up to 256K int8 KV + lossless dual-slot 16-row DFlash2 + Direct Q8_0 PLE (qwen4-iq4-dual.json)
-     q5-dual | q5-hermes      2 concurrent slots up to 256K int8 KV + lossless dual-slot 16-row DFlash2 + Direct Q8_0 PLE (qwen4-q5-dual.json)
+     iq4-dual | hermes | dual 2 concurrent slots up to 256K unrotated nvfp4 KV + fp32 QSA indexer + lossless dual-slot 16-row DFlash2 + Direct Q8_0 PLE (qwen4-iq4-dual.json)
+     q5-dual | q5-hermes      2 concurrent slots up to 256K unrotated nvfp4 KV + fp32 QSA indexer + lossless dual-slot 16-row DFlash2 + Direct Q8_0 PLE (qwen4-q5-dual.json)
 
   4. High-Residency 3.25-bpw RCO + INT8 Engram (GSQ-RCO-IQ3_XXS · alias: qwen4-35b-a3b-gsq-rco-iq3_xxs · shared Q8_0 Engram):
      gsq | iq3 | gsq-256k     256K int8 KV + DFlash2 Listed + Direct Q8_0 PLE (7,333 VRAM slots, qwen4-gsq-256k.json)
      gsq-512k                 512K unrotated nvfp4 KV + fp32 QSA indexer (-0.61% 14K PPL, saves 1,210 MiB vs k8v4) + DFlash2 (qwen4-gsq-512k.json)
      gsq-1m | iq3-1m          1M (1,048,576) streamed nvfp4 KV + fp32 indexer + 128K hot VRAM window (~5,805 slots, qwen4-gsq-1m.json)
-     gsq-dual | gsq-hermes    2 concurrent slots up to 256K int8 KV + lossless dual-slot 16-row DFlash2 + Direct Q8_0 PLE (qwen4-gsq-dual.json)
+     gsq-dual | gsq-hermes    2 concurrent slots up to 256K unrotated nvfp4 KV + fp32 QSA indexer + lossless dual-slot 16-row DFlash2 + Direct Q8_0 PLE (qwen4-gsq-dual.json)
 
-  5. Zero-file CLI diagnostic, 1M window & dual-slot NVFP4 overlays:
+  5. Zero-file CLI diagnostic, 1M window & dual-slot KV overlays:
      iq4-1m-256k | q5-1m-256k | gsq-1m-256k          1M streamed nvfp4+fp32 with `--kv-resident 262144` (256K hot VRAM window, 2,745 MiB QSA VRAM)
      iq4-1m-fp8  | q5-1m-fp8  | gsq-1m-fp8           1M streamed nvfp4 + `--qsa-idx fp8` (1,125 MiB QSA VRAM @ 128K hot window)
-     iq4-dual-nvfp4 | q5-dual-nvfp4 | gsq-dual-nvfp4 2-slot 256K + `--kv nvfp4 --qsa-idx fp32` (saves 1,205 MiB KV VRAM + shared solo graphs)
+     iq4-dual-int8  | q5-dual-int8  | gsq-dual-int8  2-slot 256K + `--kv int8 --qsa-idx fp32` (int8 dual-slot A/B baseline)
+     iq4-dual-nvfp4 | q5-dual-nvfp4 | gsq-dual-nvfp4 Compatibility aliases for default `*-dual` (2-slot 256K unrotated nvfp4 + fp32 indexer)
      iq4-nvfp4 | q5-nvfp4 | gsq-nvfp4               256K + `--kv nvfp4 --qsa-idx fp32` (1,755 MiB @ 256K, near-zero PPL delta)
      iq4-nvfp4-fp8 | q5-nvfp4-fp8 | gsq-nvfp4-fp8   256K + `--kv nvfp4 --qsa-idx fp8` (1,530 MiB @ 256K, max VRAM slot density)
      iq4-512k-fp8 | q5-512k-fp8 | gsq-512k-fp8      512K + `--kv nvfp4 --qsa-idx fp8` (3,060 MiB @ 512K, saves extra 450 MiB)
@@ -222,6 +221,10 @@ case "$MODE" in
   iq4-dual|hermes|dual)
     CFG="$CFG_DIR/qwen4-iq4-dual.json"
     ;;
+  iq4-dual-int8|hermes-int8|dual-int8)
+    CFG="$CFG_DIR/qwen4-iq4-dual.json"
+    MODE_OVERRIDES+=(--kv int8 --qsa-idx fp32)
+    ;;
   iq4-dual-nvfp4|hermes-nvfp4|dual-nvfp4)
     CFG="$CFG_DIR/qwen4-iq4-dual.json"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32)
@@ -294,6 +297,10 @@ case "$MODE" in
   q5-dual|q5-hermes)
     CFG="$CFG_DIR/qwen4-q5-dual.json"
     ;;
+  q5-dual-int8|q5-hermes-int8)
+    CFG="$CFG_DIR/qwen4-q5-dual.json"
+    MODE_OVERRIDES+=(--kv int8 --qsa-idx fp32)
+    ;;
   q5-dual-nvfp4|q5-hermes-nvfp4)
     CFG="$CFG_DIR/qwen4-q5-dual.json"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32)
@@ -353,6 +360,10 @@ case "$MODE" in
     ;;
   gsq-dual|gsq-hermes|iq3-dual)
     CFG="$CFG_DIR/qwen4-gsq-dual.json"
+    ;;
+  gsq-dual-int8|gsq-hermes-int8|iq3-dual-int8)
+    CFG="$CFG_DIR/qwen4-gsq-dual.json"
+    MODE_OVERRIDES+=(--kv int8 --qsa-idx fp32)
     ;;
   gsq-dual-nvfp4|gsq-hermes-nvfp4|iq3-dual-nvfp4)
     CFG="$CFG_DIR/qwen4-gsq-dual.json"
