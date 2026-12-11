@@ -1199,8 +1199,21 @@ long_prompt_b = (
     "Below is an uncached C++20 module archive:\n" + "".join(blocks) +
     "\nSummarize the hash-mixing pattern and write a 120-line C++20 benchmark harness exercising `ov_sec_000::step` through `ov_sec_015::step`."
 )
+def read_full_log() -> str:
+    txt_l = srv_log.read_text(encoding="utf-8", errors="replace") if srv_log.exists() else ""
+    m_e = re.search(r"\[server\]\s+engine log:\s*(\S+)", txt_l)
+    if m_e:
+        ep_l = pathlib.Path(m_e.group(1))
+        if ep_l.exists():
+            raw_e = ep_l.read_text(encoding="utf-8", errors="replace")
+            lb = raw_e.rfind("basalt: system:")
+            txt_l = txt_l + "\n" + (raw_e[lb:] if lb >= 0 else raw_e)
+    return txt_l
+
 ov_tps, ov_dl, ov_ca, ov_cb = run_pair(code_b, long_prompt_b, 0.0, 0.2, 448, delay_b=0.40)
 ov_status = "PASS" if (ov_ca > 64 and ov_cb > 64) else "FAIL"
+m_ov_3d = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", read_full_log()))
+ov_extra = f", ov={m_ov_3d[-1].group(1)}w/{m_ov_3d[-1].group(2)}c" if m_ov_3d else ""
 
 # 3E: Live /v1/vram (resize if --vram-elastic is enabled; else verify clean HTTP 400 elastic-KV mutual-exclusion guard),
 #     /v1/trim, and optional SLEEP -> WAKE
@@ -1248,6 +1261,10 @@ assert len(conv_bcs) >= 2, (
     f"Expected >=2 spilled top-level slot conversation .bcs files in {cache_dir} after /v1/trim, "
     f"found {len(conv_bcs)} (all .bcs={len(list(cache_dir.glob('*.bcs')))})"
 )
+# Reclaim tmpfs (/tmp) RAM immediately after verifying .bcs persistence so idle-sleep RAM checks and subsequent
+# high-footprint modes (especially q5-dual on 64 GiB hosts) do not lose MemAvailable to multi-GiB .bcs snapshots.
+for bcs_f in cache_dir.glob("*.bcs"):
+    bcs_f.unlink(missing_ok=True)
 
 life_note = f"{vram_note}+trim=OK"
 if test_sleep == 1:
@@ -1276,25 +1293,16 @@ if test_sleep == 1:
     assert st_w == 200 and r_w["choices"][0]["message"]["content"].strip()
     life_note = f"{vram_note}+trim+sleep/wake=OK" if slept else f"{vram_note}+trim+sleep-ram-guard=OK"
 
-full_log = srv_log.read_text(encoding="utf-8", errors="replace") if srv_log.exists() else ""
-eng_log_txt = ""
-m_el = re.search(r"\[server\]\s+engine log:\s*(\S+)", full_log)
-if m_el:
-    ep = pathlib.Path(m_el.group(1))
-    if ep.exists():
-        raw_eng = ep.read_text(encoding="utf-8", errors="replace")
-        last_boot = raw_eng.rfind("basalt: system:")
-        eng_log_txt = raw_eng[last_boot:] if last_boot >= 0 else raw_eng
-        full_log = full_log + "\n" + eng_log_txt
+full_log = read_full_log()
 
 m_slots_all = list(re.finditer(r"expert cache\s+(\d+)\s+slots", full_log))
 init_slots = int(m_slots_all[-1].group(1)) if m_slots_all else 0
 m_df2 = re.search(r"dflash2:\s*5 layers.*?stores=(\d+)", full_log, re.IGNORECASE)
 drafter_tag = f"dflash2 ({m_df2.group(1)}-store 16-row)" if m_df2 else ("dflash2" if "dflash2" in full_log.lower() else "mtp/other")
 assert "dflash2" in full_log.lower(), f"Expected DFlash2 active on {mode}, check {srv_log}"
-
-m_ov = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", full_log))
-ov_extra = f", ov={m_ov[-1].group(1)}w/{m_ov[-1].group(2)}c" if m_ov else ""
+if not ov_extra:
+    m_ov = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", full_log))
+    ov_extra = f", ov={m_ov[0].group(1)}w/{m_ov[0].group(2)}c" if m_ov else ""
 
 print(json.dumps({
     "mode": mode,
@@ -1315,6 +1323,7 @@ print(json.dumps({
 PYEOF
 
   kill_active_server
+  rm -rf -- "$cache_dir"
 }
 
 run_dual_sleep_wake_probe() {
