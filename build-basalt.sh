@@ -395,7 +395,8 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_CUDA_HOST_COMPILER="$CXX_COMPILER" \
   -DWERROR=OFF \
   -DBUILD_TESTING="$TESTING_FLAG" \
-  "-DBASALT_MODELS=${MODELS}"
+  "-DBASALT_MODELS=${MODELS}" \
+  "-DBASALT_RUNTIME_OUTPUT_DIR=${BUILD_DIR}"
 
 # When BUILD_TESTING=ON, upstream CMakeLists.txt omits model_qwen4exp_engine on 2560-dim-only
 # targets (prefill_fused_moe_test, mid_chain_parity) under Linux GNU ld
@@ -414,7 +415,7 @@ if [[ "$TESTING_FLAG" == "ON" ]]; then
     expert_cache_seg_start_test expert_cache_segmented_test
     prefill_layout_test prefill_fused_iq_test sampler_parity quantize_act_parity iq_parity iq_multi_parity
     grammar_guard_test iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
-    draft_policy_test platform_system_test tokenizer_test
+    draft_policy_test platform_system_test platform_env_test qwen4exp_draft_round_state_test avx512_aux_test tokenizer_test
     ple_reader_test ple_q5_1_parity ple_bf16_parity
     prefill_mmq_kq_test prefill_mmq_iq1s_test
     qsa_parity qsa_scores_parity dual_dflash2_plan_test v20_fix1_host_test qsa_topk_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
@@ -429,11 +430,14 @@ echo "[build-basalt] Compiling targets (${#BUILD_TARGETS[@]}) in $BUILD_DIR (-j 
 cmake --build "$BUILD_DIR" --target "${BUILD_TARGETS[@]}" -j "$JOBS"
 
 for exe in "${SHIPPED_EXES[@]}"; do
-  if [[ ! -f "$BIN_DIR/$exe" ]]; then
-    echo "ERROR: Expected linked output $BIN_DIR/$exe not found" >&2
+  if [[ -f "$BUILD_DIR/$exe" ]]; then
+    [[ "$ACTIVATE" -eq 1 ]] && mkdir -p "$BIN_DIR" && cp -fp "$BUILD_DIR/$exe" "$BIN_DIR/$exe"
+  elif [[ -f "$BIN_DIR/$exe" ]]; then
+    cp -fp "$BIN_DIR/$exe" "$BUILD_DIR/$exe"
+  else
+    echo "ERROR: Expected linked output $BUILD_DIR/$exe (or $BIN_DIR/$exe) not found" >&2
     exit 1
   fi
-  cp -fp "$BIN_DIR/$exe" "$BUILD_DIR/$exe"
 done
 
 cat > "$BUILD_DIR/BUILD_INFO.txt" <<EOF

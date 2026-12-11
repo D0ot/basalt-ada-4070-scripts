@@ -7,6 +7,7 @@ SSH_DIR="${SSH_DIR:-/etc/basalt-ssh}"
 HOST_KEY_DIR="$SSH_DIR/host_keys"
 AUTH_KEYS="$SSH_DIR/authorized_keys"
 SSH_INTERNAL_PORT="${SSH_INTERNAL_PORT:-2222}"
+SSH_LISTEN_ADDRESS="${SSH_LISTEN_ADDRESS:-0.0.0.0}"
 SSH_PERMIT_OPEN="${SSH_PERMIT_OPEN:-127.0.0.1:8080 localhost:8080 [::1]:8080}"
 SSHD_CFG="/tmp/basalt-sshd_config"
 
@@ -52,7 +53,7 @@ CONTAINER_PATH="/opt/basalt-venv/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/lo
 cat <<EOF > "$SSHD_CFG"
 # Hardened in-container sshd (key-only, read-only keys mount, restricted forwarding)
 Port ${SSH_INTERNAL_PORT}
-ListenAddress 0.0.0.0
+ListenAddress ${SSH_LISTEN_ADDRESS}
 
 HostKey ${HOST_KEY_DIR}/ssh_host_ed25519_key
 HostKey ${HOST_KEY_DIR}/ssh_host_rsa_key
@@ -90,8 +91,12 @@ Subsystem sftp internal-sftp
 EOF
 
 if ! grep -Eq '^[[:space:]]*(ssh-|ecdsa-sha2-|sk-)' "$AUTH_KEYS"; then
-  echo "[basalt-sshd] NOTICE: No public keys in $AUTH_KEYS yet." >&2
-  echo "[basalt-sshd] Add a key from host: ./container/dev.sh ssh-add-key <friend.pub>" >&2
+  if [[ "${BASALT_ALLOW_EMPTY_AUTHORIZED_KEYS:-0}" != "1" ]]; then
+    echo "[basalt-sshd] ERROR: Refusing to start ssh daemon with no public keys in $AUTH_KEYS." >&2
+    echo "[basalt-sshd] Add a key from host first: ./container/dev.sh ssh-add-key <friend.pub>" >&2
+    exit 1
+  fi
+  echo "[basalt-sshd] WARNING: Starting with empty $AUTH_KEYS (BASALT_ALLOW_EMPTY_AUTHORIZED_KEYS=1)." >&2
 fi
 
 /usr/sbin/sshd -t -f "$SSHD_CFG"

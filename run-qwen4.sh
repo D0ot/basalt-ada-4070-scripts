@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Precision contract: preserve FP32 bitwise parity by default; opt into sm_89 MMA decode via BASALT_PRECISION_MODE=fast-mma
+if [[ "${BASALT_PRECISION_MODE:-fp32-exact}" == "fast-mma" ]]; then
+  export BASALT_BF16_MMA="${BASALT_BF16_MMA:-1}"
+  export BASALT_QSA_DEC_TC="${BASALT_QSA_DEC_TC:-1}"
+else
+  export BASALT_BF16_MMA="${BASALT_BF16_MMA:-0}"
+  export BASALT_QSA_DEC_TC="${BASALT_QSA_DEC_TC:-0}"
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CFG_DIR="$ROOT/configs"
 BASALT_DIR="${BASALT_DIR:-$ROOT/Basalt-Ada}"
@@ -515,7 +524,7 @@ if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
     echo "BASALT_MODEL not found: $BASALT_MODEL" >&2
     exit 1
   fi
-  if [[ -n "${BASALT_PLE_MODEL:-}" && "${BASALT_PLE_MODEL}" != "self" && ! -f "$BASALT_PLE_MODEL" ]]; then
+  if [[ -n "${BASALT_PLE_MODEL:-}" && "${BASALT_PLE_MODEL}" != "self" && "${BASALT_PLE_MODEL}" != "none" && "${BASALT_PLE_MODEL}" != "off" && ! -f "$BASALT_PLE_MODEL" ]]; then
     echo "BASALT_PLE_MODEL not found: $BASALT_PLE_MODEL" >&2
     exit 1
   fi
@@ -610,9 +619,11 @@ if model:
         else:
             m.pop(ple_k, None)
 ple_k = find_key(m, "ple-model")
-if ple_model == "self":
+if ple_model in ("self", "none", "off"):
     if ple_k is not None:
         m.pop(ple_k, None)
+    if ple_model in ("none", "off"):
+        m["no-ple-model"] = True
 elif ple_model:
     m[ple_k or "ple-model"] = os.path.abspath(ple_model)
 with open(dst, "w", encoding="utf-8") as f:

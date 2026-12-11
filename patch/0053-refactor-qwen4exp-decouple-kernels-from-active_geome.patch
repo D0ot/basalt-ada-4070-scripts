@@ -1,0 +1,1353 @@
+From efc68f52989adb68bf2c3da680a91d232c614a13 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 17:15:44 +0000
+Subject: [PATCH 53/57] refactor(qwen4exp): decouple kernels from
+ active_geometry and encapsulate KV/draft state
+
+- Pass explicit (n_embd, hc_lr) and (n_embd, n_ff) dimensions into FusedGrArgs,
+  fused_gr_check, and moe_grouped_s2, eliminating all reverse includes of
+  decode/layout.hpp from model_qwen4exp_kernels and dropping model_qwen4exp_engine
+  link dependencies from gr_parity and hc_fused_parity.
+- Unify KvFormat (kKvAuto, kKvF16, kKvInt8, kKvQ4, kKvHybrid, kKvNvfp4) across
+  QsaAttnPools, KvHostPools, and QsaSegSlot so prefill, decode, and streaming kernels
+  dispatch on an explicit format tag rather than inferring formats from null-pointer
+  combinations.
+- Encapsulate request-scoped DFlash2 verify/commit flags in Dflash2WindowState and
+  per-slot segmented draft state in SlotDraftRound with host unit tests.
+- Size kMaxWindowEntries in expert_dispatch.cpp from kBatchVerifyMaxT * 10 (160).
+---
+ CMakeLists.txt                                |   9 +-
+ .../models/qwen4exp/kernels/fused_gr.hpp      |   4 +-
+ .../models/qwen4exp/kernels/kv_stream.hpp     |   5 +-
+ .../qwen4exp/kernels/qsa_decode_attn.hpp      |  26 ++++
+ .../models/qwen4exp/kernels/qsa_seg.hpp       |   4 +
+ .../qwen4exp/kernels/s2_expert_grouped.hpp    |   3 +-
+ .../qwen4exp/decode/expert_dispatch.cpp       |   4 +-
+ src/models/qwen4exp/decode/layer.cpp          |  23 ++-
+ src/models/qwen4exp/decode/mtp/forward.cpp    |   4 +-
+ .../qwen4exp/decode/verify/batch_sessions.cpp |   5 +
+ .../qwen4exp/decode/verify/lifecycle.cpp      |   2 +-
+ .../qwen4exp/decode/verify/record_head.cpp    |   2 +
+ .../qwen4exp/decode/verify/record_layer.cpp   |   2 +
+ src/models/qwen4exp/kernels/fused_gr.cu       |  15 +-
+ src/models/qwen4exp/kernels/hc_fused.cu       |   1 -
+ src/models/qwen4exp/kernels/qsa_dec_attn.cu   |  24 ++-
+ .../qwen4exp/kernels/qsa_decode_attn.cu       |  13 +-
+ .../qwen4exp/kernels/qsa_prompt_attn.cu       |  36 +++--
+ .../qwen4exp/kernels/s2_expert_grouped.cu     |   7 +-
+ src/models/qwen4exp/prefill/layout.cpp        |   1 +
+ src/models/qwen4exp/serve/batch.cpp           |   7 +-
+ .../qwen4exp/serve/draft_round_state.hpp      | 138 ++++++++++++++++++
+ src/models/qwen4exp/serve/qfn_decode.cpp      |  51 +++----
+ src/models/qwen4exp/serve/qfn_finish.cpp      |   8 +-
+ src/models/qwen4exp/serve/qfn_request.hpp     |  17 +--
+ src/models/qwen4exp/serve/qfn_state.hpp       |  13 +-
+ src/models/qwen4exp/serve/slot_session.cpp    |  73 ++++-----
+ tests/models/qwen4exp/kernels/gr_parity.cpp   |  11 +-
+ .../qwen4exp/kernels/hc_fused_parity.cpp      |  11 +-
+ .../qwen4exp/serve/draft_round_state_test.cpp | 102 +++++++++++++
+ 30 files changed, 442 insertions(+), 179 deletions(-)
+ create mode 100644 src/models/qwen4exp/serve/draft_round_state.hpp
+ create mode 100644 tests/models/qwen4exp/serve/draft_round_state_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4a984e4..7670793 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -224,6 +224,10 @@ if(BUILD_TESTING)
+   target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+   target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
+   basalt_cpu_test(NAME qwen4exp_tier_rank_test COMMAND qwen4exp_tier_rank_test)
++  add_executable(qwen4exp_draft_round_state_test tests/models/qwen4exp/serve/draft_round_state_test.cpp)
++  target_include_directories(qwen4exp_draft_round_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  target_link_libraries(qwen4exp_draft_round_state_test PRIVATE spec warnings)
++  basalt_cpu_test(NAME qwen4exp_draft_round_state_test COMMAND qwen4exp_draft_round_state_test)
+   # which --kv formats run with batch slots, and the refusal for the rest (host only)
+   add_executable(qwen4exp_kv_batch_test tests/models/qwen4exp/cli/kv_batch_test.cpp)
+   target_include_directories(qwen4exp_kv_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+@@ -1389,7 +1393,7 @@ target_link_libraries(pk_moe_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime
+ 
+ add_executable(hc_fused_parity tests/models/qwen4exp/kernels/hc_fused_parity.cpp)
+ target_include_directories(hc_fused_parity PRIVATE ${_gpu_include_directories})
+-target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
++target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME hc_fused_parity COMMAND hc_fused_parity 20 1 8 --check-only --stress 200)
+ add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp)
+ target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
+@@ -1412,7 +1416,7 @@ basalt_gpu_test(NAME qsa_mid_parity COMMAND qsa_mid_parity)
+ set_tests_properties(qsa_mid_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+ add_executable(gr_parity tests/models/qwen4exp/kernels/gr_parity.cpp)
+ target_include_directories(gr_parity PRIVATE ${_gpu_include_directories})
+-target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
++target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME gr_parity COMMAND gr_parity --selftest)
+ 
+ add_executable(gdn_parity tests/models/qwen4exp/kernels/gdn_parity.cpp)
+@@ -2411,6 +2415,7 @@ if(BUILD_TESTING AND BASALT_MODEL_QWEN4EXP)
+   add_custom_target(qwen4exp_test_suite DEPENDS
+     platform_env_test
+     qwen4exp_tier_rank_test
++    qwen4exp_draft_round_state_test
+     qwen4exp_kv_batch_test
+     qwen4exp_ple_io_test
+     qwen4exp_pin_plan_test
+diff --git a/include/basalt/models/qwen4exp/kernels/fused_gr.hpp b/include/basalt/models/qwen4exp/kernels/fused_gr.hpp
+index 3af931e..b8c0918 100644
+--- a/include/basalt/models/qwen4exp/kernels/fused_gr.hpp
++++ b/include/basalt/models/qwen4exp/kernels/fused_gr.hpp
+@@ -38,6 +38,8 @@ struct FusedGrArgs {
+     float* mixed = nullptr;            ///< n_embd
+     void* xq = nullptr;                ///< optional q8_1 row (36-byte blocks, n_embd / 32)
+     bool xq_ieee = false;              ///< when xq != nullptr: true = bitwise quantize_q8_1_rows (MoE), false = native_quantize_q8_1
++    int n_embd = 2560;                 ///< explicit residual width (eliminates reverse dependency on decode/layout)
++    int hc_lr = 320;                   ///< explicit hyper-connection low-rank width
+ };
+ 
+ bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
+@@ -64,7 +66,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t
+ /// (1..16 tokens, with and without the pending write) and from then on uses there the newest one that agrees with the
+ /// plain read bit for bit.  It runs once per card (Verifier::init calls it) and prints which one runs.  On a card it
+ /// has not checked, `fused_gr_variant` is the plain read.
+-void fused_gr_check();
++void fused_gr_check(int64_t n_embd = 2560);
+ int fused_gr_variant();
+ 
+ }  // namespace basalt::kernels
+diff --git a/include/basalt/models/qwen4exp/kernels/kv_stream.hpp b/include/basalt/models/qwen4exp/kernels/kv_stream.hpp
+index b96919b..f09ad7b 100644
+--- a/include/basalt/models/qwen4exp/kernels/kv_stream.hpp
++++ b/include/basalt/models/qwen4exp/kernels/kv_stream.hpp
+@@ -20,13 +20,10 @@ struct KvHostPools {
+     uint8_t* k_q4 = nullptr;      ///< q4_0 / nvfp4 mode (kv_q4.hpp): 144 B per cell and head
+     uint8_t* v_q4 = nullptr;
+     bool nvfp4 = false;           ///< true: k_q4 / v_q4 hold row_nvfp4_256
++    KvFormat format = kKvAuto;    ///< explicit KV storage format
+     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
+ };
+ 
+-/// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0, nvfp4.
+-/// (Format value 3 is reserved by conversation_snapshot.cpp for hybrid K8V4.)
+-enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvNvfp4 = 4 };
+-
+ /// The residency map of a streamed layer, all device memory at fixed addresses (the graphs bake them in).
+ struct KvStreamMap {
+     int32_t* page_table = nullptr;  ///< (n_blocks,) block -> slot, or -1
+diff --git a/include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp b/include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp
+index b8412a6..d40a9d2 100644
+--- a/include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp
++++ b/include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp
+@@ -5,8 +5,24 @@
+ 
+ #include <cstdint>
+ 
++#ifdef __CUDACC__
++#define QSA_ATTN_HD __host__ __device__
++#else
++#define QSA_ATTN_HD
++#endif
++
+ namespace basalt::kernels {
+ 
++/// Explicit QSA KV storage format shared across prefill, decode, streaming, and conversation snapshots.
++enum KvFormat : int {
++    kKvAuto = -1,    ///< legacy callers: infer from populated pool pointers + `nvfp4`
++    kKvF16 = 0,      ///< FP16 K/V (`k_pool`, `v_pool`)
++    kKvInt8 = 1,     ///< INT8 K/V + FP16 scales (`k_q`, `v_q`, `k_scale`, `v_scale`)
++    kKvQ4 = 2,       ///< Hadamard-rotated Q4_0 K/V (`k_q4`, `v_q4`)
++    kKvHybrid = 3,   ///< K8V4 hybrid: unrotated INT8 K (`k_q`, `k_scale`) + rotated Q4_0 V (`v_q4`)
++    kKvNvfp4 = 4,    ///< Native unrotated NVFP4 K/V (`k_q4`, `v_q4`)
++};
++
+ struct QsaAttnPools {
+     const uint16_t* k_pool = nullptr;   ///< fp16 [page][kv_head][page_size][head_dim], or null when int8/4-bit
+     const uint16_t* v_pool = nullptr;
+@@ -18,6 +34,16 @@ struct QsaAttnPools {
+     const uint8_t* v_q4 = nullptr;
+     const int32_t* page_table = nullptr;
+     bool nvfp4 = false;                 ///< true: k_q4/v_q4 store native NVFP4 rows (row_nvfp4_256, kv_q4.hpp)
++    KvFormat format = kKvAuto;          ///< explicit KV storage format (single source of truth when != kKvAuto)
++
++    QSA_ATTN_HD KvFormat resolved_format() const noexcept {
++        if (format != kKvAuto) return format;
++        if (k_q4 != nullptr) return nvfp4 ? kKvNvfp4 : kKvQ4;
++        if (k_q != nullptr && v_q4 != nullptr) return kKvHybrid;
++        if (v_q4 != nullptr) return kKvAuto;
++        if (k_q != nullptr) return kKvInt8;
++        return kKvF16;
++    }
+ };
+ 
+ /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.
+diff --git a/include/basalt/models/qwen4exp/kernels/qsa_seg.hpp b/include/basalt/models/qwen4exp/kernels/qsa_seg.hpp
+index 98f37fb..6952c59 100644
+--- a/include/basalt/models/qwen4exp/kernels/qsa_seg.hpp
++++ b/include/basalt/models/qwen4exp/kernels/qsa_seg.hpp
+@@ -31,17 +31,21 @@ struct QsaSegSlot {
+     int32_t max_cells = 0, idx_fp8 = 0;
+     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;         ///< NVFP4/Q4_0 pools (144 B/head); host copies travel in `host`
+     bool nvfp4 = false;                               ///< true: `k_q4` / `v_q4` hold unrotated `row_nvfp4_256`
++    KvFormat format = kKvAuto;                        ///< explicit KV storage format
+ 
+     QSA_SEG_HD QsaAttnPools pools() const {
+         QsaAttnPools p;
+         p.k_pool = k_pool; p.v_pool = v_pool; p.k_q = k_q; p.v_q = v_q; p.k_scale = k_scale; p.v_scale = v_scale;
+         p.k_q4 = k_q4; p.v_q4 = v_q4; p.nvfp4 = nvfp4;
+         p.page_table = page_table;
++        p.format = format;
+         return p;
+     }
+ 
+     QSA_SEG_HD int kv_fmt() const {
++        if (format != kKvAuto) return format;
+         if (k_q4 != nullptr) return nvfp4 ? kKvNvfp4 : kKvQ4;
++        if (k_q != nullptr && v_q4 != nullptr) return kKvHybrid;
+         if (k_q != nullptr) return kKvInt8;
+         return kKvF16;
+     }
+diff --git a/include/basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp b/include/basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp
+index cd906b1..18765cf 100644
+--- a/include/basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp
++++ b/include/basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp
+@@ -97,7 +97,8 @@ void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const i
+ /// once for all of its entries.  Counts are read from device memory; every entry is bitwise the per-entry kernel.
+ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+-                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream);
++                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
++                    int n_embd = 2560, int n_ff = 640);
+ /// The groups for `moe_grouped_s2` when every expert id is resident at base + id * blob (the MTP
+ /// layer's 512 experts): counts[0] groups, counts[1] entries; entry dst = routing index, tok = index / k_per_tok.
+ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
+diff --git a/src/models/qwen4exp/decode/expert_dispatch.cpp b/src/models/qwen4exp/decode/expert_dispatch.cpp
+index 288869e..f7e42d7 100644
+--- a/src/models/qwen4exp/decode/expert_dispatch.cpp
++++ b/src/models/qwen4exp/decode/expert_dispatch.cpp
+@@ -80,7 +80,9 @@ namespace {
+ // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
+ // are fixed arrays of this many entries: MAXT tokens of the model's 10 routed experts must fit, and a larger k is
+ // refused at run time rather than written past them.
+-constexpr int64_t kMaxWindowEntries = 128;
++constexpr int64_t kMaxWindowEntries = basalt::kernels::kBatchVerifyMaxT * 10;
++static_assert(basalt::kernels::kBatchVerifyMaxT * 10 <= kMaxWindowEntries,
++              "a batch verify window's entries overflow the tables");
+ static_assert(basalt::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
+ }  // namespace
+ 
+diff --git a/src/models/qwen4exp/decode/layer.cpp b/src/models/qwen4exp/decode/layer.cpp
+index d5d556c..20e27a9 100644
+--- a/src/models/qwen4exp/decode/layer.cpp
++++ b/src/models/qwen4exp/decode/layer.cpp
+@@ -889,11 +889,22 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
+ basalt::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
+     basalt::kernels::QsaAttnPools pools;
+     pools.page_table = st.page_table;
+-    if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
+-    else if (st.kv_nvfp4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; pools.nvfp4 = true; }
+-    else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
+-    else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
+-    else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
++    if (st.kv_hybrid) {
++        pools.format = basalt::kernels::kKvHybrid;
++        pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4;
++    } else if (st.kv_nvfp4) {
++        pools.format = basalt::kernels::kKvNvfp4;
++        pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; pools.nvfp4 = true;
++    } else if (st.kv_q4) {
++        pools.format = basalt::kernels::kKvQ4;
++        pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4;
++    } else if (st.kv_int8) {
++        pools.format = basalt::kernels::kKvInt8;
++        pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale;
++    } else {
++        pools.format = basalt::kernels::kKvF16;
++        pools.k_pool = st.k_pool; pools.v_pool = st.v_pool;
++    }
+     return pools;
+ }
+ 
+@@ -1373,6 +1384,7 @@ st_begin(layer, 0, stream);
+         fa.w_norm = (const float*) w_norm[0]->data; fa.w_down = (const uint16_t*) w_down[0]->data;
+         fa.w_up = (const uint16_t*) w_up[0]->data; fa.w_inject = (const uint16_t*) w_inject[0]->data;
+         fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject; fa.mixed = bb.mixed;
++        fa.n_embd = (int) g.n_embd; fa.hc_lr = (int) g.hc_lr;
+         basalt::kernels::fused_gr_read(fa, stream);
+     } else {
+     gr_read(R, (const float*) w_norm[0]->data, (const uint16_t*) w_down[0]->data,            (const uint16_t*) w_up[0]->data, (const uint16_t*) w_inject[0]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
+@@ -1396,6 +1408,7 @@ st_begin(layer, 3, stream);
+         fa.w_norm = (const float*) w_norm[1]->data; fa.w_down = (const uint16_t*) w_down[1]->data;
+         fa.w_up = (const uint16_t*) w_up[1]->data; fa.w_inject = (const uint16_t*) w_inject[1]->data;
+         fa.eps = RMS_EPS; fa.lo = bb.gr.lo; fa.rs = bb.gr_rs; fa.inject_out = bb.inject2; fa.mixed = bb.mixed;
++        fa.n_embd = (int) g.n_embd; fa.hc_lr = (int) g.hc_lr;
+         basalt::kernels::fused_gr_read(fa, stream);
+     } else {
+     gr_read(R, (const float*) w_norm[1]->data, (const uint16_t*) w_down[1]->data,            (const uint16_t*) w_up[1]->data, (const uint16_t*) w_inject[1]->data, RMS_EPS, gs, bb.gr, bb.mixed,            bb.inject, stream);
+diff --git a/src/models/qwen4exp/decode/mtp/forward.cpp b/src/models/qwen4exp/decode/mtp/forward.cpp
+index 83fff99..73bdd30 100644
+--- a/src/models/qwen4exp/decode/mtp/forward.cpp
++++ b/src/models/qwen4exp/decode/mtp/forward.cpp
+@@ -126,6 +126,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
+                     fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
+                     fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                     fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
++                    fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
+                 }
+                 if (par_ && dec_draft_hcf(g)) {
+                     HcFusedArgs h = hcf_args(fa, T, xn_, (int) g.n_embd);
+@@ -235,6 +236,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
+                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
+                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
+                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
++                fa[t].n_embd = (int) N; fa[t].hc_lr = (int) g.hc_lr;
+             }
+             if (par_ && dec_draft_hcf(g)) {   // the read with its write folded in, and the router when it is native
+                 HcFusedArgs h = hcf_args(fa, T, xn_, (int) g.n_embd);
+@@ -263,7 +265,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
+                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs, expert_ptrs_, m_ehits_);
+         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+-                       hit_xs_, hit_scratch_, parts_, cs);
++                       hit_xs_, hit_scratch_, parts_, cs, (int) g.n_embd, (int) g.n_ff);
+         NativeSharedWeights nsw;
+         nsw.gate_type = GGML_Q8_0; nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
+         nsw.up_type = GGML_Q8_0; nsw.up_data = q8("mlp.shared_expert.up_proj.weight");
+diff --git a/src/models/qwen4exp/decode/verify/batch_sessions.cpp b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+index 7503a6d..71cfb55 100644
+--- a/src/models/qwen4exp/decode/verify/batch_sessions.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+@@ -140,6 +140,11 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
+                 e.k_pool = st.k_pool; e.v_pool = st.v_pool; e.k_q = st.k_q; e.v_q = st.v_q;
+                 e.k_scale = st.k_scale; e.v_scale = st.v_scale; e.page_table = st.page_table; e.host = st.host;
+                 e.k_q4 = st.k_q4; e.v_q4 = st.v_q4; e.nvfp4 = st.kv_nvfp4;
++                e.format = st.kv_hybrid ? basalt::kernels::kKvHybrid
++                         : st.kv_nvfp4  ? basalt::kernels::kKvNvfp4
++                         : st.kv_q4     ? basalt::kernels::kKvQ4
++                         : st.kv_int8   ? basalt::kernels::kKvInt8
++                                        : basalt::kernels::kKvF16;
+                 if (st.kv_mode == 1) e.map = st.map;   // a resident slot keeps the null map the resolve skips
+                 e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
+                 e.tail_snap = tail_snap_b_ + ((size_t) i * nQ + qi) * TS;
+diff --git a/src/models/qwen4exp/decode/verify/lifecycle.cpp b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+index 971547d..0fcec51 100644
+--- a/src/models/qwen4exp/decode/verify/lifecycle.cpp
++++ b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+@@ -212,7 +212,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+     }
+     release_gpu_fn().store(&release_live_verifiers);
+     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+-    basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
++    basalt::kernels::fused_gr_check(g.n_embd);   // once per card: which bitwise-equal hyper-connection read runs there
+     if (basalt::kernels::hc_fused_auto_enabled()) basalt::kernels::hc_fused_init();
+     basalt::kernels::wait_abort_init();
+     basalt::kernels::mid_chain_init();
+diff --git a/src/models/qwen4exp/decode/verify/record_head.cpp b/src/models/qwen4exp/decode/verify/record_head.cpp
+index b691af4..b5ac6f0 100644
+--- a/src/models/qwen4exp/decode/verify/record_head.cpp
++++ b/src/models/qwen4exp/decode/verify/record_head.cpp
+@@ -48,6 +48,8 @@ bool Verifier::WindowRecorder::head() {
+                 a.inject_out = v_.head_inj_;
+                 a.mixed = v_.head_mixed_ + t * N;
+                 a.xq = head_gr_q8 ? static_cast<uint8_t*>(v_.xq_) + (size_t) t * xq_row_bytes : nullptr;
++                a.n_embd = (int) N;
++                a.hc_lr = (int) g.hc_lr;
+             }
+             if (dec_hc) {
+                 HcFusedArgs h;
+diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
+index 48f7653..59b5e17 100644
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -112,6 +112,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
+             a.xq = xq_out != nullptr ? static_cast<uint8_t*>(xq_out) + (size_t) t * xq_row_bytes : nullptr;
+             a.xq_ieee = xq_out != nullptr && xq_ieee;
++            a.n_embd = (int) N;
++            a.hc_lr = (int) g.hc_lr;
+         }
+         fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
+                             (int) (step * kProfPer + (half == 0 ? 27 : 30)));
+diff --git a/src/models/qwen4exp/kernels/fused_gr.cu b/src/models/qwen4exp/kernels/fused_gr.cu
+index f90c762..a098388 100644
+--- a/src/models/qwen4exp/kernels/fused_gr.cu
++++ b/src/models/qwen4exp/kernels/fused_gr.cu
+@@ -2,7 +2,6 @@
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+ #include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
+-#include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/kernels/bf16_bits.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+@@ -830,9 +829,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
+             std::exit(1);
+         }
+     }
+-    const auto& geo = basalt::core::active_geometry();
+-    const int cur_n = (int) geo.n_embd;
+-    const int cur_lr = (int) geo.hc_lr;
++    const int cur_n = a[0].n_embd > 0 ? a[0].n_embd : N;
++    const int cur_lr = a[0].hc_lr > 0 ? a[0].hc_lr : LR;
+     if (hc8_gr_read_multi(a, n_tok, cur_n, HC, stream, xn_scratch)) return;
+     m.xn = xn_scratch;
+     m.T = n_tok;
+@@ -892,9 +890,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
+         basalt::log::error("basalt", "fused_gr_read: invalid arguments");
+         std::exit(1);
+     }
+-    const auto& geo = basalt::core::active_geometry();
+-    const int cur_n = (int) geo.n_embd;
+-    const int cur_lr = (int) geo.hc_lr;
++    const int cur_n = a.n_embd > 0 ? a.n_embd : N;
++    const int cur_lr = a.hc_lr > 0 ? a.hc_lr : LR;
+     if (hc8_gr_read_multi(&a, 1, cur_n, HC, stream)) return;
+     cudaStream_t st = (cudaStream_t) stream;
+     if (cur_n == 2560 && cur_lr == 320) {
+@@ -1070,8 +1067,8 @@ int fused_gr_variant() {
+     return kHcPlain;   // not checked on this card
+ }
+ 
+-void fused_gr_check() {
+-    if (basalt::core::active_geometry().n_embd != N) return;
++void fused_gr_check(int64_t n_embd) {
++    if (n_embd != N) return;
+     int dev = 0;
+     cudaGetDevice(&dev);
+     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;
+diff --git a/src/models/qwen4exp/kernels/hc_fused.cu b/src/models/qwen4exp/kernels/hc_fused.cu
+index a56663f..caafe33 100644
+--- a/src/models/qwen4exp/kernels/hc_fused.cu
++++ b/src/models/qwen4exp/kernels/hc_fused.cu
+@@ -6,7 +6,6 @@
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/core/diag.hpp"
+ #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+-#include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/kernels/q8_1_finite.hpp"
+ 
+diff --git a/src/models/qwen4exp/kernels/qsa_dec_attn.cu b/src/models/qwen4exp/kernels/qsa_dec_attn.cu
+index f2fa246..d212709 100644
+--- a/src/models/qwen4exp/kernels/qsa_dec_attn.cu
++++ b/src/models/qwen4exp/kernels/qsa_dec_attn.cu
+@@ -735,14 +735,22 @@ __global__ void __launch_bounds__(THREADS) attn_merge_v2(AttnArgs a) {
+ 
+ bool a16(const void* p) { return ((uintptr_t) p & 15) == 0; }
+ int kv_mode_of(const QsaAttnPools& p) {
+-    if (p.k_q4 != nullptr || p.v_q4 != nullptr) {
+-        if (!(p.k_q4 != nullptr && p.v_q4 != nullptr && a16(p.k_q4) && a16(p.v_q4))) return -1;
+-        return p.nvfp4 ? 6 : 5;
+-    }
+-    if (p.k_q != nullptr)
+-        return (p.v_q != nullptr && p.k_scale != nullptr && p.v_scale != nullptr && a16(p.k_q) && a16(p.v_q) &&
+-                ((uintptr_t) p.k_scale & 7) == 0 && ((uintptr_t) p.v_scale & 7) == 0) ? 1 : -1;
+-    return (p.k_pool != nullptr && p.v_pool != nullptr && a16(p.k_pool) && a16(p.v_pool)) ? 0 : -1;
++    switch (p.resolved_format()) {
++        case kKvNvfp4:
++            return (p.k_q4 != nullptr && p.v_q4 != nullptr && a16(p.k_q4) && a16(p.v_q4)) ? 6 : -1;
++        case kKvQ4:
++            return (p.k_q4 != nullptr && p.v_q4 != nullptr && a16(p.k_q4) && a16(p.v_q4)) ? 5 : -1;
++        case kKvInt8:
++            return (p.k_q != nullptr && p.v_q != nullptr && p.k_scale != nullptr && p.v_scale != nullptr &&
++                    a16(p.k_q) && a16(p.v_q) && ((uintptr_t) p.k_scale & 7) == 0 && ((uintptr_t) p.v_scale & 7) == 0)
++                   ? 1 : -1;
++        case kKvF16:
++            return (p.k_pool != nullptr && p.v_pool != nullptr && a16(p.k_pool) && a16(p.v_pool)) ? 0 : -1;
++        case kKvHybrid:
++        case kKvAuto:
++        default:
++            return -1;
++    }
+ }
+ 
+ template <int MODE, int G = 12> void opt_in(void (*kernel)(AttnArgs), size_t bytes) {
+diff --git a/src/models/qwen4exp/kernels/qsa_decode_attn.cu b/src/models/qwen4exp/kernels/qsa_decode_attn.cu
+index fa88add..9c61568 100644
+--- a/src/models/qwen4exp/kernels/qsa_decode_attn.cu
++++ b/src/models/qwen4exp/kernels/qsa_decode_attn.cu
+@@ -240,10 +240,15 @@ void launch_decode_attn(const float* q, const QsaAttnPools& pools, const int32_t
+ }
+ 
+ int decode_kv_mode(const QsaAttnPools& pools) {
+-    if (pools.k_q4 != nullptr) return pools.nvfp4 ? 4 : 2;
+-    if (pools.k_q != nullptr && pools.v_q4 != nullptr) return 3;
+-    if (pools.k_q != nullptr) return 1;
+-    return 0;
++    switch (pools.resolved_format()) {
++        case kKvNvfp4:  return 4;
++        case kKvHybrid: return 3;
++        case kKvQ4:     return 2;
++        case kKvInt8:   return 1;
++        case kKvF16:
++        case kKvAuto:
++        default:        return 0;
++    }
+ }
+ 
+ }  // namespace
+diff --git a/src/models/qwen4exp/kernels/qsa_prompt_attn.cu b/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+index 4c1d8b4..0c58a7e 100644
+--- a/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
++++ b/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+@@ -1084,25 +1084,29 @@ bool dispatch_prompt_attn(const float* q, const QsaAttnPools& pools, const int32
+     auto aligned16 = [](const void* ptr) { return ((uintptr_t) ptr & 15u) == 0u; };
+     auto aligned8 = [](const void* ptr) { return ((uintptr_t) ptr & 7u) == 0u; };
+     if (!aligned16(q) || !aligned16(attn)) return false;
+-    if (pools.k_q4 != nullptr) {
+-        if (pools.v_q4 == nullptr || !aligned16(pools.k_q4) || !aligned16(pools.v_q4)) return false;
+-        if (pools.nvfp4) {
++    switch (pools.resolved_format()) {
++        case kKvNvfp4:
++            if (!pools.k_q4 || !pools.v_q4 || !aligned16(pools.k_q4) || !aligned16(pools.v_q4)) return false;
+             return launch_warp<2, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+-        }
+-        return launch<4, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+-    }
+-    if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
+-        if (!pools.k_scale || !aligned16(pools.k_q) || !aligned16(pools.v_q4) || !aligned8(pools.k_scale)) return false;
+-        return launch<3, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+-    }
+-    if (pools.k_q != nullptr) {
+-        if (!pools.v_q || !pools.k_scale || !pools.v_scale ||
+-            !aligned16(pools.k_q) || !aligned16(pools.v_q) || !aligned8(pools.k_scale) || !aligned8(pools.v_scale))
++        case kKvQ4:
++            if (!pools.k_q4 || !pools.v_q4 || !aligned16(pools.k_q4) || !aligned16(pools.v_q4)) return false;
++            return launch<4, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
++        case kKvHybrid:
++            if (!pools.k_q || !pools.v_q4 || !pools.k_scale ||
++                !aligned16(pools.k_q) || !aligned16(pools.v_q4) || !aligned8(pools.k_scale)) return false;
++            return launch<3, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
++        case kKvInt8:
++            if (!pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale ||
++                !aligned16(pools.k_q) || !aligned16(pools.v_q) || !aligned8(pools.k_scale) || !aligned8(pools.v_scale))
++                return false;
++            return launch_warp<0, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
++        case kKvF16:
++            if (!pools.k_pool || !pools.v_pool || !aligned16(pools.k_pool) || !aligned16(pools.v_pool)) return false;
++            return launch_warp<1, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
++        case kKvAuto:
++        default:
+             return false;
+-        return launch_warp<0, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+     }
+-    if (!pools.k_pool || !pools.v_pool || !aligned16(pools.k_pool) || !aligned16(pools.v_pool)) return false;
+-    return launch_warp<1, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+ }
+ 
+ }  // namespace
+diff --git a/src/models/qwen4exp/kernels/s2_expert_grouped.cu b/src/models/qwen4exp/kernels/s2_expert_grouped.cu
+index f2a5925..442b32f 100644
+--- a/src/models/qwen4exp/kernels/s2_expert_grouped.cu
++++ b/src/models/qwen4exp/kernels/s2_expert_grouped.cu
+@@ -14,7 +14,6 @@
+ // The two agree to float rounding and not to the bit, which is the same contract `s_gemv_parity` carries for
+ // the same reason.  `moe_hit_parity` is the check.
+ #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+-#include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/kernels/dp4a.hpp"
+ #include "basalt/kernels/packed_byte.hpp"
+ 
+@@ -992,10 +991,10 @@ static void moe_grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t
+ 
+ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+-                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream) {
++                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
++                    int n_embd, int n_ff) {
+     if (cap_groups <= 0 || cap_entries <= 0) return;
+-    const auto& geo = basalt::core::active_geometry();
+-    if (geo.n_embd == 2048 && geo.n_ff == 512)
++    if (n_embd == 2048 && n_ff == 512)
+         moe_grouped_s2_impl<2048, 512>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                        x_q8_0, x_scales, scratch, out, stream);
+     else
+diff --git a/src/models/qwen4exp/prefill/layout.cpp b/src/models/qwen4exp/prefill/layout.cpp
+index 82817c2..8b968e7 100644
+--- a/src/models/qwen4exp/prefill/layout.cpp
++++ b/src/models/qwen4exp/prefill/layout.cpp
+@@ -74,6 +74,7 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
+     basalt::kernels::QsaAttnPools p;
+     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
+     p.k_q4 = h.k_q4; p.v_q4 = h.v_q4; p.nvfp4 = h.nvfp4;
++    p.format = h.format;
+     p.page_table = table;
+     return p;
+ }
+diff --git a/src/models/qwen4exp/serve/batch.cpp b/src/models/qwen4exp/serve/batch.cpp
+index 7f6e7f9..6db82b0 100644
+--- a/src/models/qwen4exp/serve/batch.cpp
++++ b/src/models/qwen4exp/serve/batch.cpp
+@@ -168,10 +168,7 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
+         slots[i] = s.b_;
+         lens[i] = r.n_tokens;
+         pos[i] = r.pos;
+-        s.r0_ = R;
+-        s.rows_ = r.n_tokens;
+-        s.pos0_ = r.pos;
+-        s.own_ = r.drawn_drafts && !s.want_capped_;
++        s.round_.begin_segment(R, r.n_tokens, r.pos, r.drawn_drafts);
+         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);
+         R += r.n_tokens;
+         if (r.history != nullptr) pen_h = std::max(pen_h, r.history_len);
+@@ -183,7 +180,7 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
+             const basalt::model::DecodeRequest& r = reqs[i];
+             const int hl = r.history != nullptr ? r.history_len : 0;
+             for (int j = 0; j < r.n_tokens; ++j) {
+-                int32_t* row = hist_stage.data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
++                int32_t* row = hist_stage.data() + (size_t) (ss[i]->round_.r0 + j) * (size_t) pen_h;
+                 std::fill(row, row + (pen_h - hl), -1);
+                 if (hl > 0) std::copy(r.history + (size_t) j * hl, r.history + (size_t) (j + 1) * hl, row + (pen_h - hl));
+             }
+diff --git a/src/models/qwen4exp/serve/draft_round_state.hpp b/src/models/qwen4exp/serve/draft_round_state.hpp
+new file mode 100644
+index 0000000..0cf0c8e
+--- /dev/null
++++ b/src/models/qwen4exp/serve/draft_round_state.hpp
+@@ -0,0 +1,138 @@
++// src/models/qwen4exp/serve/draft_round_state.hpp - explicit state machines for single-request DFlash2 verify/commit
++// rounds (Dflash2WindowState) and per-slot segmented batch drafting rounds (SlotDraftRound).
++//
++// Header-only and CUDA-free so host unit tests exercise every state transition directly.
++#pragma once
++
++#include "basalt/spec/draft_policy.hpp"
++
++#include <algorithm>
++#include <cstdint>
++#include <string>
++
++namespace basalt::models::qwen4exp::serve {
++
++/// Request-scoped DFlash2 window/commit lifecycle for `QfnRequest`, replacing scattered ad-hoc booleans.
++struct Dflash2WindowState {
++    bool early_in_flight = false;      ///< early taps hook enqueued `commit_verify_early` during verify window
++    bool window_committed = false;     ///< current window's verify rows are already committed to `main_store_`
++    std::string early_err;             ///< deferred error reported from the asynchronous taps hook
++    int last_keep = 1;                 ///< rows kept by phase-2 commit (`1..T`)
++    int drafts_avail = 0;              ///< valid neural draft tokens produced for the upcoming window
++    int prev_avail = 0;                ///< neural draft count of the window just verified
++    float prev_prob[16] = {};          ///< draft confidences of the window just verified
++
++    void reset_request(bool dflash2_on, int max_drafts) noexcept {
++        early_in_flight = false;
++        window_committed = false;
++        early_err.clear();
++        last_keep = 1;
++        drafts_avail = dflash2_on ? std::max(0, max_drafts) : 0;
++        prev_avail = 0;
++        std::fill(std::begin(prev_prob), std::end(prev_prob), 0.0f);
++    }
++
++    void begin_window() noexcept {
++        early_in_flight = false;
++        window_committed = false;
++        early_err.clear();
++    }
++
++    int active_drafts(int max_drafts) const noexcept {
++        if (max_drafts <= 0) return 0;
++        return drafts_avail > 0 ? std::min(max_drafts, drafts_avail) : max_drafts;
++    }
++
++    void note_early_launch(bool ok, const std::string& err) {
++        early_in_flight = ok;
++        early_err = err;
++        if (!ok && early_err.empty()) early_err = "dflash2: early commit failed";
++    }
++
++    bool abort_early() noexcept {
++        const bool was_active = early_in_flight;
++        early_in_flight = false;
++        return was_active;
++    }
++
++    /// Returns true when an early taps commit was active and now finishes phase-2 commit (`window_committed = true`).
++    bool note_phase2_keep(int keep) noexcept {
++        last_keep = keep;
++        if (early_in_flight) {
++            window_committed = true;
++            return true;
++        }
++        return false;
++    }
++
++    void finish_draft_commit(bool committed) noexcept {
++        if (committed) window_committed = true;
++        early_in_flight = false;
++    }
++
++    void snapshot_prev_probs(bool active, const float* dprob) noexcept {
++        prev_avail = active ? std::clamp(drafts_avail, 0, 16) : 0;
++        for (int i = 0; i < prev_avail; ++i) prev_prob[i] = dprob[i];
++    }
++
++    /// Adaptive 4-vs-7 listed draft-head column cap (`BASALT_DF2_DYN_HEAD`) in low-acceptance thinking regimes.
++    int choose_draft_width(bool dyn_head_on, int max_df, int64_t windows, int e0, bool from_sfx,
++                           double full_ema, int T, int a) const noexcept {
++        if (dyn_head_on && max_df >= 7 && windows > 1 && e0 == 0 && !from_sfx &&
++            full_ema < 0.15 && T <= 3 && a <= 1 && prev_avail >= 3 && prev_prob[2] < 0.35f) {
++            return 4;
++        }
++        return max_df;
++    }
++};
++
++/// Per-slot verify segment & draft buffer lifecycle for `QfnSlotSession`.
++struct SlotDraftRound {
++    int r0 = 0;         ///< first row index of this slot's segment in the batch verify window
++    int rows = 0;       ///< number of rows verified for this slot in the last window
++    int kept = 0;       ///< number of verified rows accepted (`1..rows`)
++    int64_t pos0 = 0;   ///< starting KV cell position of the verified segment
++    bool own = false;   ///< true when the verified drafts came uncapped from this slot's own drafter
++    bool want_capped = false;  ///< true when the caller capped `want` below the drafter's full width
++    int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
++    float dp[basalt::spec::DraftPolicy::kMaxT] = {};
++    int n_dr = 0;
++
++    void reset_drafts() noexcept {
++        want_capped = false;
++        n_dr = 0;
++    }
++
++    void begin_segment(int row0, int n_tokens, int64_t pos, bool drawn_drafts) noexcept {
++        r0 = row0;
++        rows = n_tokens;
++        pos0 = pos;
++        own = drawn_drafts && !want_capped;
++    }
++
++    bool record_kept(int k) noexcept {
++        if (k < 1 || k > rows) return false;
++        kept = k;
++        return true;
++    }
++
++    int64_t next_pos() const noexcept { return pos0 + kept; }
++    int last_row() const noexcept { return r0 + rows - 1; }
++    int anchor_row() const noexcept { return r0 + kept - 1; }
++
++    void store_drafts(const int32_t* src_ids, const float* src_probs, int nd, bool capped) noexcept {
++        const int clamped = std::clamp(nd, 0, basalt::spec::DraftPolicy::kMaxT);
++        std::copy(src_ids, src_ids + clamped, dr);
++        std::copy(src_probs, src_probs + clamped, dp);
++        n_dr = clamped;
++        want_capped = capped;
++    }
++
++    void take_drafts(int max_n, int& out_n, int32_t* dst_ids, float* dst_probs) const noexcept {
++        out_n = std::max(0, std::min(n_dr, max_n));
++        std::copy(dr, dr + out_n, dst_ids);
++        std::copy(dp, dp + out_n, dst_probs);
++    }
++};
++
++}  // namespace basalt::models::qwen4exp::serve
+diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
+index 3a692d9..c045c35 100644
+--- a/src/models/qwen4exp/serve/qfn_decode.cpp
++++ b/src/models/qwen4exp/serve/qfn_decode.cpp
+@@ -87,10 +87,8 @@ void QfnRequest::decode_state_begin() {
+     if (runtime_.pipe_on) runtime_.mtp.set_max_drafts((pair_req ? basalt::core::kMtpChainMax : runtime_.S_mtp) - 1);
+     pair_runs = 0;
+     pair_holds = 0;
+-    df_window_committed_ = false;
+-    df_drafts_avail_ = runtime_.dflash2_on ? std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts()) : 0;
+-    df_prev_avail_ = 0;
+-    std::fill(std::begin(df_prev_prob_), std::end(df_prev_prob_), 0.0f);
++    df_state_.reset_request(runtime_.dflash2_on,
++                            runtime_.dflash2_on ? std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts()) : 0);
+ }
+ 
+ void QfnRequest::decode_stats_begin() {
+@@ -132,7 +130,7 @@ inline int QfnRequest::draft_window() {
+         if (held.on) T = held.T;
+         else if (runtime_.dflash2_on) {
+             const int max_dr = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+-            const int n_dr = df_drafts_avail_ > 0 ? std::min(max_dr, df_drafts_avail_) : max_dr;
++            const int n_dr = df_state_.active_drafts(max_dr);
+             T = n_dr > 0 ? std::clamp(runtime_.policy->window(dprob.data(), n_dr), 1, 1 + n_dr) : 1;
+         } else
+         while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
+@@ -145,7 +143,7 @@ inline void QfnRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+             sfx_match = runtime_.sfx->last_match();
+             if (runtime_.dflash2_on) {
+                 const int max_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+-                const int n_df = df_drafts_avail_ > 0 ? std::min(max_df, df_drafts_avail_) : max_df;
++                const int n_df = df_state_.active_drafts(max_df);
+                 const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && dprob[0] < 0.85f;
+                 if (k > 0 && (sbuf[0] == drafts[0] || allow_override)) {
+                     const basalt::spec::DraftPolicy::Pick pk = runtime_.policy->choose_window(dprob.data(), n_df, k, sfx_match);
+@@ -322,16 +320,15 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
+         // kept lists, which the drafter notes as candidates)
+         if (first_window && e0 > 0 && ppl == nullptr && !runtime_.logit_hash && req_temperature <= 0.0f)
+             cv->set_head_from(e0);
+-        df_early_ = false;
+-        df_window_committed_ = false;
+-        df_early_err_.clear();
++        df_state_.begin_window();
+         if (runtime_.dflash2_on && runtime_.S_mtp > 1 && !held.on && !try_pair && ppl == nullptr &&
+             cv->df_taps_event() != nullptr && T <= runtime_.dflash2.max_verify_S()) {
+             const int n_win = T;
+             const int64_t pos_win = p;
+             cv->set_taps_hook([this, n_win, pos_win] {
+-                df_early_ = runtime_.dflash2.commit_verify_early(cv->df_taps_event(), n_win, pos_win, df_early_err_);
+-                if (!df_early_ && df_early_err_.empty()) df_early_err_ = "dflash2: early commit failed";
++                std::string e;
++                const bool ok = runtime_.dflash2.commit_verify_early(cv->df_taps_event(), n_win, pos_win, e);
++                df_state_.note_early_launch(ok, e);
+             });
+         }
+         const bool ran_ok = held.on ? true
+@@ -339,12 +336,9 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
+                                       outv.data(), runtime_.err)
+                        : cv->run(T, window.data(), p, runtime_.win_pool_fn, user_c, outv.data(), runtime_.err);
+         cv->set_taps_hook(nullptr);
+-        if (!ran_ok || !df_early_err_.empty()) {
+-            if (!df_early_err_.empty() && runtime_.err.empty()) runtime_.err = df_early_err_;
+-            if (df_early_) {
+-                runtime_.dflash2.invalidate();
+-                df_early_ = false;
+-            }
++        if (!ran_ok || !df_state_.early_err.empty()) {
++            if (!df_state_.early_err.empty() && runtime_.err.empty()) runtime_.err = df_state_.early_err;
++            if (df_state_.abort_early()) runtime_.dflash2.invalidate();
+             return false;
+         }
+         if (!held.on && runtime_.loan_return_.state.active()) ++runtime_.loan_return_.windows;
+@@ -453,9 +447,8 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool
+ }
+ 
+ inline void QfnRequest::note_draft_probs(bool from_sfx, int n_neural) {
+-    df_prev_avail_ = (!first_window && !from_sfx && runtime_.dflash2_on) ? std::clamp(df_drafts_avail_, 0, 16) : 0;
+-    for (int i = 0; i < df_prev_avail_; ++i) df_prev_prob_[i] = dprob[(size_t) i];
+-    const int n_prev = std::min({runtime_.S_mtp, 16, std::max({0, n_neural, df_prev_avail_})});
++    df_state_.snapshot_prev_probs(!first_window && !from_sfx && runtime_.dflash2_on, dprob.data());
++    const int n_prev = std::min({runtime_.S_mtp, 16, std::max({0, n_neural, df_state_.prev_avail})});
+     for (int i = 0; i < n_prev; ++i) dprob_prev_[i] = dprob[(size_t) i];
+     wprob_n = std::min({runtime_.S_mtp, 16, std::max(0, n_neural)});
+     if (draft_log != nullptr) {
+@@ -505,23 +498,19 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx,
+             // 1. Enqueue Verifier's lightweight async commit graph onto cm_ immediately (~5 us host) and chain
+             //    main_stream behind cm_ via GPU event: eliminates GPU idle gap while host enqueues DFlash2 and prevents
+             //    cm_ CTAs from contending with DFlash2's wgemm split-K barriers, keeping 100% of host overlap below.
+-            if (!commit(last_keep_, runtime_.err, 1)) {
++            if (!commit(df_state_.last_keep, runtime_.err, 1)) {
+                 std::printf("ERR %s\n", runtime_.err.c_str());
+                 draft_failed = true;
+                 return false;
+             }
+             cv->order_stream_after_commit(runtime_.main_stream);
+             runtime_.dflash2.note_tokens(outv.data() + e0, a + 1 - e0);
+-            const bool committed = df_early_ ? true
++            const bool committed = df_state_.early_in_flight ? true
+                 : runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err);
+-            if (committed) df_window_committed_ = true;
+-            df_early_ = false;
++            df_state_.finish_draft_commit(committed);
+             const int max_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+-            int n_req = max_df;
+-            if (df2_dyn_head_enabled() && max_df >= 7 && windows > 1 && e0 == 0 && !from_sfx &&
+-                full_ema < 0.15 && T <= 3 && a <= 1 && df_prev_avail_ >= 3 && df_prev_prob_[2] < 0.35f) {
+-                n_req = 4;
+-            }
++            const int n_req = df_state_.choose_draft_width(df2_dyn_head_enabled(), max_df, windows, e0, from_sfx,
++                                                           full_ema, T, a);
+             drafted = committed &&
+                       runtime_.dflash2.draft_launch(outv[(size_t) a], p + a + 1, n_req,
+                                                     runtime_.main_stream, runtime_.err,
+@@ -531,7 +520,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx,
+                 drafted = runtime_.dflash2.draft_wait(n_req, drafts.data(), dprob.data(),
+                                                       runtime_.main_stream, runtime_.err);
+                 if (drafted) {
+-                    df_drafts_avail_ = n_req;
++                    df_state_.drafts_avail = n_req;
+                     for (int i = n_req; i < max_df; ++i) {
+                         drafts[(size_t) i] = 0;
+                         dprob[(size_t) i] = 0.0f;
+@@ -585,7 +574,7 @@ inline void QfnRequest::window_timing(int T, int a, bool from_sfx, Clock::time_p
+ }
+ 
+ void QfnRequest::decode_end() {
+-    df_early_ = false;
++    (void) df_state_.abort_early();
+     if (runtime_.dflash2_on) {
+         std::string ignored;
+         (void) runtime_.dflash2.sync_commit(runtime_.ver.stream(), ignored);
+diff --git a/src/models/qwen4exp/serve/qfn_finish.cpp b/src/models/qwen4exp/serve/qfn_finish.cpp
+index 27150e2..3efba0a 100644
+--- a/src/models/qwen4exp/serve/qfn_finish.cpp
++++ b/src/models/qwen4exp/serve/qfn_finish.cpp
+@@ -60,16 +60,16 @@ bool QfnRequest::tiers_settle() {
+ // the draft layer's cells for the prompt's folded tail window (pairing the prompt's last token with the first generated one)
+ bool QfnRequest::admit_draft() {
+     if (!runtime_.batch_spec) return true;
+-    const int k_rows = std::max(1, std::min<int>((int) p, last_keep_));
++    const int k_rows = std::max(1, std::min<int>((int) p, df_state_.last_keep));
+     const int64_t pos0 = p - k_rows;
+     if (runtime_.dflash2_on) {
+         runtime_.dflash2.note_tokens(&x, 1);
+-        // When df_early_ already committed all k_rows [pos0, p) into main_store_, do not overwrite p - 1 with row 0.
+-        if (!df_window_committed_ &&
++        // When early taps already committed all k_rows [pos0, p) into main_store_, do not overwrite p - 1 with row 0.
++        if (!df_state_.window_committed &&
+             !runtime_.dflash2.commit_verify(k_rows, pos0, runtime_.ver.stream(), runtime_.err)) {
+             return false;
+         }
+-        df_window_committed_ = true;
++        df_state_.window_committed = true;
+         return runtime_.dflash2.sync_commit(runtime_.ver.stream(), runtime_.err);
+     }
+     std::vector<int32_t> nxt((size_t) k_rows);
+diff --git a/src/models/qwen4exp/serve/qfn_request.hpp b/src/models/qwen4exp/serve/qfn_request.hpp
+index ac34667..08aaee9 100644
+--- a/src/models/qwen4exp/serve/qfn_request.hpp
++++ b/src/models/qwen4exp/serve/qfn_request.hpp
+@@ -4,6 +4,7 @@
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "../../../program/serve/request.hpp"
++#include "draft_round_state.hpp"
+ #include "qfn_state.hpp"
+ 
+ namespace basalt::models::qwen4exp::serve {
+@@ -88,12 +89,8 @@ public:
+         basalt::core::decode_events().stamp(9);
+     }
+     bool commit(int keep, std::string& e, int phase) {
+-        if (phase == 2) {
+-            last_keep_ = keep;
+-            if (df_early_) {
+-                runtime_.dflash2.finish_early_commit(keep, p);
+-                df_window_committed_ = true;
+-            }
++        if (phase == 2 && df_state_.note_phase2_keep(keep)) {
++            runtime_.dflash2.finish_early_commit(keep, p);
+         }
+         if (phase == 1 && commit1_launched_) return true;
+         const bool ok = cv->commit(keep, e, phase);
+@@ -147,13 +144,7 @@ private:
+     int wprob_n{};
+     bool draft_failed{};
+     bool commit1_launched_{};
+-    bool df_early_{};
+-    bool df_window_committed_{};
+-    std::string df_early_err_{};
+-    int last_keep_{1};
+-    int df_drafts_avail_{};
+-    int df_prev_avail_{};
+-    float df_prev_prob_[16]{};
++    Dflash2WindowState df_state_{};
+     using PfPart = QfnRuntime::PfPart;
+     basalt::core::SessionState* rview{};
+     int64_t kv_need{};
+diff --git a/src/models/qwen4exp/serve/qfn_state.hpp b/src/models/qwen4exp/serve/qfn_state.hpp
+index bcc3ca0..901c5ed 100644
+--- a/src/models/qwen4exp/serve/qfn_state.hpp
++++ b/src/models/qwen4exp/serve/qfn_state.hpp
+@@ -8,6 +8,7 @@
+ #include "../../../program/cli/tokens.hpp"
+ #include "loans.hpp"
+ #include "loan_moves.hpp"
++#include "draft_round_state.hpp"
+ #include "tier_rank.hpp"
+ #include "basalt/models/qwen4exp/options.hpp"
+ #include "basalt/program/community_row.hpp"
+@@ -191,13 +192,8 @@ private:
+     friend class QfnRuntime;
+     QfnRuntime& rt_;
+     const int b_;
+-    // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept
+-    int r0_ = 0, rows_ = 0, kept_ = 0;
+-    int64_t pos0_ = 0;
+-    bool own_ = false;
+-    bool want_capped_ = false;
+-    // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
+-    // takes a draft chain when not every slot can), the drafts it made and their probabilities
++    SlotDraftRound round_;
++    // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted
+     basalt::core::DraftCumAdapt cum_;
+     std::optional<basalt::spec::DraftPolicy> dpolicy_;
+     float policy_temp_ = -1.0f;
+@@ -205,9 +201,6 @@ private:
+     float eff_th_ = -1.0f;
+     double acc_ = 0.6;
+     int64_t since_draft_ = 0;
+-    int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
+-    float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
+-    int n_dr_ = 0;
+ };
+ 
+ // Flash-Next's serving state over the shared one.
+diff --git a/src/models/qwen4exp/serve/slot_session.cpp b/src/models/qwen4exp/serve/slot_session.cpp
+index ffd98a8..b985426 100644
+--- a/src/models/qwen4exp/serve/slot_session.cpp
++++ b/src/models/qwen4exp/serve/slot_session.cpp
+@@ -81,8 +81,7 @@ void QfnSlotSession::reset() {
+     eff_th_ = -1.0f;
+     acc_ = 0.6;
+     since_draft_ = 0;
+-    want_capped_ = false;
+-    n_dr_ = 0;
++    round_.reset_drafts();
+ }
+ 
+ int QfnSlotSession::batch_rows() const { return std::min(basalt::kernels::kBatchVerifyMaxT, rt_.ver.max_t()); }
+@@ -103,12 +102,12 @@ bool QfnSlotSession::batch_forward(const basalt::model::BatchView& v, std::strin
+ 
+ void QfnSlotSession::batch_take(const basalt::model::BatchView& v, int i) {
+     const basalt::model::DecodeRequest& r = v.reqs[i];
+-    if (r.logits != nullptr) rt_.ver.copy_logits(r0_ + rows_ - 1, r.logits);
++    if (r.logits != nullptr) rt_.ver.copy_logits(round_.last_row(), r.logits);
+ }
+ 
+ // the window's picks are on the host already (the verifier draws every row with the slot's sampling)
+ const int32_t* QfnSlotSession::batch_draw(const basalt::model::BatchView& v, int i, std::string&) {
+-    return rt_.win_out + r0_ + rows_ - v.head[i];
++    return rt_.win_out + round_.r0 + round_.rows - v.head[i];
+ }
+ 
+ Result QfnSlotSession::decode_window(const basalt::model::DecodeRequest& r) {
+@@ -153,24 +152,24 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
+         : 0.0;
+     for (int i = 0; i < n; ++i) {
+         QfnSlotSession& s = *static_cast<QfnSlotSession*>(sessions[i]);
+-        if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
+-        nk[i] = s.kept_ = kept[i];
+-        const int a = kept[i] - 1, Tw = s.rows_;
++        if (!s.round_.record_kept(kept[i])) return {Status::Error, "qwen4exp: a kept row count out of range"};
++        nk[i] = kept[i];
++        const int a = kept[i] - 1, Tw = s.round_.rows;
+         if (rt.dflash2_on) {
+-            rt.dflash2.note_tokens(rt.win_out + s.r0_, kept[i], s.b_);
+-            df_segs[i] = {s.b_, s.r0_, kept[i], s.pos0_};
++            rt.dflash2.note_tokens(rt.win_out + s.round_.r0, kept[i], s.b_);
++            df_segs[i] = {s.b_, s.round_.r0, kept[i], s.round_.pos0};
+             if (s.dpolicy_.has_value()) {
+                 // Multi-slot windows share time across partners; calibrate only this slot's chance curve (DraftPolicy::observe_chances)
+                 // so partner rows and admission pauses never invert per-row cost slopes. Single-slot windows observe clean round ms.
+                 if (n == 1) {
+-                    if (Tw > 1 && s.own_) s.dpolicy_->observe_window(s.dp_, Tw, a, solo_round_ms);
++                    if (Tw > 1 && s.round_.own) s.dpolicy_->observe_window(s.round_.dp, Tw, a, solo_round_ms);
+                     else if (solo_round_ms > 0.0) s.dpolicy_->observe_cost(Tw, solo_round_ms);
+-                } else if (Tw > 1 && s.own_) {
+-                    s.dpolicy_->observe_chances(s.dp_, Tw, a);
++                } else if (Tw > 1 && s.round_.own) {
++                    s.dpolicy_->observe_chances(s.round_.dp, Tw, a);
+                 }
+             }
+         } else {
+-            if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
++            if (Tw > 1 && s.round_.own) s.cum_.observe(s.round_.dp, Tw - 1, a);
+         }
+         if (Tw > 1) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
+         rt.bt_slotwin += 1;
+@@ -179,7 +178,7 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
+         rt.bt_dr_acc += a;
+         if (rt.logit_hash)
+             for (int e = 0; e < kept[i]; ++e)
+-                basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
++                basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.round_.pos0 + e), (unsigned long long) rt.row_hash(s.round_.r0 + e));
+     }
+     std::string err;
+     const Clock::time_point c0 = Clock::now();
+@@ -215,17 +214,14 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+     QfnSlotSession* ss[MR] = {};
+     for (int i = 0; i < count; ++i) {
+         ss[i] = static_cast<QfnSlotSession*>(peers[i]);
+-        if (pos[i] != ss[i]->pos0_ + ss[i]->kept_) return {Status::Error, "qwen4exp: drafts after a window the slot did not keep"};
++        if (pos[i] != ss[i]->round_.next_pos()) return {Status::Error, "qwen4exp: drafts after a window the slot did not keep"};
+     }
+     const Clock::time_point d0 = Clock::now();
+     std::string err;
+     if (rt.dflash2_on) {
+         const int max_dr = std::min(rt.S_mtp - 1, rt.dflash2.max_drafts());
+         if (max_dr <= 0 || count > basalt::core::QfnDflash2::kMaxBatchSlots) {
+-            for (int i = 0; i < count; ++i) {
+-                ss[i]->n_dr_ = 0;
+-                ss[i]->want_capped_ = false;
+-            }
++            for (int i = 0; i < count; ++i) ss[i]->round_.reset_drafts();
+             if (!rt.commit_settle(err)) return {Status::Error, err};
+             return {};
+         }
+@@ -241,7 +237,7 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+         for (int i = 0; i < count; ++i) {
+             QfnSlotSession& s = *ss[i];
+             stores[i] = s.b_;
+-            anchors_df[i] = rt.win_out[s.r0_ + s.kept_ - 1];
++            anchors_df[i] = rt.win_out[s.round_.anchor_row()];
+             pos_df[i] = pos[i];
+             req_df[i] = (want != nullptr && want[i] > 0) ? std::min(max_dr, want[i]) : max_dr;
+             const auto& sp = rt.slot_sampling[(size_t) s.b_];
+@@ -254,11 +250,8 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+             return {Status::Error, err};
+         for (int i = 0; i < count; ++i) {
+             QfnSlotSession& s = *ss[i];
+-            const int nd = req_df[i];
+-            std::copy(out_ids + i * kOutStride, out_ids + i * kOutStride + nd, s.dr_);
+-            std::copy(out_probs + i * kOutStride, out_probs + i * kOutStride + nd, s.dp_);
+-            s.want_capped_ = (want != nullptr && want[i] > 0 && want[i] < max_dr);
+-            s.n_dr_ = nd;
++            const bool capped = (want != nullptr && want[i] > 0 && want[i] < max_dr);
++            s.round_.store_drafts(out_ids + i * kOutStride, out_probs + i * kOutStride, req_df[i], capped);
+             s.since_draft_ = 0;
+         }
+         const double d_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+@@ -286,30 +279,30 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+     } mtp_guard{rt};
+     for (int ci = 0; ci < count; ++ci) {
+         QfnSlotSession& s = *ss[ord[ci]];
+-        const float* rows = Rw + (size_t) s.r0_ * HCN;
+-        const int32_t* picks = rt.win_out + s.r0_;
++        const float* rows = Rw + (size_t) s.round_.r0 * HCN;
++        const int32_t* picks = rt.win_out + s.round_.r0;
+         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
+-        s.n_dr_ = 0;
+-        s.want_capped_ = false;
++        s.round_.reset_drafts();
+         if (ci < nfull) {
+             const int idx = ord[ci];
+             const float eff_th = slot_effective_cum_th(s.cum_.th(), s.acc_, count);
+             s.eff_th_ = eff_th;
+             rt.mtp.set_cum_th(eff_th);
+             int nd = 0;
+-            if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd)) {
++            if (!rt.mtp.draft_seq(s.b_, rows, s.round_.rows, picks, s.round_.pos0, s.round_.kept - 1, s.round_.dr, err,
++                                  s.round_.dp, &nd)) {
+                 return {Status::Error, err};
+             }
+             if (want != nullptr && want[idx] > 0 && nd > want[idx]) {
+                 nd = want[idx];
+-                s.want_capped_ = true;
++                s.round_.want_capped = true;
+             }
+-            s.n_dr_ = nd;
++            s.round_.n_dr = nd;
+             s.since_draft_ = 0;
+         } else {
+             s.eff_th_ = -1.0f;
+             ++s.since_draft_;
+-            if (!rt.mtp.defer_rows(s.b_, rows, picks, s.kept_, s.pos0_, err)) return {Status::Error, err};
++            if (!rt.mtp.defer_rows(s.b_, rows, picks, s.round_.kept, s.round_.pos0, err)) return {Status::Error, err};
+         }
+     }
+     if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
+@@ -320,9 +313,7 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+ 
+ // every draft the chain made (a lookup proposal is matched against the first)
+ Result QfnSlotSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+-    n = std::min(n_dr_, max_n);
+-    std::copy(dr_, dr_ + n, ids);
+-    std::copy(dp_, dp_ + n, conf);
++    round_.take_drafts(max_n, n, ids, conf);
+     return {};
+ }
+ 
+@@ -339,21 +330,21 @@ int QfnSlotSession::own_window(const float* chance, int n) const {
+ }
+ 
+ Result QfnSlotSession::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
+-    if (row0 < 0 || row0 + n > rows_) return {Status::Error, "qwen4exp: logprobs of rows outside the slot's window"};
+-    if (!rt_.ver.row_logprobs(r0_ + row0, n, picks, top, out)) return {Status::Error, "logprobs: the head logits read failed"};
++    if (row0 < 0 || row0 + n > round_.rows) return {Status::Error, "qwen4exp: logprobs of rows outside the slot's window"};
++    if (!rt_.ver.row_logprobs(round_.r0 + row0, n, picks, top, out)) return {Status::Error, "logprobs: the head logits read failed"};
+     return {};
+ }
+ 
+ Result QfnSlotSession::copy_logits(int row, float* out) {
+-    if (row < 0 || row >= rows_ || !rt_.ver.copy_logits(r0_ + row, out)) return {Status::Error, "qwen4exp: the logits read failed"};
++    if (row < 0 || row >= round_.rows || !rt_.ver.copy_logits(round_.r0 + row, out)) return {Status::Error, "qwen4exp: the logits read failed"};
+     return {};
+ }
+ 
+ Result QfnSlotSession::resample_row(int row, const float* bias, int32_t& token) {
+-    if (row < 0 || row >= rows_) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
++    if (row < 0 || row >= round_.rows) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
+     const std::vector<float> b(bias, bias + rt_.n_vocab);
+     std::string err;
+-    if (!rt_.ver.resample_row(r0_ + row, pos0_, b, token, err)) return {Status::Error, err};
++    if (!rt_.ver.resample_row(round_.r0 + row, round_.pos0, b, token, err)) return {Status::Error, err};
+     return {};
+ }
+ 
+diff --git a/tests/models/qwen4exp/kernels/gr_parity.cpp b/tests/models/qwen4exp/kernels/gr_parity.cpp
+index e289702..b5fa718 100644
+--- a/tests/models/qwen4exp/kernels/gr_parity.cpp
++++ b/tests/models/qwen4exp/kernels/gr_parity.cpp
+@@ -20,7 +20,6 @@
+ //      Asserted as a property, not as a value, because that is what the source comment claims.
+ #include "basalt/models/qwen4exp/kernels/gr.hpp"
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+-#include "basalt/models/qwen4exp/decode/layout.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -258,13 +257,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
+                            const uint16_t* d_inject, float eps) {
+     using namespace basalt::kernels;
+     constexpr int HC = 4, D = N * HC, T = kFusedGrMaxT;
+-    const basalt::core::ModelGeometry prev_geo = basalt::core::active_geometry();
+-    basalt::core::ModelGeometry test_geo = prev_geo;
+-    test_geo.n_embd = N;
+-    test_geo.hc = HC;
+-    test_geo.hc_lr = LR;
+-    basalt::core::set_active_geometry(test_geo);
+-    struct GeoGuard { basalt::core::ModelGeometry g; ~GeoGuard() { basalt::core::set_active_geometry(g); } } geo_guard{prev_geo};
++
+     std::mt19937 rng(0x6f8a);
+     std::normal_distribution<float> normal(0.0f, 0.3f);
+     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
+@@ -304,6 +297,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
+         a.rs = d_rs + (size_t) t * HC;
+         a.inject_out = d_inj_out + (size_t) t * HC;
+         a.mixed = d_mixed + (size_t) t * N;
++        a.n_embd = N;
++        a.hc_lr = LR;
+     }
+ 
+     struct Snapshot {
+diff --git a/tests/models/qwen4exp/kernels/hc_fused_parity.cpp b/tests/models/qwen4exp/kernels/hc_fused_parity.cpp
+index 25f9adb..4d6e44d 100644
+--- a/tests/models/qwen4exp/kernels/hc_fused_parity.cpp
++++ b/tests/models/qwen4exp/kernels/hc_fused_parity.cpp
+@@ -11,7 +11,6 @@
+ // --tol prints every case's differences against the plain kernels, not only the failing ones.
+ #include "basalt/core/diag.hpp"
+ #include "basalt/kernels/bf16_gemv.hpp"
+-#include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+ #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+ #include "basalt/kernels/iq_kernels.hpp"
+@@ -75,14 +74,7 @@ int main(int argc, char** argv) {
+         std::printf("hc_fused_parity: the fused read does not run on this device\n");
+         return 1;
+     }
+-    if (a3b) {
+-        auto geo = basalt::core::active_geometry();
+-        geo.n_embd = 2048;
+-        geo.hc = 4;
+-        geo.hc_lr = 256;
+-        basalt::core::set_active_geometry(geo);
+-    }
+-    K::fused_gr_check();
++    K::fused_gr_check(a3b ? 2048 : 2560);
+     const int N = a3b ? 2048 : 2560, HC = 4, D = N * HC, LR = a3b ? 256 : 320, NE = 512, KT = 10, TM = 8;
+     std::mt19937 rng(11);
+     std::normal_distribution<float> nd(0.f, 1.f);
+@@ -202,6 +194,7 @@ int main(int argc, char** argv) {
+                 a[t].w_norm = dwn; a[t].w_down = dwd; a[t].w_up = dwu; a[t].w_inject = inject ? dwi : nullptr;
+                 a[t].lo = x.lo + (size_t) t * LR; a[t].rs = x.rs + (size_t) t * HC;
+                 a[t].inject_out = x.io + (size_t) t * HC; a[t].mixed = x.mix + (size_t) t * N;
++                a[t].n_embd = N; a[t].hc_lr = LR;
+             }
+             K::fused_gr_read_multi(a, T, x.xn, s);
+             if (router) {
+diff --git a/tests/models/qwen4exp/serve/draft_round_state_test.cpp b/tests/models/qwen4exp/serve/draft_round_state_test.cpp
+new file mode 100644
+index 0000000..605d437
+--- /dev/null
++++ b/tests/models/qwen4exp/serve/draft_round_state_test.cpp
+@@ -0,0 +1,102 @@
++// tests/models/qwen4exp/serve/draft_round_state_test.cpp - host tests for explicit KvFormat resolution,
++// Dflash2WindowState transitions, and SlotDraftRound segment/draft invariants.
++#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
++#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
++#include "models/qwen4exp/serve/draft_round_state.hpp"
++
++#include <cstdio>
++#include <string>
++
++namespace {
++
++int failures = 0;
++
++void check(bool ok, const std::string& what) {
++    std::printf("state %-60s -> %s\n", what.c_str(), ok ? "ok" : "FAILED   <-- WRONG");
++    failures |= !ok;
++}
++
++}  // namespace
++
++int main() {
++    using namespace basalt::kernels;
++    using namespace basalt::models::qwen4exp::serve;
++
++    // 1. Explicit KvFormat vs legacy pointer fallback on QsaAttnPools and QsaSegSlot.
++    alignas(16) uint16_t dummy_u16[8] = {};
++    alignas(16) int8_t dummy_i8[16] = {};
++    alignas(16) uint8_t dummy_u8[16] = {};
++
++    QsaAttnPools p_exp;
++    p_exp.format = kKvNvfp4;
++    p_exp.k_q4 = dummy_u8;
++    p_exp.v_q4 = dummy_u8;
++    p_exp.k_q = dummy_i8;   // stale pointer from union/scratch reuse must NOT hijack explicit format
++    check(p_exp.resolved_format() == kKvNvfp4, "explicit KvFormat wins over non-null sibling pointers");
++
++    QsaAttnPools p_hyb;
++    p_hyb.k_q = dummy_i8;
++    p_hyb.k_scale = dummy_u16;
++    p_hyb.v_q4 = dummy_u8;
++    check(p_hyb.resolved_format() == kKvHybrid, "kKvAuto infers kKvHybrid for K8V4 pointer layout");
++
++    QsaAttnPools p_q4;
++    p_q4.k_q4 = dummy_u8;
++    p_q4.v_q4 = dummy_u8;
++    check(p_q4.resolved_format() == kKvQ4, "kKvAuto infers kKvQ4 when nvfp4 == false");
++    p_q4.nvfp4 = true;
++    check(p_q4.resolved_format() == kKvNvfp4, "kKvAuto infers kKvNvfp4 when nvfp4 == true");
++
++    QsaSegSlot seg;
++    seg.format = kKvInt8;
++    seg.k_q = dummy_i8;
++    seg.v_q = dummy_i8;
++    seg.k_scale = dummy_u16;
++    seg.v_scale = dummy_u16;
++    check(seg.kv_fmt() == kKvInt8 && seg.pools().format == kKvInt8, "QsaSegSlot propagates explicit KvFormat to pools()");
++
++    // 2. Dflash2WindowState lifecycle & dynamic listed-head cap.
++    Dflash2WindowState df;
++    df.reset_request(true, 7);
++    check(df.active_drafts(7) == 7 && !df.window_committed && df.last_keep == 1, "Dflash2WindowState reset_request");
++
++    df.begin_window();
++    df.note_early_launch(true, "");
++    check(df.early_in_flight && df.early_err.empty(), "early taps commit recorded");
++    check(df.note_phase2_keep(4) && df.window_committed && df.last_keep == 4, "phase2 marks early-committed window");
++    df.finish_draft_commit(true);
++    check(!df.early_in_flight && df.window_committed, "finish_draft_commit clears early_in_flight");
++
++    const float low_probs[7] = {0.5f, 0.4f, 0.20f, 0.1f, 0.05f, 0.02f, 0.01f};
++    df.snapshot_prev_probs(true, low_probs);
++    check(df.choose_draft_width(true, 7, /*windows=*/3, /*e0=*/0, /*from_sfx=*/false,
++                                /*full_ema=*/0.08, /*T=*/2, /*a=*/1) == 4,
++          "low-acceptance regime caps listed draft head from 7 to 4");
++    check(df.choose_draft_width(false, 7, 3, 0, false, 0.08, 2, 1) == 7,
++          "dyn_head_on=false keeps full 7-column head");
++
++    df.begin_window();
++    df.note_early_launch(false, "");
++    check(!df.early_in_flight && !df.early_err.empty(), "failed early commit populates default error");
++
++    // 3. SlotDraftRound segment & want_capped ownership transitions.
++    SlotDraftRound sr;
++    const int32_t ids_in[4] = {101, 102, 103, 104};
++    const float probs_in[4] = {0.9f, 0.8f, 0.7f, 0.6f};
++    sr.store_drafts(ids_in, probs_in, 4, /*capped=*/true);
++    sr.begin_segment(/*row0=*/8, /*n_tokens=*/5, /*pos=*/100, /*drawn_drafts=*/true);
++    check(!sr.own, "capped draft round suppresses DraftPolicy length-observation ownership");
++    check(!sr.record_kept(0) && !sr.record_kept(6) && sr.record_kept(3), "record_kept bounds check");
++    check(sr.next_pos() == 103 && sr.anchor_row() == 10 && sr.last_row() == 12, "segment row and position arithmetic");
++
++    sr.store_drafts(ids_in, probs_in, 4, /*capped=*/false);
++    sr.begin_segment(0, 5, 103, true);
++    check(sr.own, "uncapped draft round enables DraftPolicy observation");
++    int taken = 0;
++    int32_t out_ids[2] = {};
++    float out_p[2] = {};
++    sr.take_drafts(2, taken, out_ids, out_p);
++    check(taken == 2 && out_ids[0] == 101 && out_ids[1] == 102, "take_drafts respects max_n");
++
++    return failures;
++}
+-- 
+2.39.5
+

@@ -550,9 +550,9 @@ wait_http_ready() {
 # ------------------------------------------------------------------------------
 # Stage 0: 12-Config Validation, 51-Patch Plain-Text Audit & Offline Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 51 patches (0001..0051), and offline tests..."
+echo "[Stage 0] Validating 12 JSON presets (isolated prof/cache, temp=1.0, dual nvfp4+fp32, 1M kv-resident=131072), orthogonal patches, and offline tests..."
 
-run_gate "12-config serve.config + dual parallel=2 + 51-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "12-config serve.config + dual parallel=2 + 57-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, os, pathlib, subprocess, sys
 
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
@@ -569,6 +569,8 @@ cfgs = [p for p in sorted(glob.glob(str(root / "configs" / "*.json"))) if not p.
 assert len(cfgs) == 12, f"Expected 12 configs (256K / 512K / 1M / dual), found {len(cfgs)}"
 count_1m = 0
 count_dual = 0
+profs_by_fam = {}
+caches_by_fam = {}
 for p in cfgs:
     ap = build_parser()
     a, extra, file_eng, cli_eng = model_settings(ap, ["--config", p])[0]
@@ -577,12 +579,20 @@ for p in cfgs:
     assert getattr(a, "vision", None) == "off", f"{p}: vision must be off, got {getattr(a, 'vision', None)!r}"
     assert "--relaxed-drafting" not in file_eng and "--relaxed-drafting" not in extra, f"{p}: relaxed-drafting must remain unset/0.0"
     assert "--rope-scaling" not in file_eng and "--rope-scale" not in file_eng, f"{p}: native 1M RoPE <=1M must not enable YaRN/rope-scaling"
-    raw_m = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))["models"][0]
+    raw_doc = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+    raw_m = raw_doc["models"][0]
     assert raw_m.get("ple-io") == "direct", f"{p}: expected ple-io=direct"
     assert raw_m.get("ple-row-cache") == 4194304, f"{p}: expected ple-row-cache=4194304"
+    assert raw_m.get("temperature") == 1.0, f"{p}: expected Qwen4 Thinking Mode temperature=1.0, got {raw_m.get('temperature')!r}"
+    assert raw_m.get("expert-profile") == raw_m.get("expert-profile-save"), f"{p}: expert-profile / expert-profile-save mismatch"
+    stem_name = pathlib.Path(p).stem
+    fam = "iq4" if "-iq4-" in f"-{stem_name}-" else "q5" if "-q5-" in f"-{stem_name}-" else "gsq"
+    profs_by_fam.setdefault(fam, set()).add(raw_m.get("expert-profile"))
+    caches_by_fam.setdefault(fam, set()).add((raw_doc.get("engine") or {}).get("conversation-cache-dir"))
     if p.endswith("-dual.json"):
         count_dual += 1
         assert raw_m.get("parallel") == 2, f"{p}: expected parallel=2"
+        assert raw_m.get("kv") == "nvfp4" and raw_m.get("qsa-idx") == "fp32", f"{p}: expected dual kv=nvfp4 + qsa-idx=fp32"
         assert raw_m.get("drafter") in ("auto", "dflash2"), f"{p}: unexpected drafter={raw_m.get('drafter')!r}"
         assert int(raw_m.get("spec", 8)) == 8, f"{p}: expected spec=8"
     if p.endswith("-1m.json"):
@@ -592,10 +602,14 @@ for p in cfgs:
     print("OK:", pathlib.Path(p).name, "parallel=", raw_m.get("parallel", 1), "ctx=", raw_m.get("max-context"), "kv=", raw_m.get("kv"))
 assert count_dual == 3, f"Expected 3 *-dual.json presets, got {count_dual}"
 assert count_1m == 3, f"Expected 3 *-1m.json presets, got {count_1m}"
+all_profs = [next(iter(v)) for v in profs_by_fam.values()]
+all_caches = [next(iter(v)) for v in caches_by_fam.values()]
+assert len(set(all_profs)) == 3 and all(len(v) == 1 for v in profs_by_fam.values()), f"Profile collision across families: {profs_by_fam}"
+assert len(set(all_caches)) == 3 and all(len(v) == 1 for v in caches_by_fam.values()), f"Cache dir collision across families: {caches_by_fam}"
 
 patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
 tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
-assert len(patches) == 51, f"Expected 51 orthogonal topic patches (0001..0051) in patch/, found {len(patches)}"
+assert len(patches) >= 57, f"Expected >= 57 orthogonal topic patches (0001..0057+) in patch/, found {len(patches)}"
 if (basalt_dir / ".git").exists():
     rev = subprocess.run(
         ["git", "-C", str(basalt_dir), "rev-list", "--count", "620095845f868e4cb618fd3e092905a35fe31ecb..HEAD"],
@@ -859,10 +873,14 @@ PYRUN
     "$tdir/ple_io_test"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/shipped_profiles_test.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/shipped_profiles_test"
     "$tdir/shipped_profiles_test"
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/platform/env_test.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/platform_env_test"
+    "$tdir/platform_env_test"
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/serve/draft_round_state_test.cpp" -o "$tdir/draft_round_state_test"
+    "$tdir/draft_round_state_test"
   fi
 }
 
-run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/AVX-512 unit suite (9 binaries)" gate_host_cpp_unit_suite
+run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/AVX-512 unit suite (11 binaries)" gate_host_cpp_unit_suite
 
 if [[ "$STAGE0_ONLY" -eq 1 ]]; then
   synthesize_report "$WORK_DIR" "$OUT_MD" "$RUNNER"

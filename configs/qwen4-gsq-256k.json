@@ -12,7 +12,7 @@
       "vision": "off",
       "drafter": "auto",
       "spec": 8,
-      "temperature": 0.6,
+      "temperature": 1.0,
       "top-p": 0.95,
       "top-k": 20,
       "answer-room": "auto",
@@ -23,7 +23,7 @@
       "prefill-cpu-share": 0.5,
       "fit-max-tokens": true,
       "idle-sleep": 1800,
-      "expert-profile": "/mnt/storage/doot/models/basalt/qwen4exp-41x256.prof",
+      "expert-profile": "/mnt/storage/doot/models/basalt/qwen4exp-gsq-iq3xxs.prof",
       "expert-profile-save": "/mnt/storage/doot/models/basalt/qwen4exp-gsq-iq3xxs.prof",
       "expert-profile-save-every": 10
     }

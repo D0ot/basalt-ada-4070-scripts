@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${BASALT_PRECISION_MODE:-fp32-exact}" == "fast-mma" ]]; then
+  export BASALT_BF16_MMA="${BASALT_BF16_MMA:-1}"
+  export BASALT_QSA_DEC_TC="${BASALT_QSA_DEC_TC:-1}"
+else
+  export BASALT_BF16_MMA="${BASALT_BF16_MMA:-0}"
+  export BASALT_QSA_DEC_TC="${BASALT_QSA_DEC_TC:-0}"
+fi
+
 WORKSPACE="${WORKSPACE:-/home/doot/repo/basalt-ada}"
 CFG_DIR="${CFG_DIR:-$WORKSPACE/configs}"
 BASALT_DIR="${BASALT_DIR:-$WORKSPACE/Basalt-Ada}"
@@ -239,6 +247,28 @@ PYEOF
   CFG="$TMP_CFG"
 fi
 
+AUTH_ARGS=()
+HAS_CLI_AUTH=0
+for arg in "$@"; do
+  case "$arg" in
+    --api-key|--api-key=*|--api-key-file|--api-key-file=*|--allow-unauthenticated)
+      HAS_CLI_AUTH=1 ;;
+  esac
+done
+if [[ "$HAS_CLI_AUTH" -eq 0 ]]; then
+  if [[ -n "${BASALT_API_KEY_FILE:-}" ]]; then
+    AUTH_ARGS+=(--api-key-file "$BASALT_API_KEY_FILE")
+  elif [[ -n "${BASALT_API_KEY:-}" ]]; then
+    AUTH_ARGS+=(--api-key "$BASALT_API_KEY")
+  elif [[ "${BASALT_ALLOW_UNAUTHENTICATED:-0}" == "1" ]]; then
+    AUTH_ARGS+=(--allow-unauthenticated)
+  elif [[ "$HOST" != "127.0.0.1" && "$HOST" != "localhost" && "$HOST" != "::1" ]]; then
+    echo "[basalt-serve] ERROR: Refusing to bind non-loopback HOST=$HOST without authentication." >&2
+    echo "[basalt-serve] Pass --api-key KEY (or BASALT_API_KEY / BASALT_API_KEY_FILE), set HOST=127.0.0.1, or set BASALT_ALLOW_UNAUTHENTICATED=1." >&2
+    exit 2
+  fi
+fi
+
 # Container defaults come BEFORE "$@", so any explicit CLI flags from the caller win.
 CMD=(
   "$BIN" serve
@@ -250,6 +280,7 @@ CMD=(
   --conversation-cache-dir "$CONV_CACHE_DIR"
   --expert-profile-save "$PROFILE_SAVE"
   "${MODE_OVERRIDES[@]}"
+  "${AUTH_ARGS[@]}"
   "$@"
 )
 

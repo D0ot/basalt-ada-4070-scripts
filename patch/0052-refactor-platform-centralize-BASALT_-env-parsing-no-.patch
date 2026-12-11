@@ -1,0 +1,1750 @@
+From bff3d765469cb42124e5f7a8f20a69cfd0f5e9a4 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 16:56:23 +0000
+Subject: [PATCH 52/57] refactor(platform): centralize BASALT_* env parsing,
+ --no-ple-model CLI, and build output dir
+
+- Add cross-platform basalt::platform::env and serve.engine.env typed environment
+  readers with uniform boolean/integer/float/choice parsing and startup active-override
+  reporting, migrating all 30 scattered std::getenv("BASALT_*") engine call sites and
+  fixing inconsistent e[0] != '0' vs atoi("true") boolean handling.
+- Add --no-ple-model CLI flag to qwen4exp and canonicalize startup flag reporting in
+  serve/config.py so CLI invocations can override a config file's --ple-model cleanly
+  without rewriting temporary JSON files.
+- Make basalt_ship_to_bin output configurable via -DBASALT_RUNTIME_OUTPUT_DIR and add
+  an umbrella qwen4exp_test_suite CMake target for isolated test builds.
+- Clean up pre-existing platform-boundary, model-layering, and cu-include guard items.
+---
+ CMakeLists.txt                                |  36 ++-
+ cmake/platform.cmake                          |   7 +-
+ include/basalt/kernels/gdn_prompt.hpp         |   2 +-
+ .../basalt/models/qwen4exp/kernels/kv_q4.hpp  |   8 +-
+ include/basalt/platform/env.hpp               |  84 +++++
+ include/basalt/platform/system.hpp            |   7 +
+ serve/config.py                               |   6 +-
+ serve/engine/env.py                           | 127 ++++++++
+ serve/engine/vision.py                        |   3 +-
+ serve/tests/test_env.py                       |  67 ++++
+ src/kernels/cuda/iq_kernels.cu                |  11 +-
+ src/kernels/cuda/native_bf16.cu               |   9 +-
+ src/models/inkling2/kernels/ops.cu            |   6 +-
+ src/models/inkling2/kernels/zha.cu            |  11 +-
+ src/models/inkling2/model.cpp                 |  32 +-
+ src/models/inkling2/prompt.cpp                |   6 +-
+ src/models/inkling2/session.cpp               |   6 +-
+ src/models/qwen35moe/model.cpp                |   4 +-
+ src/models/qwen4exp/cli/options.cpp           |   6 +-
+ src/models/qwen4exp/decode/dflash2.cpp        |  39 +--
+ src/models/qwen4exp/decode/layer.cpp          |   5 +-
+ .../qwen4exp/decode/verify/batch_sessions.cpp |   4 +-
+ src/models/qwen4exp/decode/verify/common.hpp  |  11 +-
+ src/models/qwen4exp/decode/verify/record.hpp  |   3 +-
+ .../qwen4exp/decode/verify/record_gdn.cpp     |   3 +-
+ src/models/qwen4exp/flags.cpp                 |   1 +
+ src/models/qwen4exp/kernels/dense_tc.cu       |  22 +-
+ src/models/qwen4exp/kernels/hc_fused.cu       |   3 +-
+ src/models/qwen4exp/kernels/qsa_dec_attn.cu   |   9 +-
+ src/models/qwen4exp/kernels/shared_expert.cu  |  10 +-
+ src/models/qwen4exp/prefill/qsa.cpp           |   7 +-
+ src/models/qwen4exp/prefill/stream.cpp        |   7 +-
+ src/models/qwen4exp/serve/qfn_decode.cpp      |   6 +-
+ src/models/qwen4exp/serve/slot_session.cpp    |  14 +-
+ src/models/qwen4exp/serve/verify.cpp          |   7 +-
+ src/platform/env.cpp                          | 288 ++++++++++++++++++
+ src/program/cli/help.cpp                      |   1 +
+ src/program/cli/startup.cpp                   |   2 +
+ tests/platform/env_test.cpp                   | 117 +++++++
+ tools/cu_includes.allow                       |   1 +
+ 40 files changed, 821 insertions(+), 177 deletions(-)
+ create mode 100644 include/basalt/platform/env.hpp
+ create mode 100644 serve/engine/env.py
+ create mode 100644 serve/tests/test_env.py
+ create mode 100644 src/platform/env.cpp
+ create mode 100644 tests/platform/env_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6e5bf99..4a984e4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1668,7 +1668,7 @@ endif()
+ 
+ # the platform seams below the engine: thread placement and topology, the compiler helpers, large host regions, the
+ # piped child, the system questions, the dynamic loader and the file writes and directory calls (CPU only, both platforms).
+-foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test)
++foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test env_test)
+   add_executable(platform_${_t} tests/platform/${_t}.cpp)
+   target_link_libraries(platform_${_t} PRIVATE platform Threads::Threads)
+   target_include_directories(platform_${_t} PRIVATE include)
+@@ -1705,7 +1705,7 @@ basalt_embed_manifest(tier_policy_test)
+ basalt_cpu_test(NAME tier_policy_test COMMAND tier_policy_test)
+ add_executable(nvfp4_idx_fp8_host_test tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp)
+ target_include_directories(nvfp4_idx_fp8_host_test PRIVATE include)
+-target_link_libraries(nvfp4_idx_fp8_host_test PRIVATE warnings)
++target_link_libraries(nvfp4_idx_fp8_host_test PRIVATE platform warnings)
+ basalt_embed_manifest(nvfp4_idx_fp8_host_test)
+ basalt_cpu_test(NAME nvfp4_idx_fp8_host_test COMMAND nvfp4_idx_fp8_host_test)
+ add_executable(file_reads_test tests/core/file_reads_test.cpp src/core/file_reads.cpp)
+@@ -2406,3 +2406,35 @@ if(BUILD_TESTING)
+     basalt_cpu_test(NAME direct_file_async_test COMMAND direct_file_async_test)
+   endif()
+ endif()
++
++if(BUILD_TESTING AND BASALT_MODEL_QWEN4EXP)
++  add_custom_target(qwen4exp_test_suite DEPENDS
++    platform_env_test
++    qwen4exp_tier_rank_test
++    qwen4exp_kv_batch_test
++    qwen4exp_ple_io_test
++    qwen4exp_pin_plan_test
++    dual_dflash2_plan_test
++    v20_fix1_host_test
++    nvfp4_idx_fp8_host_test
++    qsa_scores_parity
++    qsa_topk_parity
++    qsa_topk_active_parity
++    qsa_prompt_attn_parity
++    qsa_dec_attn_parity
++    qsa_dec_fused_parity
++    qsa_seg_parity
++    kv_q4_parity
++    kv_q8_parity
++    kv_hybrid_parity
++    kv_stream_parity
++    dense_tc_parity
++    dec_moe_parity
++    hc_fused_parity
++    hc8_parity
++    gr_parity
++    gdn_parity
++    mid_chain_parity
++    shared_expert_parity
++    bf16_gemv_parity)
++endif()
+diff --git a/cmake/platform.cmake b/cmake/platform.cmake
+index f7862bc..4ef464d 100644
+--- a/cmake/platform.cmake
++++ b/cmake/platform.cmake
+@@ -30,7 +30,8 @@ add_library(platform STATIC
+   ${BASALT_CMAKE_ROOT}/src/platform/file.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory.cpp
+   ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
+   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
+-  ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp)
++  ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
++  ${BASALT_CMAKE_ROOT}/src/platform/env.cpp)
+ target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
+ # dlopen (DynLib) lives in libdl before glibc 2.34
+ target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
+@@ -48,6 +49,8 @@ target_link_libraries(model_file PUBLIC platform warnings)
+ # The executables a release ships go to <source>/bin for every generator. A plain RUNTIME_OUTPUT_DIRECTORY gets a
+ # per-configuration subdirectory (bin/Release) from the multi-config generators (Visual Studio, Ninja Multi-Config),
+ # and the engine finds data/ and its sibling programs relative to bin/; the generator expression stops that.
++set(BASALT_RUNTIME_OUTPUT_DIR "${BASALT_CMAKE_ROOT}/bin" CACHE PATH
++    "Output directory for shipped runtime executables (basalt, basalt-bench, basalt-probe, basalt-vision)")
+ function(basalt_ship_to_bin target)
+-  set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_CMAKE_ROOT}/bin>")
++  set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_RUNTIME_OUTPUT_DIR}>")
+ endfunction()
+diff --git a/include/basalt/kernels/gdn_prompt.hpp b/include/basalt/kernels/gdn_prompt.hpp
+index 8c0d49b..243137e 100644
+--- a/include/basalt/kernels/gdn_prompt.hpp
++++ b/include/basalt/kernels/gdn_prompt.hpp
+@@ -13,7 +13,7 @@ namespace basalt::kernels {
+ 
+ /// Whether these kernels take a model's GDN geometry.
+ bool gdn_prompt_supported(int state, int k_heads, int v_heads, int conv_taps);
+-/// Active GDN value head count (48 for Flash-Next, 32 for Qwen4-35B; default 48).
++/// Active GDN value head count (32 or 48; default 48).
+ void gdn_prompt_set_v_heads(int v_heads);
+ int gdn_prompt_v_heads();
+ /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, h_v + h])  (ab: [T, 2 * h_v])
+diff --git a/include/basalt/models/qwen4exp/kernels/kv_q4.hpp b/include/basalt/models/qwen4exp/kernels/kv_q4.hpp
+index cf2b71e..ebe0979 100644
+--- a/include/basalt/models/qwen4exp/kernels/kv_q4.hpp
++++ b/include/basalt/models/qwen4exp/kernels/kv_q4.hpp
+@@ -20,6 +20,7 @@
+ #include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+ #endif
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::kernels {
+ 
+@@ -92,12 +93,7 @@ inline float host_e2m1_to_f32(uint8_t c) {
+ /// Lifts unnormed small `|V| in [0.0059, 0.09375)` out of E4M3 subnormals into full 3-bit mantissa precision while
+ /// keeping `|V| <= 168.0` unclipped, and decodes in 0 extra instructions via FP16 multiplier `0x6400` (2^10) vs K's `0x7400` (2^14).
+ inline bool kv_nvfp4_v_bias_enabled() {
+-    static const bool on = [] {
+-        if (const char* e = std::getenv("BASALT_NVFP4_VBIAS")) {
+-            if (*e != '\0') return std::atoi(e) != 0;
+-        }
+-        return true;
+-    }();
++    static const bool on = basalt::platform::env::get_bool("BASALT_NVFP4_VBIAS", true);
+     return on;
+ }
+ inline constexpr uint16_t kNvfp4DecodeMulK = 0x7400u;       // 16384.0 in IEEE FP16 (unbiased 1x)
+diff --git a/include/basalt/platform/env.hpp b/include/basalt/platform/env.hpp
+new file mode 100644
+index 0000000..84f5e39
+--- /dev/null
++++ b/include/basalt/platform/env.hpp
+@@ -0,0 +1,84 @@
++// include/basalt/platform/env.hpp - typed BASALT_* runtime environment queries and startup override reporting.
++//
++// Centralizes cross-platform environment lookup (_dupenv_s on Windows, getenv on POSIX) and typed boolean / integer /
++// float / choice parsing so every BASALT_* runtime knob agrees on empty strings, case-insensitive boolean tokens
++// ("1"/"true"/"on"/"yes" vs "0"/"false"/"off"/"no"), and range clamping.
++#pragma once
++
++#include <cmath>
++#include <cstdint>
++#include <initializer_list>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace basalt::platform::env {
++
++/// Reads `name` from the process environment. Returns `std::nullopt` when unset or empty (after ASCII whitespace trim).
++std::optional<std::string> get_raw(const char* name);
++
++/// Case-insensitive boolean parser supporting:
++///   true  <- "1", "true", "on", "yes", or any non-zero base-10 integer string
++///   false <- "0", "false", "off", "no"
++/// Returns `std::nullopt` on empty or unrecognized strings.
++std::optional<bool> parse_bool_opt(std::string_view v) noexcept;
++
++/// Parses `v` as a boolean, returning `default_val` when `v` is empty or unrecognized.
++inline bool parse_bool_str(std::string_view v, bool default_val) noexcept {
++    if (const auto b = parse_bool_opt(v)) return *b;
++    return default_val;
++}
++
++/// Reads `name` as a boolean, returning `default_val` when unset, empty, or malformed.
++bool get_bool(const char* name, bool default_val) noexcept;
++
++/// Reads `name` as an optional tri-state boolean override (`std::nullopt` when unset, empty, `"auto"`, or malformed).
++std::optional<bool> get_tri_bool(const char* name) noexcept;
++
++/// Parses a base-10 signed 64-bit integer from `v`, rejecting trailing junk.
++std::optional<int64_t> parse_int_opt(std::string_view v) noexcept;
++
++/// Reads `name` as an integer clamped to `[min_val, max_val]`, returning `default_val` when unset, empty, or malformed.
++int64_t get_int(const char* name, int64_t default_val, int64_t min_val = INT64_MIN,
++                int64_t max_val = INT64_MAX) noexcept;
++
++/// Parses a finite floating-point number from `v`, rejecting trailing junk and NaN/Inf.
++std::optional<double> parse_float_opt(std::string_view v) noexcept;
++
++/// Reads `name` as a finite double clamped to `[min_val, max_val]`, returning `default_val` when unset or malformed.
++double get_float(const char* name, double default_val, double min_val = -INFINITY,
++                 double max_val = INFINITY) noexcept;
++
++/// Reads `name` against a case-insensitive allowlist, returning canonical `allowed` spelling or `default_val`.
++std::string get_choice(const char* name, std::initializer_list<std::string_view> allowed,
++                       std::string_view default_val);
++
++enum class KnobKind {
++    Bool,
++    TriBool,
++    Int,
++    Float,
++    Mode,
++};
++
++struct KnobSpec {
++    const char* name;
++    KnobKind kind;
++    const char* default_repr;
++    const char* summary;
++};
++
++/// Catalog of supported engine runtime `BASALT_*` environment knobs.
++const std::vector<KnobSpec>& known_knobs();
++
++/// Returns `(name, raw_value)` for every non-empty `BASALT_*` runtime knob currently active in the environment,
++/// sorted by variable name. Test-only fixture variables (`BASALT_*_PACK`, `BASALT_GRAMMAR_*`) are excluded.
++std::vector<std::pair<std::string, std::string>> active_overrides();
++
++/// Emits a single `basalt::log::info(tag, ...)` line summarizing active `BASALT_*` overrides (no-op when none are set)
++/// and warns on unrecognized `BASALT_*` environment names or malformed values.
++void log_active_overrides(const char* tag = "basalt env");
++
++}  // namespace basalt::platform::env
+diff --git a/include/basalt/platform/system.hpp b/include/basalt/platform/system.hpp
+index a4aabe5..0a34d79 100644
+--- a/include/basalt/platform/system.hpp
++++ b/include/basalt/platform/system.hpp
+@@ -37,6 +37,13 @@ bool keep_full_speed();
+ /// the end succeeds and the work using it stalls, instead of failing the allocation.
+ bool gpu_memory_pages();
+ 
++/// Whether per-layer asynchronous device-to-host readbacks stall batched command submission (true on Windows WDDM).
++#if defined(_WIN32)
++inline constexpr bool kAsyncReadbacksStall = true;
++#else
++inline constexpr bool kAsyncReadbacksStall = false;
++#endif
++
+ /// Puts the three standard streams in binary mode where the C runtime defaults them to text, which would turn each
+ /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
+ /// streams are pipes carrying bytes; a console wants its text mode. Nothing to do where text and binary are the same.
+diff --git a/serve/config.py b/serve/config.py
+index 2f124f4..9b61a41 100644
+--- a/serve/config.py
++++ b/serve/config.py
+@@ -359,10 +359,12 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
+     twice shown once with the value that wins. `grammar` is (on, origin), None when left at its default. The
+     conversation folder shows only with --debug."""
+     groups = engine_groups(file_words) + engine_groups(cli_words)
+-    last = {g[0]: i for i, g in enumerate(groups)}
++    def _canon_flag(f: str) -> str:
++        return "--ple-model" if f == "--no-ple-model" else f
++    last = {_canon_flag(g[0]): i for i, g in enumerate(groups)}
+     items = []
+     for i, g in enumerate(groups):
+-        if last[g[0]] != i or (g[0] == "--conversation-cache-dir" and not debug):
++        if last[_canon_flag(g[0])] != i or (g[0] == "--conversation-cache-dir" and not debug):
+             continue
+         items.append(engine_item(g))
+     if grammar is not None:
+diff --git a/serve/engine/env.py b/serve/engine/env.py
+new file mode 100644
+index 0000000..6d44523
+--- /dev/null
++++ b/serve/engine/env.py
+@@ -0,0 +1,127 @@
++"""Typed BASALT_* runtime environment helpers shared across the Python server."""
++from __future__ import annotations
++
++import math
++import os
++from collections.abc import Mapping
++
++_TRUE_TOKENS = frozenset({"1", "true", "on", "yes"})
++_FALSE_TOKENS = frozenset({"0", "false", "off", "no"})
++_TEST_SUFFIXES = ("_PACK",)
++_TEST_PREFIXES = ("BASALT_GRAMMAR_",)
++
++KNOWN_ENGINE_ENV_KNOBS: dict[str, tuple[str, str]] = {
++    "BASALT_ADA_FP4_PREFILL": ("1", "enable sm_89 4-bit expert prefill kernels"),
++    "BASALT_ADA_READAHEAD": ("0", "enable L2 streaming read-ahead below sm_90"),
++    "BASALT_ASYNC_LOAN_RETURN": ("1", "return borrowed prompt-workspace slots asynchronously"),
++    "BASALT_BF16_MMA": ("0", "use BF16 Tensor Core MMA on multi-column BF16 projections"),
++    "BASALT_DF2_DYN_HEAD": ("1", "adaptively score 4 vs 7 listed draft-head columns"),
++    "BASALT_DFLASH2_GRAPH": ("1", "capture block-drafter step as a CUDA graph"),
++    "BASALT_DFLASH2_HEAD": ("listed", "block-drafter LM head mode (listed|whole)"),
++    "BASALT_DFLASH2_SHIFT": ("1", "block-drafter position shift"),
++    "BASALT_DTC_MASK": ("arch", "bitmask of decode stages routed to dense_tc"),
++    "BASALT_DTC_TILE": ("arch", "dense_tc shared-memory tile cap (0|1|auto)"),
++    "BASALT_DTC_TYPES": ("511", "bitmask of quantization formats routed to dense_tc"),
++    "BASALT_DUAL_MTP_TH": ("auto", "multi-slot adaptive MTP cutoff (auto|off|<float>)"),
++    "BASALT_GDN_PAIR": ("auto", "pair GDN qkv + gate projections in dense_tc_pair"),
++    "BASALT_HC8_ATTN_Q8": ("1", "fuse inline Q8_1 quantization into Half-0 hc8_up"),
++    "BASALT_HC8_FFN_Q8": ("1", "fuse inline Q8_1 quantization into Half-1 hc8_up"),
++    "BASALT_HC_FFN": ("auto", "fuse Half-1 hyper-connection read in verify graph"),
++    "BASALT_HC_FUSED": ("auto", "enable fused hyper-connection read kernel"),
++    "BASALT_MMAP_PREFETCH": ("1", "prefetch memory-mapped spilled expert ranges"),
++    "BASALT_NVFP4_ROT": ("0", "apply Walsh-Hadamard rotation to NVFP4 KV cells"),
++    "BASALT_NVFP4_VBIAS": ("1", "apply 16x E4M3 scale bias on NVFP4 V micro-blocks"),
++    "BASALT_QSA_DEC_TC": ("0", "use BF16 Tensor Core MMA in sparse decode attention"),
++    "BASALT_QSA_IDX_FP8": ("0", "default --qsa-idx auto to FP8 E4M3 pooled keys"),
++    "BASALT_QSA_PREFILL_FP32": ("auto", "3xTF32 block threshold for FP32 sparse indexer"),
++    "BASALT_SH_DEFER_GATE": ("1", "defer shared-expert gate multiply after down projection"),
++    "BASALT_SH_DTC": ("auto", "route shared expert through dense_tc vs MMVQ"),
++    "BASALT_SUB8_GY": ("auto", "sub-8-token IQ expert grid.y split cap (auto|<int>)"),
++    "BASALT_VISION_CPU": ("0", "run in-engine vision tower lazily on CPU"),
++    "BASALT_WARM_ALL_BATCH_GRAPHS": ("1", "eagerly capture all 1..max_t batch verify graphs"),
++    "BASALT_ZHA_GRAPHS": ("1", "capture ZHA decode attention CUDA graphs"),
++    "BASALT_ZHA_PREFILL_CACHE": ("1", "cache ZHA prefill intermediate blocks"),
++    "BASALT_ZHA_PREFILL_OVERLAP": ("1", "overlap ZHA prefill group scoring"),
++}
++
++
++def parse_bool_opt(raw: str | None) -> bool | None:
++    """Matches C++ basalt::platform::env::parse_bool_opt."""
++    if raw is None:
++        return None
++    s = raw.strip().lower()
++    if not s:
++        return None
++    if s in _TRUE_TOKENS:
++        return True
++    if s in _FALSE_TOKENS:
++        return False
++    try:
++        return int(s, 10) != 0
++    except ValueError:
++        return None
++
++
++def get_bool(name: str, default: bool = False, environ: Mapping[str, str] | None = None) -> bool:
++    env = os.environ if environ is None else environ
++    parsed = parse_bool_opt(env.get(name))
++    return default if parsed is None else parsed
++
++
++def get_int(name: str, default: int, min_val: int | None = None, max_val: int | None = None,
++            environ: Mapping[str, str] | None = None) -> int:
++    env = os.environ if environ is None else environ
++    raw = env.get(name)
++    if raw is None or not raw.strip():
++        return default
++    try:
++        val = int(raw.strip(), 10)
++    except ValueError:
++        return default
++    if min_val is not None and val < min_val:
++        val = min_val
++    if max_val is not None and val > max_val:
++        val = max_val
++    return val
++
++
++def get_float(name: str, default: float, min_val: float | None = None, max_val: float | None = None,
++              environ: Mapping[str, str] | None = None) -> float:
++    env = os.environ if environ is None else environ
++    raw = env.get(name)
++    if raw is None or not raw.strip():
++        return default
++    try:
++        val = float(raw.strip())
++    except ValueError:
++        return default
++    if not math.isfinite(val):
++        return default
++    if min_val is not None and val < min_val:
++        val = min_val
++    if max_val is not None and val > max_val:
++        val = max_val
++    return val
++
++
++def set_vision_cpu(env: dict[str, str], enabled: bool = True) -> None:
++    if enabled:
++        env["BASALT_VISION_CPU"] = "1"
++    else:
++        env.pop("BASALT_VISION_CPU", None)
++
++
++def active_overrides(environ: Mapping[str, str] | None = None) -> list[tuple[str, str]]:
++    """Sorted `(name, trimmed_value)` pairs for active runtime `BASALT_*` overrides."""
++    env = os.environ if environ is None else environ
++    items: list[tuple[str, str]] = []
++    for k, v in env.items():
++        if not k.startswith("BASALT_") or k == "BASALT_VERSION":
++            continue
++        if k.endswith(_TEST_SUFFIXES) or k.startswith(_TEST_PREFIXES):
++            continue
++        trimmed = v.strip()
++        if trimmed:
++            items.append((k, trimmed))
++    items.sort()
++    return items
+diff --git a/serve/engine/vision.py b/serve/engine/vision.py
+index 32a0df3..6c90ae5 100644
+--- a/serve/engine/vision.py
++++ b/serve/engine/vision.py
+@@ -647,7 +647,8 @@ def child_env(cfg: dict) -> dict:
+         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
+         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+     if (cfg.get("vision") or {}).get("in_engine") and cfg["vision"].get("mode") == "cpu":
+-        env["BASALT_VISION_CPU"] = "1"
++        from serve.engine.env import set_vision_cpu
++        set_vision_cpu(env, True)
+     return env
+ 
+ 
+diff --git a/serve/tests/test_env.py b/serve/tests/test_env.py
+new file mode 100644
+index 0000000..ecf30bc
+--- /dev/null
++++ b/serve/tests/test_env.py
+@@ -0,0 +1,67 @@
++"""Unit tests for serve.engine.env and --no-ple-model CLI override behavior."""
++from __future__ import annotations
++
++import unittest
++
++from serve.config import build_parser, parse_settings, start_items
++from serve.engine.env import (
++    KNOWN_ENGINE_ENV_KNOBS,
++    active_overrides,
++    get_bool,
++    get_float,
++    get_int,
++    parse_bool_opt,
++    set_vision_cpu,
++)
++
++
++class EnvHelpersTest(unittest.TestCase):
++    def test_bool_tokens_match_cpp_contract(self):
++        for token in ("1", "true", "TRUE", "on", "ON", "yes", "YES", " 1 ", "2"):
++            self.assertIs(parse_bool_opt(token), True, token)
++        for token in ("0", "false", "FALSE", "off", "OFF", "no", "NO", " 0 "):
++            self.assertIs(parse_bool_opt(token), False, token)
++        for bad in (None, "", "   ", "auto", "invalid"):
++            self.assertIsNone(parse_bool_opt(bad), bad)
++
++    def test_typed_getters_and_clamping(self):
++        environ = {
++            "BASALT_BF16_MMA": "on",
++            "BASALT_HC_FUSED": "false",
++            "BASALT_DTC_MASK": "120",
++            "BASALT_DUAL_MTP_TH": "0.35",
++            "BASALT_BAD_NUM": "nan",
++        }
++        self.assertTrue(get_bool("BASALT_BF16_MMA", False, environ))
++        self.assertFalse(get_bool("BASALT_HC_FUSED", True, environ))
++        self.assertTrue(get_bool("BASALT_MISSING", True, environ))
++        self.assertEqual(get_int("BASALT_DTC_MASK", 29, 0, 63, environ), 63)
++        self.assertAlmostEqual(get_float("BASALT_DUAL_MTP_TH", -1.0, 0.0, 0.99, environ), 0.35)
++        self.assertEqual(get_float("BASALT_BAD_NUM", -1.0, 0.0, 0.99, environ), -1.0)
++
++    def test_vision_cpu_and_active_overrides(self):
++        env = {"BASALT_QSA_DEC_TC": " 1 ", "BASALT_GRAMMAR_BENCH": "1", "BASALT_QWEN35_PACK": "/tmp/a"}
++        set_vision_cpu(env, True)
++        self.assertEqual(
++            active_overrides(env),
++            [("BASALT_QSA_DEC_TC", "1"), ("BASALT_VISION_CPU", "1")],
++        )
++        set_vision_cpu(env, False)
++        self.assertNotIn("BASALT_VISION_CPU", env)
++        self.assertGreaterEqual(len(KNOWN_ENGINE_ENV_KNOBS), 30)
++
++    def test_no_ple_model_cli_override_supersedes_config_ple_model(self):
++        ap = build_parser()
++        _, _, file_words, cli_words = parse_settings(
++            ap,
++            ["--no-ple-model"],
++            words=["--ple-model", "/models/qwen4-ple.gguf", "--kv", "nvfp4"],
++        )
++        self.assertEqual(cli_words, ["--no-ple-model"])
++        items = start_items(file_words, cli_words)
++        self.assertIn("no-ple-model", items)
++        self.assertFalse(any(x.startswith("ple-model=") for x in items), items)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index d032e6c..f84cce2 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -3414,12 +3414,10 @@ bool down_sub8(const NativeExpertLayout& L) {
+ 
+ inline unsigned sub8_max_gy512(unsigned gx, unsigned req_gy) noexcept {
+     static const int cfg = []() -> int {
+-        if (const char* e = std::getenv("BASALT_SUB8_GY"); e != nullptr && *e != '\0') {
+-            if (std::strcmp(e, "auto") == 0) return -1;
+-            const int x = std::atoi(e);
+-            return x > 0 ? x : 0;
+-        }
+-        return -1;
++        const auto raw = basalt::platform::env::get_raw("BASALT_SUB8_GY");
++        if (!raw || *raw == "auto" || *raw == "AUTO") return -1;
++        const int x = (int) basalt::platform::env::get_int("BASALT_SUB8_GY", -1);
++        return x > 0 ? x : (x == -1 ? -1 : 0);
+     }();
+     if (cfg >= 0) return (unsigned) cfg;
+     (void) req_gy;
+@@ -3469,6 +3467,7 @@ template<int TD>
+ }  // namespace
+ 
+ #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
++#include "basalt/platform/env.hpp"
+ #if BASALT_CUDA_CC >= 90
+ #include "nvfp4_grouped_mma.cuh"
+ 
+diff --git a/src/kernels/cuda/native_bf16.cu b/src/kernels/cuda/native_bf16.cu
+index 8402da5..7693910 100644
+--- a/src/kernels/cuda/native_bf16.cu
++++ b/src/kernels/cuda/native_bf16.cu
+@@ -8,6 +8,7 @@
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::kernels {
+ namespace {
+@@ -286,12 +287,8 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
+ }
+ 
+ bool bf16_mma_enabled() {
+-    static const bool on = [] {
+-        if (const char* e = std::getenv("BASALT_BF16_MMA")) {
+-            if (*e != '\0') return std::atoi(e) != 0;
+-        }
+-        return false;   // opt-in via BASALT_BF16_MMA=1 to preserve bitwise IEEE FP32 MMVF contract by default
+-    }();
++    // opt-in via BASALT_BF16_MMA=1 to preserve bitwise IEEE FP32 MMVF contract by default
++    static const bool on = basalt::platform::env::get_bool("BASALT_BF16_MMA", false);
+     return on;
+ }
+ 
+diff --git a/src/models/inkling2/kernels/ops.cu b/src/models/inkling2/kernels/ops.cu
+index 1df957e..9c93c87 100644
+--- a/src/models/inkling2/kernels/ops.cu
++++ b/src/models/inkling2/kernels/ops.cu
+@@ -15,6 +15,7 @@
+ #include <cmath>
+ #include <cstdlib>
+ #include <stdexcept>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::models::inkling2 {
+ namespace {
+@@ -771,10 +772,7 @@ bool expert_read_ahead_enabled() {
+     return true;
+ #else
+     // On < sm_90 (no cp.async.bulk.prefetch.L2.global), L2 streaming read-ahead contends with active MMVQ; skip by default.
+-    static const bool enabled = []() {
+-        const char* v = std::getenv("BASALT_ADA_READAHEAD");
+-        return v && std::string(v) == "1";
+-    }();
++    static const bool enabled = basalt::platform::env::get_bool("BASALT_ADA_READAHEAD", false);
+     return enabled;
+ #endif
+ }
+diff --git a/src/models/inkling2/kernels/zha.cu b/src/models/inkling2/kernels/zha.cu
+index 404a260..6e3139c 100644
+--- a/src/models/inkling2/kernels/zha.cu
++++ b/src/models/inkling2/kernels/zha.cu
+@@ -42,6 +42,7 @@ void store_f16_to_q4_q8(const void*, const void*, int64_t, int64_t, int, int, in
+ #include <cmath>
+ #include <cstdlib>
+ #include <string>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::models::inkling2::zha {
+ namespace {
+@@ -2637,14 +2638,8 @@ void zha_attend(void* blas, const Zha& z, const float* q, const ZhaKv& leaves, c
+         zha_join_kernel<<<dim3(rows, n_head), 32, 0, cs(stream)>>>(wk.S, segs_all, n_head, 0, sinks, out);
+         return;
+     }
+-    static const bool prefill_cache = []() {
+-        const char* v = std::getenv("BASALT_ZHA_PREFILL_CACHE");
+-        return !v || std::string(v) != "0";
+-    }();
+-    static const bool prefill_overlap = []() {
+-        const char* v = std::getenv("BASALT_ZHA_PREFILL_OVERLAP");
+-        return !v || std::string(v) != "0";
+-    }();
++    static const bool prefill_cache = basalt::platform::env::get_bool("BASALT_ZHA_PREFILL_CACHE", true);
++    static const bool prefill_overlap = basalt::platform::env::get_bool("BASALT_ZHA_PREFILL_OVERLAP", true);
+     const bool use_prefill_cache = prefill_cache && !few && cache && cache->P > 0 && built > 0;
+     if (use_prefill_cache) ++cache->now;
+     if (!few && stream) cublasSetStream(h, cs(stream));
+diff --git a/src/models/inkling2/model.cpp b/src/models/inkling2/model.cpp
+index d7931b6..fac5a28 100644
+--- a/src/models/inkling2/model.cpp
++++ b/src/models/inkling2/model.cpp
+@@ -34,15 +34,13 @@
+ #include <condition_variable>
+ #include <cstdlib>
+ #include <cstring>
+-#ifdef _WIN32
+-#include <malloc.h>
+-#endif
+ #include <mutex>
+ #include <new>
+ #include <numeric>
+ #include <stdexcept>
+ #include <thread>
+ #include <utility>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::models::inkling2 {
+ namespace {
+@@ -267,13 +265,7 @@ InklingModel::~InklingModel() {
+     for (unsigned long long h : staging_) core::vmm::release(h);
+     if (spill_host_) {
+         if (spill_host_pinned_) cudaFreeHost(spill_host_);
+-        else {
+-#ifdef _WIN32
+-            _aligned_free(spill_host_);
+-#else
+-            std::free(spill_host_);
+-#endif
+-        }
++        else platform::free_aligned(spill_host_);
+     }
+     if (embd_host_) cudaFreeHost(embd_host_);
+     if (fd_ >= 0) platform::close_fd(fd_);
+@@ -532,8 +524,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan&
+     // kernels, stream and product handle) comes out of the card's spare, which is there for the kernels' modules.
+     uint64_t vision_modules = 0;
+     if (req.vision) {
+-        const char* vcpu = std::getenv("BASALT_VISION_CPU");
+-        const bool vis_cpu = vcpu && std::string(vcpu) == "1";
++        const bool vis_cpu = basalt::platform::env::get_bool("BASALT_VISION_CPU", false);
+         if (vis_cpu) {
+             if (!vis_.stage(pack_.vision, g.n_embd, err, true)) return fail("vision: " + err);
+             basalt::log::info("basalt inkling2", "image encoder: %.2f GiB lazy on CPU (0 MiB idle RAM, 0 MiB VRAM)",
+@@ -823,11 +814,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
+                                       (unsigned long long) (spill_host_bytes_ >> 20));
+                 }
+                 if (!pinned) {
+-#ifdef _WIN32
+-                    spill_host_ = static_cast<uint8_t*>(_aligned_malloc((size_t) spill_host_bytes_, 64));
+-#else
+-                    spill_host_ = static_cast<uint8_t*>(std::aligned_alloc(64, ((size_t) spill_host_bytes_ + 63) & ~(size_t) 63));
+-#endif
++                    spill_host_ = static_cast<uint8_t*>(platform::alloc_aligned((size_t) spill_host_bytes_, 64));
+                     if (!spill_host_)
+                         return fail("cannot allocate " + std::to_string(spill_host_bytes_ >> 20) + " MiB of RAM for hot experts");
+                 }
+@@ -878,11 +865,7 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
+                                   (unsigned long long) (host >> 20));
+             }
+             if (!pinned) {
+-#ifdef _WIN32
+-                spill_host_ = static_cast<uint8_t*>(_aligned_malloc((size_t) host, 64));
+-#else
+-                spill_host_ = static_cast<uint8_t*>(std::aligned_alloc(64, ((size_t) host + 63) & ~(size_t) 63));
+-#endif
++                spill_host_ = static_cast<uint8_t*>(platform::alloc_aligned((size_t) host, 64));
+                 if (!spill_host_)
+                     return fail("cannot allocate " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card");
+             }
+@@ -1662,10 +1645,7 @@ bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_pee
+ 
+ void InklingModel::prefetch_spill_layer(int l) const {
+     if (!spill_mapped_ || l < 0 || l >= geo().n_layers) return;
+-    static const bool on = []() {
+-        const char* v = std::getenv("BASALT_MMAP_PREFETCH");
+-        return !v || std::string(v) != "0";
+-    }();
++    static const bool on = basalt::platform::env::get_bool("BASALT_MMAP_PREFETCH", true);
+     if (!on) return;
+     const LayerWeights& w = layers_[(size_t) l];
+     if (w.n_spill <= 0) return;
+diff --git a/src/models/inkling2/prompt.cpp b/src/models/inkling2/prompt.cpp
+index 6240295..48f3dec 100644
+--- a/src/models/inkling2/prompt.cpp
++++ b/src/models/inkling2/prompt.cpp
+@@ -34,6 +34,7 @@
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::models::inkling2 {
+ namespace {
+@@ -977,10 +978,7 @@ private:
+     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
+ #elif BASALT_CUDA_CC >= 89
+     static bool ada_fp4_enabled() {
+-        static const bool on = []() {
+-            const char* v = std::getenv("BASALT_ADA_FP4_PREFILL");
+-            return !v || std::string(v) != "0";
+-        }();
++        static const bool on = basalt::platform::env::get_bool("BASALT_ADA_FP4_PREFILL", true);
+         return on;
+     }
+     bool fp4_shape() const { return g_.n_embd % 64 == 0 && g_.n_ff_exp % 64 == 0 && g_.n_expert <= 1024 && ada_fp4_enabled(); }
+diff --git a/src/models/inkling2/session.cpp b/src/models/inkling2/session.cpp
+index 5ba9f91..14884ba 100644
+--- a/src/models/inkling2/session.cpp
++++ b/src/models/inkling2/session.cpp
+@@ -54,6 +54,7 @@
+ #include <string>
+ #include <utility>
+ #include <vector>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::models::inkling2 {
+ namespace {
+@@ -70,10 +71,7 @@ bool guess_prefetch_fits(int device) {
+ }
+ 
+ bool zha_graphs_enabled() {
+-    static const bool on = []() {
+-        const char* v = std::getenv("BASALT_ZHA_GRAPHS");
+-        return !v || std::string(v) != "0";
+-    }();
++    static const bool on = basalt::platform::env::get_bool("BASALT_ZHA_GRAPHS", true);
+     return on;
+ }
+ 
+diff --git a/src/models/qwen35moe/model.cpp b/src/models/qwen35moe/model.cpp
+index 8433036..1fadbf7 100644
+--- a/src/models/qwen35moe/model.cpp
++++ b/src/models/qwen35moe/model.cpp
+@@ -22,6 +22,7 @@
+ #include <algorithm>
+ #include <cstdlib>
+ #include <cstring>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::models::qwen35moe {
+ namespace {
+@@ -406,8 +407,7 @@ model::Result Qwen35MoeModel::plan(const model::LoadRequest& req, core::LoadPlan
+         if (mmproj_->hp().proj != g.n_embd) {
+             return fail("qwen35moe: vision projector width differs from n_embd");
+         }
+-        const char* vcpu = std::getenv("BASALT_VISION_CPU");
+-        vision_cpu_ = vcpu && vcpu[0] == '1';
++        vision_cpu_ = basalt::platform::env::get_bool("BASALT_VISION_CPU", false);
+         if (vision_cpu_) {
+             cpu_enc_ = std::make_unique<vision::CpuEncoder>();
+             if (!cpu_enc_->init(*mmproj_, 0, /*round_bf16=*/true, /*f16_quirks=*/false, err)) {
+diff --git a/src/models/qwen4exp/cli/options.cpp b/src/models/qwen4exp/cli/options.cpp
+index 1531e4f..1eacbc3 100644
+--- a/src/models/qwen4exp/cli/options.cpp
++++ b/src/models/qwen4exp/cli/options.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::models::qwen4exp::cli {
+ 
+@@ -60,10 +61,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
+ bool resolve_qsa_idx_fp8(const Options& o) {
+     if (o.qsa_idx == "fp8") return true;
+     if (o.qsa_idx == "fp32") return false;
+-    if (const char* e = std::getenv("BASALT_QSA_IDX_FP8")) {
+-        if (*e != '\0') return std::atoi(e) != 0;
+-    }
+-    return false;
++    return basalt::platform::env::get_bool("BASALT_QSA_IDX_FP8", false);
+ }
+ 
+ std::optional<int> prepare_input_options(Options& o) {
+diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
+index c5757b8..6b9707c 100644
+--- a/src/models/qwen4exp/decode/dflash2.cpp
++++ b/src/models/qwen4exp/decode/dflash2.cpp
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <cstdlib>
+ #include <cstring>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::core {
+ namespace {
+@@ -21,47 +22,15 @@ uint64_t q8_bytes(int64_t rows, int64_t cols) {
+ }
+ 
+ int env_shift() {
+-#ifdef _WIN32
+-    char* s = nullptr;
+-    size_t len = 0;
+-    if (_dupenv_s(&s, &len, "BASALT_DFLASH2_SHIFT") != 0 || s == nullptr) return 1;
+-    const int val = (*s == '\0') ? 1 : std::atoi(s);
+-    std::free(s);
+-    return val;
+-#else
+-    const char* s = std::getenv("BASALT_DFLASH2_SHIFT");
+-    if (s == nullptr || *s == '\0') return 1;
+-    return std::atoi(s);
+-#endif
++    return (int) basalt::platform::env::get_int("BASALT_DFLASH2_SHIFT", 1);
+ }
+ 
+ bool env_graphs_on() {
+-#ifdef _WIN32
+-    char* s = nullptr;
+-    size_t len = 0;
+-    if (_dupenv_s(&s, &len, "BASALT_DFLASH2_GRAPH") != 0 || s == nullptr) return true;
+-    const bool on = (*s == '\0') ? true : (std::atoi(s) != 0);
+-    std::free(s);
+-    return on;
+-#else
+-    const char* s = std::getenv("BASALT_DFLASH2_GRAPH");
+-    if (s == nullptr || *s == '\0') return true;
+-    return std::atoi(s) != 0;
+-#endif
++    return basalt::platform::env::get_bool("BASALT_DFLASH2_GRAPH", true);
+ }
+ 
+ bool env_head_whole() {
+-#ifdef _WIN32
+-    char* s = nullptr;
+-    size_t len = 0;
+-    if (_dupenv_s(&s, &len, "BASALT_DFLASH2_HEAD") != 0 || s == nullptr) return false;
+-    const bool whole = (std::strcmp(s, "whole") == 0);
+-    std::free(s);
+-    return whole;
+-#else
+-    const char* s = std::getenv("BASALT_DFLASH2_HEAD");
+-    return s != nullptr && std::strcmp(s, "whole") == 0;
+-#endif
++    return basalt::platform::env::get_choice("BASALT_DFLASH2_HEAD", {"listed", "whole"}, "listed") == "whole";
+ }
+ 
+ bool cells_apart(int64_t cpos, int n, int64_t bpos, int b, int64_t cap) {
+diff --git a/src/models/qwen4exp/decode/layer.cpp b/src/models/qwen4exp/decode/layer.cpp
+index 1901dd5..d5d556c 100644
+--- a/src/models/qwen4exp/decode/layer.cpp
++++ b/src/models/qwen4exp/decode/layer.cpp
+@@ -46,6 +46,7 @@
+ #include <utility>
+ #include <vector>
+ #include "basalt/log.hpp"
++#include "basalt/platform/env.hpp"
+ namespace basalt::core {
+ namespace { bool g_shared_early = true; bool g_fused_gr = false; }
+ namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
+@@ -165,9 +166,7 @@ void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
+ void qsa_set_kv_nvfp4(bool enabled) { g_kv_nvfp4 = enabled; }
+ bool qsa_kv_nvfp4() { return g_kv_nvfp4; }
+ bool qsa_nvfp4_rot_enabled() {
+-    if (const char* e = std::getenv("BASALT_NVFP4_ROT")) {
+-        if (*e != '\0') return std::atoi(e) != 0;
+-    }
++    if (const auto ov = basalt::platform::env::get_tri_bool("BASALT_NVFP4_ROT")) return *ov;
+     return exp_flag("nvfp4_rot", 0) != 0;
+ }
+ void qsa_set_idx_fp8(bool enabled) { g_idx_fp8 = enabled; }
+diff --git a/src/models/qwen4exp/decode/verify/batch_sessions.cpp b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+index d7b7c0a..7503a6d 100644
+--- a/src/models/qwen4exp/decode/verify/batch_sessions.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+@@ -17,6 +17,7 @@
+ #include <cstring>
+ #include <string>
+ #include <vector>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::core {
+ using namespace verify_detail;
+@@ -210,9 +211,8 @@ bool Verifier::warm_graphs(std::string& err) {
+     for (int T = 1; T <= solo_max; ++T)
+         if (!capture(T, err)) return false;
+     if (slots_.empty()) return true;
+-    const char* warm_all_env = std::getenv("BASALT_WARM_ALL_BATCH_GRAPHS");
+     const bool warm_all = max_t_ <= basalt::kernels::kVerifyMaxT ||
+-                          warm_all_env == nullptr || warm_all_env[0] == '\0' || warm_all_env[0] != '0';
++                          basalt::platform::env::get_bool("BASALT_WARM_ALL_BATCH_GRAPHS", true);
+     if (warm_all) {
+         for (int R = 1; R <= max_t_; ++R)
+             if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+diff --git a/src/models/qwen4exp/decode/verify/common.hpp b/src/models/qwen4exp/decode/verify/common.hpp
+index e6a0e57..6d51c4e 100644
+--- a/src/models/qwen4exp/decode/verify/common.hpp
++++ b/src/models/qwen4exp/decode/verify/common.hpp
+@@ -8,6 +8,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::core::verify_detail {
+ 
+@@ -84,10 +85,7 @@ double card_bandwidth(int dev);
+ // BASALT_HC8_ATTN_Q8 (default 1): fuse inline block_q8_1 activation quantization into hc8_up on Half-0 (GDN/QSA) and
+ // output_hc reads where mixed is immediately quantized to v_.xq_; set BASALT_HC8_ATTN_Q8=0 for zero-rebuild A/B checks.
+ inline bool hc8_inline_q8_enabled() {
+-    static const bool on = [] {
+-        const char* e = std::getenv("BASALT_HC8_ATTN_Q8");
+-        return e == nullptr || std::atoi(e) != 0;
+-    }();
++    static const bool on = basalt::platform::env::get_bool("BASALT_HC8_ATTN_Q8", true);
+     return on;
+ }
+ 
+@@ -95,10 +93,7 @@ inline bool hc8_inline_q8_enabled() {
+ // v_.nat_xq_) and unlock 40-layer dec_moe_glue on NE=256 (eliminating 2 dm_route_kernel launches + 2 inter-stream
+ // event waits per layer); set BASALT_HC8_FFN_Q8=0 for zero-rebuild A/B ablation against the v11 route+grouped path.
+ inline bool hc8_ffn_q8_enabled() {
+-    static const bool on = [] {
+-        const char* e = std::getenv("BASALT_HC8_FFN_Q8");
+-        return e == nullptr || std::atoi(e) != 0;
+-    }();
++    static const bool on = basalt::platform::env::get_bool("BASALT_HC8_FFN_Q8", true);
+     return on;
+ }
+ 
+diff --git a/src/models/qwen4exp/decode/verify/record.hpp b/src/models/qwen4exp/decode/verify/record.hpp
+index 6f25bc0..dcebb50 100644
+--- a/src/models/qwen4exp/decode/verify/record.hpp
++++ b/src/models/qwen4exp/decode/verify/record.hpp
+@@ -13,6 +13,7 @@
+ #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include <string>
+ #include <vector>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::core {
+ 
+@@ -65,7 +66,7 @@ struct Verifier::WindowRecorder {
+     // 256-expert Qwen4-35B-A3B the FFN read has no fused router so shared_expert still forks immediately after it.
+     // BASALT_HC_FFN=0/1 overrides for A/B benchmarking.
+     const bool dec_hc_ffn = dec_hc && [] (int64_t ne) {
+-        if (const char* e = std::getenv("BASALT_HC_FFN")) return e[0] != '0';
++        if (const auto ov = basalt::platform::env::get_tri_bool("BASALT_HC_FFN")) return *ov;
+         return (BASALT_CUDA_CC >= 90) || (ne != 512);
+     }(NE);
+     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
+diff --git a/src/models/qwen4exp/decode/verify/record_gdn.cpp b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+index 02a10ef..3bd2513 100644
+--- a/src/models/qwen4exp/decode/verify/record_gdn.cpp
++++ b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+@@ -7,6 +7,7 @@
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::core {
+ using namespace verify_detail;
+@@ -56,7 +57,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+         return true;
+     }
+     const bool want_pair = [&] {
+-        if (const char* e = std::getenv("BASALT_GDN_PAIR")) return e[0] != '0';
++        if (const auto ov = basalt::platform::env::get_tri_bool("BASALT_GDN_PAIR")) return *ov;
+         if (BASALT_CUDA_CC >= 90) return true;
+         int sms = 0;
+         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, v_.device_);
+diff --git a/src/models/qwen4exp/flags.cpp b/src/models/qwen4exp/flags.cpp
+index ee3ea73..0348a54 100644
+--- a/src/models/qwen4exp/flags.cpp
++++ b/src/models/qwen4exp/flags.cpp
+@@ -29,6 +29,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
+     else if (a == "--dump-mixed") o.dump_mixed = args.next("--dump-mixed");
+     else if (a == "--dump-routing") o.dump_routing = args.next("--dump-routing");
+     else if (a == "--ple-model") o.ple_model = args.next("--ple-model");
++    else if (a == "--no-ple-model") o.ple_model.clear();
+     else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
+     else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(args.next("--ple-row-cache"));
+     else if (a == "--ple-inflight") o.ple_inflight = std::atoi(args.next("--ple-inflight"));
+diff --git a/src/models/qwen4exp/kernels/dense_tc.cu b/src/models/qwen4exp/kernels/dense_tc.cu
+index 5d7794e..7b20356 100644
+--- a/src/models/qwen4exp/kernels/dense_tc.cu
++++ b/src/models/qwen4exp/kernels/dense_tc.cu
+@@ -28,6 +28,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include "basalt/log.hpp"
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::kernels {
+ namespace {
+@@ -1364,9 +1365,9 @@ template<int TYPE, int NW, int NB = 1>
+ // leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.
+ int dense_tc_tile_max_smem() noexcept {
+     static const int cap = [] {
+-        if (const char* e = std::getenv("BASALT_DTC_TILE"); e != nullptr && *e != '\0') {
+-            if (*e == 'a' || *e == 'A') return 48 * 1024;
+-            return std::atoi(e) != 0 ? 99 * 1024 : 0;
++        if (const auto raw = basalt::platform::env::get_raw("BASALT_DTC_TILE")) {
++            if ((*raw)[0] == 'a' || (*raw)[0] == 'A') return 48 * 1024;
++            return basalt::platform::env::parse_bool_str(*raw, false) ? 99 * 1024 : 0;
+         }
+ #if BASALT_CUDA_CC >= 90
+         return 99 * 1024;
+@@ -1431,10 +1432,7 @@ bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
+ 
+ bool dense_tc_type_on(int t) noexcept {
+ #if BASALT_CUDA_CC >= 80
+-    static const int m = [] {
+-        if (const char* e = std::getenv("BASALT_DTC_TYPES"); e != nullptr && *e != '\0') return std::atoi(e);
+-        return 511;   // Q4_K(1), Q5_K(2), Q6_K(4), IQ4_XS(8), IQ3_S(16), Q3_K(32), Q2_0(64), Q8_0(128), IQ4_NL(256)
+-    }();
++    static const int m = (int) basalt::platform::env::get_int("BASALT_DTC_TYPES", 511, 0, 511);
+     return (m & (t == 12 ? 1 : t == 13 ? 2 : t == 14 ? 4 : t == 23 ? 8 : t == 21 ? 16 : t == 11 ? 32 : t == 42 ? 64 : t == 8 ? 128 : t == 20 ? 256 : 0)) != 0;
+ #else
+     (void) t;
+@@ -1568,14 +1566,14 @@ int dense_tc_pair_mask() { return g_pair; }
+ 
+ int dense_tc_mask() {
+ #if BASALT_CUDA_CC >= 80
+-    static const int m = [] {
+-        if (const char* e = std::getenv("BASALT_DTC_MASK"); e != nullptr && *e != '\0') return std::atoi(e);
++    static const int m = (int) basalt::platform::env::get_int(
++        "BASALT_DTC_MASK",
+ #if BASALT_CUDA_CC >= 90
+-        return 29;   // DEC_DTC 1 | 4 | 8 | 16 (sm_90 pairs GDN qkv+z via dense_tc_pair)
++        29,   // DEC_DTC 1 | 4 | 8 | 16 (sm_90 pairs GDN qkv+z via dense_tc_pair)
+ #else
+-        return 63;   // sm_80/sm_89: route GDN z (2) and quantized QSA k/v (32) through dense_tc (-0.16..-0.75 ms/win over 29)
++        63,   // sm_80/sm_89: route GDN z (2) and quantized QSA k/v (32) through dense_tc (-0.16..-0.75 ms/win over 29)
+ #endif
+-    }();
++        0, 63);
+     return m;
+ #else
+     return 0;
+diff --git a/src/models/qwen4exp/kernels/hc_fused.cu b/src/models/qwen4exp/kernels/hc_fused.cu
+index da2ebda..a56663f 100644
+--- a/src/models/qwen4exp/kernels/hc_fused.cu
++++ b/src/models/qwen4exp/kernels/hc_fused.cu
+@@ -27,6 +27,7 @@
+ #include <unordered_map>
+ #include <vector>
+ #include "basalt/log.hpp"
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::kernels {
+ namespace {
+@@ -1599,7 +1600,7 @@ void hc_fused_set_debug_a3b(unsigned long long* dbg);
+ // both widths' builds set up together: the first read may run inside a graph capture
+ bool hc_fused_supported() { return dev_info().ok && hc_fused_supported_a3b(); }
+ bool hc_fused_auto_enabled() {
+-    if (const char* e = std::getenv("BASALT_HC_FUSED")) return e[0] != '0';
++    if (const auto ov = basalt::platform::env::get_tri_bool("BASALT_HC_FUSED")) return *ov;
+     int dev = 0, major = 0, sms = 0;
+     cudaGetDevice(&dev);
+     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+diff --git a/src/models/qwen4exp/kernels/qsa_dec_attn.cu b/src/models/qwen4exp/kernels/qsa_dec_attn.cu
+index 9a61a1c..f2fa246 100644
+--- a/src/models/qwen4exp/kernels/qsa_dec_attn.cu
++++ b/src/models/qwen4exp/kernels/qsa_dec_attn.cu
+@@ -16,6 +16,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include "basalt/log.hpp"
++#include "basalt/platform/env.hpp"
+ 
+ using ushort = unsigned short;
+ 
+@@ -832,12 +833,8 @@ void launch_qsa_dec_attn_seg_g(int kv_mode, AttnArgs& a, const QsaShapes& s, int
+ }  // namespace
+ 
+ bool qsa_dec_tc_enabled() {
+-    static const bool on = [] {
+-        if (const char* e = std::getenv("BASALT_QSA_DEC_TC")) {
+-            if (*e != '\0') return std::atoi(e) != 0;
+-        }
+-        return false;   // opt-in via BASALT_QSA_DEC_TC=1 to preserve bitwise FP32 decode/verify contract by default
+-    }();
++    // opt-in via BASALT_QSA_DEC_TC=1 to preserve bitwise FP32 decode/verify contract by default
++    static const bool on = basalt::platform::env::get_bool("BASALT_QSA_DEC_TC", false);
+     return on;
+ }
+ 
+diff --git a/src/models/qwen4exp/kernels/shared_expert.cu b/src/models/qwen4exp/kernels/shared_expert.cu
+index 07e56e3..b5b9788 100644
+--- a/src/models/qwen4exp/kernels/shared_expert.cu
++++ b/src/models/qwen4exp/kernels/shared_expert.cu
+@@ -41,6 +41,7 @@
+ #include <cstring>
+ #include <stdexcept>
+ #include "basalt/log.hpp"
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::kernels {
+ namespace {
+@@ -99,8 +100,7 @@ bool shared_expert_dtc_enabled() noexcept {
+     const int ovr = g_sh_dtc_override.load(std::memory_order_relaxed);
+     if (ovr >= 0) return ovr != 0;
+     static const int mode = []() {
+-        if (const char* e = std::getenv("BASALT_SH_DTC"); e != nullptr && *e != '\0')
+-            return std::atoi(e) != 0 ? 1 : 0;
++        if (const auto ov = basalt::platform::env::get_tri_bool("BASALT_SH_DTC")) return *ov ? 1 : 0;
+         return -1;
+     }();
+     if (mode >= 0) return mode != 0;
+@@ -114,11 +114,7 @@ bool shared_expert_dtc_enabled() noexcept {
+ }
+ 
+ bool shared_expert_defer_gate_enabled() noexcept {
+-    static const bool on = []() {
+-        if (const char* e = std::getenv("BASALT_SH_DEFER_GATE"); e != nullptr && *e != '\0')
+-            return std::atoi(e) != 0;
+-        return true;
+-    }();
++    static const bool on = basalt::platform::env::get_bool("BASALT_SH_DEFER_GATE", true);
+     return on;
+ }
+ 
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index 55a83cd..f54084b 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -19,6 +19,7 @@
+ #include <cstring>
+ #include <exception>
+ #include <string>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::prefill {
+ using namespace detail;
+@@ -92,8 +93,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+     // the 3xTF32 scores and ids of the same queries (the counts are logged at the prompt's end).
+     namespace tp = basalt::kernels::two_pass;
+     static const bool exp_3x = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
+-    static const int64_t fp32_thr_blocks = parse_qsa_prefill_fp32_threshold(
+-        std::getenv("BASALT_QSA_PREFILL_FP32"), exp_3x);
++    static const int64_t fp32_thr_blocks = [&] {
++        const auto raw = basalt::platform::env::get_raw("BASALT_QSA_PREFILL_FP32");
++        return parse_qsa_prefill_fp32_threshold(raw ? raw->c_str() : nullptr, exp_3x);
++    }();
+     static const bool tp_check = !exp_3x && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
+     const uint64_t tp_bytes = m.attn_bytes;
+     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
+diff --git a/src/models/qwen4exp/prefill/stream.cpp b/src/models/qwen4exp/prefill/stream.cpp
+index 626f687..1d02f60 100644
+--- a/src/models/qwen4exp/prefill/stream.cpp
++++ b/src/models/qwen4exp/prefill/stream.cpp
+@@ -13,6 +13,7 @@
+ #include <thread>
+ #include <utility>
+ #include <vector>
++#include "basalt/platform/system.hpp"
+ 
+ namespace basalt::prefill {
+ using namespace detail;
+@@ -37,11 +38,7 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
+ bool Prefill::Run::Chunk::start_stream() {
+     // On Windows WDDM, per-layer host readbacks of routing counts serialize batched submissions
+     // (~32 ms/layer), costing far more than the skipped pinned copies save (#1208).
+-#if defined(_WIN32)
+-    const bool readbacks_stall = true;
+-#else
+-    const bool readbacks_stall = false;
+-#endif
++    const bool readbacks_stall = basalt::platform::kAsyncReadbacksStall;
+     if (!basalt::kernels::loop_adapter().loaded() && stream_all && first_stage && single_chunk && LB == 0 &&
+         LE == g.n_layers && !ppc && m.hist_on && !readbacks_stall) {
+         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
+diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
+index 7f5eda7..3a692d9 100644
+--- a/src/models/qwen4exp/serve/qfn_decode.cpp
++++ b/src/models/qwen4exp/serve/qfn_decode.cpp
+@@ -2,6 +2,7 @@
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "qfn_request.hpp"
+ #include "../../../program/serve/decode_loop.hpp"
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::models::qwen4exp::serve {
+ 
+@@ -23,10 +24,7 @@ FILE* tk_log_file() {
+ // regimes (full_ema < 0.15, T <= 3, a <= 1, and low 3rd-draft confidence), keeping 100% lossless target verification;
+ // set BASALT_DF2_DYN_HEAD=0 to force full 7-column head scoring on every round for A/B ablation.
+ bool df2_dyn_head_enabled() {
+-    static const bool on = [] {
+-        const char* e = std::getenv("BASALT_DF2_DYN_HEAD");
+-        return e == nullptr || std::atoi(e) != 0;
+-    }();
++    static const bool on = basalt::platform::env::get_bool("BASALT_DF2_DYN_HEAD", true);
+     return on;
+ }
+ }  // namespace
+diff --git a/src/models/qwen4exp/serve/slot_session.cpp b/src/models/qwen4exp/serve/slot_session.cpp
+index fb21f6d..ffd98a8 100644
+--- a/src/models/qwen4exp/serve/slot_session.cpp
++++ b/src/models/qwen4exp/serve/slot_session.cpp
+@@ -2,6 +2,7 @@
+ // verifier, its kept rows committed at once, its drafts from the drafter's store of the slot.
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "qfn_state.hpp"
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::models::qwen4exp::serve {
+ 
+@@ -24,13 +25,12 @@ void sort_small(int* v, int n, Less less) {
+ //   unset / "auto" -> adaptive (-1.0f), "0" / "off" -> disabled (0.0f), "<float>" in (0, 0.99] -> explicit floor.
+ float dual_mtp_th_cfg() noexcept {
+     static const float cfg = []() -> float {
+-        const char* e = std::getenv("BASALT_DUAL_MTP_TH");
+-        if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) return -1.0f;
+-        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return 0.0f;
+-        char* end = nullptr;
+-        const float v = std::strtof(e, &end);
+-        if (end == e || !std::isfinite(v) || v <= 0.0f) return 0.0f;
+-        return std::min(v, 0.99f);
++        const auto raw = basalt::platform::env::get_raw("BASALT_DUAL_MTP_TH");
++        if (!raw || *raw == "auto" || *raw == "AUTO") return -1.0f;
++        if (const auto b = basalt::platform::env::parse_bool_opt(*raw); b && !*b) return 0.0f;
++        const auto parsed = basalt::platform::env::parse_float_opt(*raw);
++        if (!parsed || *parsed <= 0.0) return 0.0f;
++        return (float) std::min(*parsed, 0.99);
+     }();
+     return cfg;
+ }
+diff --git a/src/models/qwen4exp/serve/verify.cpp b/src/models/qwen4exp/serve/verify.cpp
+index e03523a..cb8a533 100644
+--- a/src/models/qwen4exp/serve/verify.cpp
++++ b/src/models/qwen4exp/serve/verify.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <cstdlib>
+ #include <string_view>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::models::qwen4exp::serve {
+ 
+@@ -289,11 +290,7 @@ int QfnRuntime::capture_windows() {
+     kv_keep_routed = false;
+     // BASALT_ASYNC_LOAN_RETURN (default 1): stream lent prompt-workspace slots back asynchronously during
+     // early decode windows; set to 0/false/off/no to force synchronous refill before decode begins.
+-    bool async_loan_env = true;
+-    if (const char* e = std::getenv("BASALT_ASYNC_LOAN_RETURN"); e != nullptr && *e != '\0') {
+-        const std::string_view v(e);
+-        async_loan_env = !(v == "0" || v == "false" || v == "FALSE" || v == "off" || v == "OFF" || v == "no" || v == "NO");
+-    }
++    const bool async_loan_env = basalt::platform::env::get_bool("BASALT_ASYNC_LOAN_RETURN", true);
+     loan_return_ready_ = o.serve && !o.diag_batch_check && async_loan_env;
+     if (o.serve && !o.diag_batch_check && !async_loan_env) {
+         basalt::log::info("basalt batch", "async loan return: disabled via BASALT_ASYNC_LOAN_RETURN (using sync refill)");
+diff --git a/src/platform/env.cpp b/src/platform/env.cpp
+new file mode 100644
+index 0000000..40a368c
+--- /dev/null
++++ b/src/platform/env.cpp
+@@ -0,0 +1,288 @@
++// src/platform/env.cpp - cross-platform typed BASALT_* environment reader and startup override audit.
++#include "basalt/platform/env.hpp"
++
++#include "basalt/log.hpp"
++
++#include <algorithm>
++#include <cctype>
++#include <charconv>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++#if defined(_WIN32)
++#include "basalt/platform/win.hpp"
++#include <cwchar>
++#else
++extern "C" char** environ;
++#endif
++
++namespace basalt::platform::env {
++
++namespace {
++
++std::string_view trim_ascii(std::string_view s) noexcept {
++    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
++        s.remove_prefix(1);
++    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
++        s.remove_suffix(1);
++    return s;
++}
++
++bool iequals(std::string_view a, std::string_view b) noexcept {
++    if (a.size() != b.size()) return false;
++    for (size_t i = 0; i < a.size(); ++i) {
++        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
++            return false;
++    }
++    return true;
++}
++
++bool is_test_fixture_var(std::string_view name) noexcept {
++    if (name.size() > 5 && name.substr(name.size() - 5) == "_PACK") return true;
++    if (name.rfind("BASALT_GRAMMAR_", 0) == 0) return true;
++    if (name == "BASALT_VERSION") return true;
++    return false;
++}
++
++bool knob_value_valid(const KnobSpec& spec, std::string_view raw) noexcept {
++    const std::string_view v = trim_ascii(raw);
++    if (v.empty()) return true;
++    switch (spec.kind) {
++        case KnobKind::Bool:
++            return parse_bool_opt(v).has_value();
++        case KnobKind::TriBool:
++            return iequals(v, "auto") || parse_bool_opt(v).has_value();
++        case KnobKind::Int:
++            return parse_int_opt(v).has_value();
++        case KnobKind::Float:
++            return parse_float_opt(v).has_value();
++        case KnobKind::Mode:
++            if (std::strcmp(spec.name, "BASALT_SUB8_GY") == 0) {
++                return iequals(v, "auto") || parse_int_opt(v).has_value();
++            }
++            if (std::strcmp(spec.name, "BASALT_DFLASH2_HEAD") == 0) {
++                return iequals(v, "whole") || iequals(v, "listed") || iequals(v, "auto") ||
++                       parse_bool_opt(v).has_value();
++            }
++            if (std::strcmp(spec.name, "BASALT_DTC_TILE") == 0) {
++                return iequals(v, "auto") || iequals(v, "a") || parse_bool_opt(v).has_value();
++            }
++            if (std::strcmp(spec.name, "BASALT_QSA_PREFILL_FP32") == 0) {
++                if (iequals(v, "auto") || iequals(v, "fp32") || iequals(v, "tf32x3") || iequals(v, "bf16") ||
++                    parse_bool_opt(v).has_value()) {
++                    return true;
++                }
++                const auto n = parse_int_opt(v);
++                return n.has_value() && *n > 0;
++            }
++            if (std::strcmp(spec.name, "BASALT_DUAL_MTP_TH") == 0) {
++                if (iequals(v, "auto") || iequals(v, "off") || iequals(v, "false") || v == "0") return true;
++                const auto f = parse_float_opt(v);
++                return f.has_value() && *f >= 0.0;
++            }
++            return true;
++    }
++    return true;
++}
++
++std::vector<std::pair<std::string, std::string>> scan_basalt_environ() {
++    std::vector<std::pair<std::string, std::string>> out;
++#if defined(_WIN32)
++    if (wchar_t* block = GetEnvironmentStringsW()) {
++        for (const wchar_t* p = block; *p != L'\0'; p += std::wcslen(p) + 1) {
++            if (*p == L'=') continue;
++            std::string entry;
++            entry.reserve(64);
++            bool ascii_ok = true;
++            for (const wchar_t* c = p; *c != L'\0'; ++c) {
++                if (*c > 0x7f) {
++                    ascii_ok = false;
++                    break;
++                }
++                entry.push_back(static_cast<char>(*c));
++            }
++            if (!ascii_ok || entry.rfind("BASALT_", 0) != 0) continue;
++            const size_t eq = entry.find('=');
++            if (eq == std::string::npos) continue;
++            const std::string key = entry.substr(0, eq);
++            const std::string_view val = trim_ascii(std::string_view(entry).substr(eq + 1));
++            if (!val.empty() && !is_test_fixture_var(key)) out.emplace_back(key, std::string(val));
++        }
++        FreeEnvironmentStringsW(block);
++    }
++#else
++    if (environ != nullptr) {
++        for (char** ep = environ; *ep != nullptr; ++ep) {
++            const std::string_view entry(*ep);
++            if (entry.rfind("BASALT_", 0) != 0) continue;
++            const size_t eq = entry.find('=');
++            if (eq == std::string_view::npos) continue;
++            const std::string_view key = entry.substr(0, eq);
++            const std::string_view val = trim_ascii(entry.substr(eq + 1));
++            if (!val.empty() && !is_test_fixture_var(key)) out.emplace_back(std::string(key), std::string(val));
++        }
++    }
++#endif
++    std::sort(out.begin(), out.end());
++    return out;
++}
++
++}  // namespace
++
++std::optional<std::string> get_raw(const char* name) {
++    if (name == nullptr || *name == '\0') return std::nullopt;
++#if defined(_WIN32)
++    char* buf = nullptr;
++    size_t len = 0;
++    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return std::nullopt;
++    std::string raw(buf);
++    std::free(buf);
++    const std::string_view trimmed = trim_ascii(raw);
++    if (trimmed.empty()) return std::nullopt;
++    return std::string(trimmed);
++#else
++    const char* raw = std::getenv(name);
++    if (raw == nullptr) return std::nullopt;
++    const std::string_view trimmed = trim_ascii(raw);
++    if (trimmed.empty()) return std::nullopt;
++    return std::string(trimmed);
++#endif
++}
++
++std::optional<bool> parse_bool_opt(std::string_view v) noexcept {
++    v = trim_ascii(v);
++    if (v.empty()) return std::nullopt;
++    if (v == "1" || iequals(v, "true") || iequals(v, "on") || iequals(v, "yes")) return true;
++    if (v == "0" || iequals(v, "false") || iequals(v, "off") || iequals(v, "no")) return false;
++    if (const auto n = parse_int_opt(v)) return *n != 0;
++    return std::nullopt;
++}
++
++bool get_bool(const char* name, bool default_val) noexcept {
++    const auto raw = get_raw(name);
++    if (!raw) return default_val;
++    if (const auto b = parse_bool_opt(*raw)) return *b;
++    return default_val;
++}
++
++std::optional<bool> get_tri_bool(const char* name) noexcept {
++    const auto raw = get_raw(name);
++    if (!raw || iequals(*raw, "auto")) return std::nullopt;
++    return parse_bool_opt(*raw);
++}
++
++std::optional<int64_t> parse_int_opt(std::string_view v) noexcept {
++    v = trim_ascii(v);
++    if (v.empty()) return std::nullopt;
++    if (v.front() == '+') v.remove_prefix(1);
++    if (v.empty()) return std::nullopt;
++    int64_t val = 0;
++    const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), val, 10);
++    if (ec != std::errc{} || ptr != v.data() + v.size()) return std::nullopt;
++    return val;
++}
++
++int64_t get_int(const char* name, int64_t default_val, int64_t min_val, int64_t max_val) noexcept {
++    const auto raw = get_raw(name);
++    if (!raw) return default_val;
++    const auto parsed = parse_int_opt(*raw);
++    if (!parsed) return default_val;
++    return std::clamp(*parsed, min_val, max_val);
++}
++
++std::optional<double> parse_float_opt(std::string_view v) noexcept {
++    v = trim_ascii(v);
++    if (v.empty() || v.size() >= 128) return std::nullopt;
++    char buf[128];
++    std::memcpy(buf, v.data(), v.size());
++    buf[v.size()] = '\0';
++    char* end = nullptr;
++    const double val = std::strtod(buf, &end);
++    if (end != buf + v.size() || !std::isfinite(val)) return std::nullopt;
++    return val;
++}
++
++double get_float(const char* name, double default_val, double min_val, double max_val) noexcept {
++    const auto raw = get_raw(name);
++    if (!raw) return default_val;
++    const auto parsed = parse_float_opt(*raw);
++    if (!parsed) return default_val;
++    return std::clamp(*parsed, min_val, max_val);
++}
++
++std::string get_choice(const char* name, std::initializer_list<std::string_view> allowed,
++                       std::string_view default_val) {
++    const auto raw = get_raw(name);
++    if (!raw) return std::string(default_val);
++    for (std::string_view opt : allowed) {
++        if (iequals(*raw, opt)) return std::string(opt);
++    }
++    return std::string(default_val);
++}
++
++const std::vector<KnobSpec>& known_knobs() {
++    static const std::vector<KnobSpec> kSpecs = {
++        {"BASALT_ADA_FP4_PREFILL", KnobKind::Bool, "1", "enable sm_89 4-bit expert prefill kernels"},
++        {"BASALT_ADA_READAHEAD", KnobKind::Bool, "0", "enable L2 streaming read-ahead below sm_90"},
++        {"BASALT_ASYNC_LOAN_RETURN", KnobKind::Bool, "1", "return borrowed prompt-workspace slots asynchronously"},
++        {"BASALT_BF16_MMA", KnobKind::Bool, "0", "use BF16 Tensor Core MMA on multi-column BF16 projections"},
++        {"BASALT_DF2_DYN_HEAD", KnobKind::Bool, "1", "adaptively score 4 vs 7 listed draft-head columns"},
++        {"BASALT_DFLASH2_GRAPH", KnobKind::Bool, "1", "capture block-drafter step as a CUDA graph"},
++        {"BASALT_DFLASH2_HEAD", KnobKind::Mode, "listed", "block-drafter LM head mode (listed|whole)"},
++        {"BASALT_DFLASH2_SHIFT", KnobKind::Int, "1", "block-drafter position shift"},
++        {"BASALT_DTC_MASK", KnobKind::Int, "arch", "bitmask of decode stages routed to dense_tc"},
++        {"BASALT_DTC_TILE", KnobKind::Mode, "arch", "dense_tc shared-memory tile cap (0|1|auto)"},
++        {"BASALT_DTC_TYPES", KnobKind::Int, "511", "bitmask of quantization formats routed to dense_tc"},
++        {"BASALT_DUAL_MTP_TH", KnobKind::Mode, "auto", "multi-slot adaptive MTP cutoff (auto|off|<float>)"},
++        {"BASALT_GDN_PAIR", KnobKind::TriBool, "auto", "pair GDN qkv + gate projections in dense_tc_pair"},
++        {"BASALT_HC8_ATTN_Q8", KnobKind::Bool, "1", "fuse inline Q8_1 quantization into Half-0 hc8_up"},
++        {"BASALT_HC8_FFN_Q8", KnobKind::Bool, "1", "fuse inline Q8_1 quantization into Half-1 hc8_up"},
++        {"BASALT_HC_FFN", KnobKind::TriBool, "auto", "fuse Half-1 hyper-connection read in verify graph"},
++        {"BASALT_HC_FUSED", KnobKind::TriBool, "auto", "enable fused hyper-connection read kernel"},
++        {"BASALT_MMAP_PREFETCH", KnobKind::Bool, "1", "prefetch memory-mapped spilled expert ranges"},
++        {"BASALT_NVFP4_ROT", KnobKind::TriBool, "0", "apply Walsh-Hadamard rotation to NVFP4 KV cells"},
++        {"BASALT_NVFP4_VBIAS", KnobKind::Bool, "1", "apply 16x E4M3 scale bias on NVFP4 V micro-blocks"},
++        {"BASALT_QSA_DEC_TC", KnobKind::Bool, "0", "use BF16 Tensor Core MMA in sparse decode attention"},
++        {"BASALT_QSA_IDX_FP8", KnobKind::TriBool, "0", "default --qsa-idx auto to FP8 E4M3 pooled keys"},
++        {"BASALT_QSA_PREFILL_FP32", KnobKind::Mode, "auto", "3xTF32 block threshold for FP32 sparse indexer"},
++        {"BASALT_SH_DEFER_GATE", KnobKind::Bool, "1", "defer shared-expert gate multiply after down projection"},
++        {"BASALT_SH_DTC", KnobKind::TriBool, "auto", "route shared expert through dense_tc vs MMVQ"},
++        {"BASALT_SUB8_GY", KnobKind::Mode, "auto", "sub-8-token IQ expert grid.y split cap (auto|<int>)"},
++        {"BASALT_VISION_CPU", KnobKind::Bool, "0", "run in-engine vision tower lazily on CPU"},
++        {"BASALT_WARM_ALL_BATCH_GRAPHS", KnobKind::Bool, "1", "eagerly capture all 1..max_t batch verify graphs"},
++        {"BASALT_ZHA_GRAPHS", KnobKind::Bool, "1", "capture ZHA decode attention CUDA graphs"},
++        {"BASALT_ZHA_PREFILL_CACHE", KnobKind::Bool, "1", "cache ZHA prefill intermediate blocks"},
++        {"BASALT_ZHA_PREFILL_OVERLAP", KnobKind::Bool, "1", "overlap ZHA prefill group scoring"},
++    };
++    return kSpecs;
++}
++
++std::vector<std::pair<std::string, std::string>> active_overrides() {
++    return scan_basalt_environ();
++}
++
++void log_active_overrides(const char* tag) {
++    const auto active = scan_basalt_environ();
++    if (active.empty()) return;
++
++    const auto& specs = known_knobs();
++    std::string summary;
++    for (const auto& [name, val] : active) {
++        const auto it = std::find_if(specs.begin(), specs.end(),
++                                     [&](const KnobSpec& s) { return name == s.name; });
++        if (it == specs.end()) {
++            basalt::log::warn(tag, "unrecognized runtime environment variable %s=%s", name.c_str(), val.c_str());
++        } else if (!knob_value_valid(*it, val)) {
++            basalt::log::warn(tag, "malformed value %s=%s (falling back to default %s)", name.c_str(), val.c_str(),
++                              it->default_repr);
++        }
++        if (!summary.empty()) summary += ' ';
++        summary += name;
++        summary += '=';
++        summary += val;
++    }
++    basalt::log::info(tag, "active overrides: %s", summary.c_str());
++}
++
++}  // namespace basalt::platform::env
+diff --git a/src/program/cli/help.cpp b/src/program/cli/help.cpp
+index 58fcd38..b07942b 100644
+--- a/src/program/cli/help.cpp
++++ b/src/program/cli/help.cpp
+@@ -24,6 +24,7 @@ void usage() {
+                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
+                  "  --ple-model FILE     read per_layer_token_embd.weight from another .basalt pack or standalone .gguf\n"
+                  "                       instead of --model (e.g. share a Q8_0 Engram table across trunk quantizations)\n"
++                 "  --no-ple-model       ignore an earlier --ple-model (e.g. from --config) and read PLE from --model\n"
+                  "  --ple-io direct|ram|auto  n-gram table reads. direct (default): 4 KiB SSD\n"
+                  "                       reads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start;\n"
+                  "                       auto (Qwen4's default): ram once the experts are placed, when the RAM left holds the table above the reserve, else direct\n"
+diff --git a/src/program/cli/startup.cpp b/src/program/cli/startup.cpp
+index 83186fb..7847131 100644
+--- a/src/program/cli/startup.cpp
++++ b/src/program/cli/startup.cpp
+@@ -15,6 +15,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include "basalt/platform/env.hpp"
+ 
+ namespace basalt::program::cli {
+ 
+@@ -95,6 +96,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>&
+     std::setvbuf(stdout, nullptr, _IONBF, 0);
+     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
+     basalt::platform::install_crash_handler();
++    basalt::platform::env::log_active_overrides();
+     // if memory runs out the kernel ends this process first, not the rest of the machine
+     basalt::platform::prefer_oom_victim();
+     // the CPU expert pool keeps its speed while the window is in the background
+diff --git a/tests/platform/env_test.cpp b/tests/platform/env_test.cpp
+new file mode 100644
+index 0000000..e8f4a4b
+--- /dev/null
++++ b/tests/platform/env_test.cpp
+@@ -0,0 +1,117 @@
++// tests/platform/env_test.cpp - typed BASALT_* environment parsing and active-override enumeration (CPU only).
++#include "basalt/platform/env.hpp"
++#include "basalt/platform/process.hpp"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace {
++
++int failures = 0;
++
++void check(bool ok, const std::string& what) {
++    std::printf("env %-62s -> %s\n", what.c_str(), ok ? "ok" : "FAILED   <-- WRONG");
++    failures |= !ok;
++}
++
++void clear_var(const char* name) {
++#if defined(_WIN32)
++    _putenv_s(name, "");
++#else
++    ::unsetenv(name);
++#endif
++}
++
++}  // namespace
++
++int main() {
++    using namespace basalt::platform;
++
++    // 1. Boolean token parity (fixes legacy `e[0] != '0'` and `atoi("true") == 0` bugs).
++    for (const char* t : {"1", "true", "TRUE", "on", "ON", "yes", "YES", " 1 ", "2", "-1"}) {
++        const auto p = env::parse_bool_opt(t);
++        check(p.has_value() && *p, std::string("parse_bool_opt true for '") + t + "'");
++    }
++    for (const char* f : {"0", "false", "FALSE", "off", "OFF", "no", "NO", " 0 "}) {
++        const auto p = env::parse_bool_opt(f);
++        check(p.has_value() && !*p, std::string("parse_bool_opt false for '") + f + "'");
++    }
++    for (const char* bad : {"", "   ", "auto", "maybe", "12abc"}) {
++        check(!env::parse_bool_opt(bad).has_value(), std::string("parse_bool_opt nullopt for '") + bad + "'");
++    }
++
++    // 2. Live process environment lookups: unset, empty, tri-bool, clamped int/float, choice.
++    const char* kBoolVar = "BASALT_BF16_MMA";
++    clear_var(kBoolVar);
++    check(!env::get_raw(kBoolVar).has_value(), "unset var -> get_raw nullopt");
++    check(!env::get_bool(kBoolVar, false) && env::get_bool(kBoolVar, true), "unset var -> get_bool default");
++    check(!env::get_tri_bool(kBoolVar).has_value(), "unset var -> get_tri_bool nullopt");
++
++    set_env(kBoolVar, "   ");
++    check(!env::get_raw(kBoolVar).has_value(), "whitespace-only var -> treated as unset");
++
++    set_env(kBoolVar, "true");
++    check(env::get_bool(kBoolVar, false), "get_bool('true', false) -> true");
++    set_env(kBoolVar, "false");
++    check(!env::get_bool(kBoolVar, true), "get_bool('false', true) -> false");
++    set_env(kBoolVar, "off");
++    check(!env::get_bool(kBoolVar, true), "get_bool('off', true) -> false");
++
++    const char* kTriVar = "BASALT_HC_FUSED";
++    set_env(kTriVar, "auto");
++    check(!env::get_tri_bool(kTriVar).has_value(), "get_tri_bool('auto') -> nullopt");
++    set_env(kTriVar, "0");
++    check(env::get_tri_bool(kTriVar) == std::optional<bool>(false), "get_tri_bool('0') -> false");
++    set_env(kTriVar, "on");
++    check(env::get_tri_bool(kTriVar) == std::optional<bool>(true), "get_tri_bool('on') -> true");
++    clear_var(kTriVar);
++
++    const char* kIntVar = "BASALT_DTC_MASK";
++    set_env(kIntVar, "63");
++    check(env::get_int(kIntVar, 29, 0, 63) == 63, "get_int valid within range");
++    set_env(kIntVar, "999");
++    check(env::get_int(kIntVar, 29, 0, 63) == 63, "get_int clamps above max");
++    set_env(kIntVar, "-5");
++    check(env::get_int(kIntVar, 29, 0, 63) == 0, "get_int clamps below min");
++    set_env(kIntVar, "63junk");
++    check(env::get_int(kIntVar, 29, 0, 63) == 29, "get_int rejects trailing junk");
++    clear_var(kIntVar);
++
++    const char* kFloatVar = "BASALT_DUAL_MTP_TH";
++    set_env(kFloatVar, "0.45");
++    check(std::fabs(env::get_float(kFloatVar, -1.0, 0.0, 0.99) - 0.45) < 1e-9, "get_float parses finite double");
++    set_env(kFloatVar, "1.5");
++    check(std::fabs(env::get_float(kFloatVar, -1.0, 0.0, 0.99) - 0.99) < 1e-9, "get_float clamps to max");
++    set_env(kFloatVar, "nan");
++    check(std::fabs(env::get_float(kFloatVar, -1.0, 0.0, 0.99) - (-1.0)) < 1e-9, "get_float rejects NaN");
++    clear_var(kFloatVar);
++
++    const char* kChoiceVar = "BASALT_DFLASH2_HEAD";
++    set_env(kChoiceVar, "WHOLE");
++    check(env::get_choice(kChoiceVar, {"listed", "whole"}, "listed") == "whole", "get_choice case-insensitive canonical");
++    set_env(kChoiceVar, "unknown");
++    check(env::get_choice(kChoiceVar, {"listed", "whole"}, "listed") == "listed", "get_choice unknown -> default");
++    clear_var(kChoiceVar);
++
++    // 3. Active overrides list includes runtime knobs and excludes *_PACK / BASALT_GRAMMAR_* test fixtures.
++    set_env(kBoolVar, "1");
++    set_env("BASALT_SAMPLE_TEST_PACK", "/tmp/x.basalt");
++    set_env("BASALT_GRAMMAR_BENCH", "1");
++    const auto active = env::active_overrides();
++    bool saw_bf16 = false, saw_pack = false, saw_grammar = false;
++    for (const auto& [k, v] : active) {
++        if (k == kBoolVar && v == "1") saw_bf16 = true;
++        if (k == "BASALT_SAMPLE_TEST_PACK") saw_pack = true;
++        if (k == "BASALT_GRAMMAR_BENCH") saw_grammar = true;
++    }
++    check(saw_bf16, "active_overrides reports runtime BASALT_* knob");
++    check(!saw_pack && !saw_grammar, "active_overrides excludes test fixture env vars");
++    check(env::known_knobs().size() >= 30, "known_knobs catalog covers all engine runtime knobs");
++
++    clear_var(kBoolVar);
++    clear_var("BASALT_SAMPLE_TEST_PACK");
++    clear_var("BASALT_GRAMMAR_BENCH");
++    return failures;
++}
+diff --git a/tools/cu_includes.allow b/tools/cu_includes.allow
+index f545108..cc84182 100644
+--- a/tools/cu_includes.allow
++++ b/tools/cu_includes.allow
+@@ -6,3 +6,4 @@ src/models/qwen4exp/kernels/mid_chain.cu hc_fused.cu
+ src/models/qwen4exp/kernels/mid_chain.cu dense_tc.cu
+ src/models/qwen4exp/kernels/mid_chain.cu ../../../kernels/cuda/gdn_window.cu
+ src/models/qwen4exp/kernels/qsa_mid.cu dense_tc.cu
++src/models/qwen4exp/kernels/hc_fused_a3b.cu hc_fused.cu
+-- 
+2.39.5
+

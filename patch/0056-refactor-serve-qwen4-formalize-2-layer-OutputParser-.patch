@@ -1,0 +1,432 @@
+From 6361950f1c120446988cb3da2163e261bcf6f08c Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 18:28:28 +0000
+Subject: [PATCH 56/57] refactor(serve,qwen4): formalize 2-layer OutputParser
+ cursor and align Qwen4 thinking/sampling
+
+- Introduce explicit two-layer ParserCursor(think_scope, mode) on OutputParser with atomic feed_cursor() and Channels.token_cursor() routing in serve/api/logprobs.py and Service.run.
+- Separate Qwen4-35B-A3B 'high' reasoning_effort from 'xhigh'/'max' across Qwen.effort_level, serve/chat_template.jinja, and EFFORT_TEXT while preserving default('xhigh'), 'medium', 'low', and 'off'.
+- Add mode-aware Qwen4 sampling adaptation (Thinking temp=1.0/top_p=0.95/top_k=20 vs Non-thinking temp=0.7/top_p=0.80/top_k=20/presence_penalty=1.5) in Service.run when unrequested by the client.
+---
+ serve/api/logprobs.py                |   5 ++
+ serve/chat_template.jinja            |   8 +-
+ serve/frontend.py                    |  45 +++++++++++
+ serve/models/__init__.py             |   6 ++
+ serve/models/qwen.py                 |  33 +++++++-
+ serve/service.py                     |  54 +++++++++----
+ serve/tests/test_qwen4_alignment.py  | 112 +++++++++++++++++++++++++++
+ serve/tests/test_reasoning_effort.py |   4 +-
+ 8 files changed, 247 insertions(+), 20 deletions(-)
+ create mode 100644 serve/tests/test_qwen4_alignment.py
+
+diff --git a/serve/api/logprobs.py b/serve/api/logprobs.py
+index 506ca9f..1ffaf03 100644
+--- a/serve/api/logprobs.py
++++ b/serve/api/logprobs.py
+@@ -99,6 +99,11 @@ class Channels:
+                 return
+         self.pending.clear()
+ 
++    def token_cursor(self, entry: dict | None, cur0, cur1, evs) -> list[tuple]:
++        """Route `entry` using two-layer `ParserCursor(think_scope, mode)` snapshots directly."""
++        return self.token(entry, cur0.legacy_state, cur1.legacy_state, evs,
++                          think0=cur0.think_scope, think1=cur1.think_scope)
++
+     def token(self, entry: dict | None, state0: str, state1: str, evs, *,
+               think0: bool | None = None, think1: bool | None = None) -> list[tuple]:
+         """A token fed to the parser (`entry` None: one the server wrote itself), the parser's state before and after
+diff --git a/serve/chat_template.jinja b/serve/chat_template.jinja
+index 4472a54..9c2fdc1 100644
+--- a/serve/chat_template.jinja
++++ b/serve/chat_template.jinja
+@@ -57,14 +57,16 @@
+ {%- set reasoning_instructions = '' %}
+ {%- if enable_thinking is undefined or enable_thinking is true %}
+     {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}
+-    {%- if resolved_reasoning_effort == 'high' %}
++    {%- if resolved_reasoning_effort == 'max' %}
+         {%- set resolved_reasoning_effort = 'xhigh' %}
+     {%- endif %}
+-    {%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}
+-        {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh (default), medium, and low.') }}
++    {%- if resolved_reasoning_effort not in ('xhigh', 'high', 'medium', 'low') %}
++        {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh (default), high, medium, and low.') }}
+     {%- endif %}
+     {%- if resolved_reasoning_effort == 'xhigh' %}
+         {%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.' %}
++    {%- elif resolved_reasoning_effort == 'high' %}
++        {%- set reasoning_instructions = 'Reasoning effort is set to high. Think thoroughly through the task and verify key steps before concluding.' %}
+     {%- elif resolved_reasoning_effort == 'low' %}
+         {%- set reasoning_instructions = 'Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.' %}
+     {%- endif %}
+diff --git a/serve/frontend.py b/serve/frontend.py
+index 4661b31..160dc5b 100644
+--- a/serve/frontend.py
++++ b/serve/frontend.py
+@@ -762,6 +762,40 @@ class ToolCall:
+     id: str = field(default_factory=lambda: "call_" + uuid.uuid4().hex[:24])
+ 
+ 
++@dataclass(frozen=True)
++class ParserCursor:
++    """Two-layer orthogonal parser state: `think_scope` tracks whether an outer `<think>...</think>` block is still
++    open (even while recovering a `<tool_call>` emitted inside `<think>`), while `mode` names the active lexical parser
++    (`"thinking"`, `"text"`, `"tool_call"`, `"literal_call"`, or `"between"`)."""
++    think_scope: bool
++    mode: str
++
++    def __post_init__(self) -> None:
++        if self.mode not in ("thinking", "text", "tool_call", "literal_call", "between"):
++            raise ValueError(f"invalid OutputParser mode: {self.mode!r}")
++
++    @classmethod
++    def from_legacy(cls, state: str, think_open: bool) -> "ParserCursor":
++        mode_map = {
++            "reasoning": "thinking",
++            "content": "text",
++            "call": "tool_call",
++            "literal_call": "literal_call",
++            "between": "between",
++        }
++        return cls(think_scope=bool(think_open or state == "reasoning"), mode=mode_map.get(state, "text"))
++
++    @property
++    def legacy_state(self) -> str:
++        return {
++            "thinking": "reasoning",
++            "text": "content",
++            "tool_call": "call",
++            "literal_call": "literal_call",
++            "between": "between",
++        }[self.mode]
++
++
+ @dataclass
+ class Event:
+     kind: str                     # "reasoning" | "content" | "tool_call"
+@@ -1322,6 +1356,17 @@ class OutputParser(CodeTracker):
+         self._reset_track()          # code fence, current line, backtick runs and indented-block state
+         self._reset_scan()
+ 
++    @property
++    def cursor(self) -> ParserCursor:
++        """Atomic two-layer parser state snapshot `(think_scope, mode)`."""
++        return ParserCursor.from_legacy(self.state, self.think_open)
++
++    def feed_cursor(self, piece: str) -> tuple[ParserCursor, ParserCursor, list[Event]]:
++        """Advance the parser by `piece` and return `(cursor_before, cursor_after, events)` atomically."""
++        c0 = self.cursor
++        evs = self.feed(piece)
++        return c0, self.cursor, evs
++
+     @property
+     def in_thinking(self) -> bool:
+         """True whenever the parser is still inside an unclosed `<think>` span (including post-call thinking)."""
+diff --git a/serve/models/__init__.py b/serve/models/__init__.py
+index dba19c9..247cf18 100644
+--- a/serve/models/__init__.py
++++ b/serve/models/__init__.py
+@@ -64,6 +64,12 @@ class Dialect:
+         raise NotImplementedError
+ 
+ 
++    def adapt_mode_sampling(self, configured: dict, *, thinking: bool,
++                            explicit_keys: set[str], use_official_when_empty: bool = False) -> dict:
++        """Adjust unrequested default sampling parameters for thinking vs non-thinking mode."""
++        return dict(configured)
++
++
+ def dialect_for(arch: str | None) -> Dialect:
+     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one."""
+     if arch == "deepseek41":
+diff --git a/serve/models/qwen.py b/serve/models/qwen.py
+index 26d55d2..917078e 100644
+--- a/serve/models/qwen.py
++++ b/serve/models/qwen.py
+@@ -14,7 +14,7 @@ class Qwen(Dialect):
+     effort_turn = "<|im_start|>system\n{}<|im_end|>\n"
+     video_pad = "<|video_pad|>"
+     video_marker = "<|vision_start|><|video_pad|><|vision_end|>"
+-    # chat_template.jinja: tools and several calls per turn, the efforts xhigh/medium/low, a leading system turn,
++    # chat_template.jinja: tools and several calls per turn, distinct efforts xhigh/high/medium/low, a leading system turn,
+     # and `preserve_thinking`
+     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
+             "supports_system_role": True, "supports_preserve_reasoning": True}
+@@ -35,3 +35,34 @@ class Qwen(Dialect):
+ 
+     def forced_opening(self, name):
+         return frontend.CALL_START + (f"\n<function={name}>\n" if name else "\n<function=")
++
++    # Official Qwen4-35B-A3B mode-specific sampling defaults:
++    #   Thinking mode:     temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0
++    #   Non-thinking mode: temperature=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5
++    THINKING_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0}
++    NON_THINKING_SAMPLING = {"temperature": 0.7, "top_p": 0.80, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5}
++
++    def effort_level(self, level):
++        if isinstance(level, int):
++            raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high, xhigh or max")
++        return "xhigh" if level == "max" else level
++
++    def adapt_mode_sampling(self, configured: dict, *, thinking: bool,
++                            explicit_keys: set[str], use_official_when_empty: bool = False) -> dict:
++        out = dict(configured or {})
++        target = self.THINKING_SAMPLING if thinking else self.NON_THINKING_SAMPLING
++        if not out:
++            if not use_official_when_empty:
++                return out
++            return {k: v for k, v in target.items() if k not in explicit_keys}
++        if not thinking:
++            # When server config carries Qwen4 thinking-mode defaults (temp=1.0 / top_p=0.95) and a request
++            # disables thinking without overriding sampling, pivot unrequested keys to Non-thinking defaults.
++            if out.get("temperature") in (1.0, 0.6) and out.get("top_p") in (0.95, None):
++                for k, v in self.NON_THINKING_SAMPLING.items():
++                    if k not in explicit_keys:
++                        if k not in out or out.get(k) == self.THINKING_SAMPLING.get(k) or (
++                            k == "temperature" and out.get("temperature") in (1.0, 0.6)
++                        ):
++                            out[k] = v
++        return out
+diff --git a/serve/service.py b/serve/service.py
+index ed66cec..cc1c290 100644
+--- a/serve/service.py
++++ b/serve/service.py
+@@ -51,7 +51,12 @@ def available_ram_mib() -> int | None:
+ EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the "
+                       "conclusion without unnecessary elaboration.",
+                "medium": "Reasoning effort is set to medium. Think as much as the task needs, without unnecessary "
+-                         "elaboration."}
++                         "elaboration.",
++               "high": "Reasoning effort is set to high. Think thoroughly through the task and verify key steps "
++                       "before concluding.",
++               "xhigh": "Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
++                        "assumptions, consider plausible alternatives, and prioritize correctness, consistency, and "
++                        "clarity in the final answer."}
+ # the Qwen dialect's closer of thinking; other dialects carry their own
+ REASONING_CLOSE = "\n</think>\n\n"
+ # Automatic answer room: thinking leaves the answer max(512, cap // 4) tokens, at most half the cap; a cap below
+@@ -1156,7 +1161,7 @@ class Service:
+         kwargs = self.dialect.template_kwargs(kwargs)
+         effort = kwargs.get("reasoning_effort")
+         off = kwargs.get("enable_thinking") is False
+-        if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
++        if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh")):
+             return self.template.render(messages, tools=tools, **kwargs)
+         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
+@@ -1540,9 +1545,12 @@ class Service:
+         budget_asked = budget           # the request's own budget, before the answer room
+         budget_req = sampling
+         budget_ready = False
+-        if self.sampling_defaults:     # the request's own fields win
+-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+-            sampling = {**self.sampling_defaults, **req_values}
++        req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
++        mode_defaults = self.dialect.adapt_mode_sampling(
++            self.sampling_defaults, thinking=bool(thinking), explicit_keys=set(req_values)
++        )
++        if mode_defaults:              # the request's own fields win
++            sampling = {**mode_defaults, **req_values}
+         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
+         detok, n, finish = Detokenizer(self.tok), 0, "length"
+         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
+@@ -1802,14 +1810,23 @@ class Service:
+                                 piece = detok.push(t)
+                                 tail = (tail + piece)[-2:]
+                                 state0 = parser.state
+-                                evs = cut(parser.feed(piece))
+-                                think_after = getattr(parser, "in_thinking", parser.state == "reasoning")
++                                if hasattr(parser, "feed_cursor"):
++                                    cur0, cur1, raw_evs = parser.feed_cursor(piece)
++                                    evs = cut(raw_evs)
++                                    think_after = cur1.think_scope
++                                else:
++                                    cur0 = cur1 = None
++                                    evs = cut(parser.feed(piece))
++                                    think_after = getattr(parser, "in_thinking", parser.state == "reasoning")
+                                 if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
+                                     answered = True
+                                 if lp_channels is not None:
+                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
+-                                    for item in lp_channels.token(lp, state0, parser.state, evs,
+-                                                                  think0=think_before, think1=think_after):
++                                    lp_items = (lp_channels.token_cursor(lp, cur0, cur1, evs)
++                                                if cur0 is not None else
++                                                lp_channels.token(lp, state0, parser.state, evs,
++                                                                  think0=think_before, think1=think_after))
++                                    for item in lp_items:
+                                         yield "logprobs", item
+                                 self._note(n, evs, st, rate)
+                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
+@@ -2027,14 +2044,23 @@ class Service:
+                             raw_ids.append(t)
+                             think0_extra = getattr(parser, "in_thinking", parser.state == "reasoning")
+                             thinking_n += think0_extra
+-                            state0 = parser.state
+-                            evs = cut(parser.feed(detok.push(t)))
+-                            think1_extra = getattr(parser, "in_thinking", parser.state == "reasoning")
++                            if hasattr(parser, "feed_cursor"):
++                                cur0_ex, cur1_ex, raw_evs = parser.feed_cursor(detok.push(t))
++                                evs = cut(raw_evs)
++                                think1_extra = cur1_ex.think_scope
++                            else:
++                                cur0_ex = cur1_ex = None
++                                state0 = parser.state
++                                evs = cut(parser.feed(detok.push(t)))
++                                think1_extra = getattr(parser, "in_thinking", parser.state == "reasoning")
+                             if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
+                                 answered = True
+                             if lp_channels is not None:       # written by the server: no entry of its own
+-                                for item in lp_channels.token(None, state0, parser.state, evs,
+-                                                              think0=think0_extra, think1=think1_extra):
++                                lp_items = (lp_channels.token_cursor(None, cur0_ex, cur1_ex, evs)
++                                            if cur0_ex is not None else
++                                            lp_channels.token(None, state0, parser.state, evs,
++                                                              think0=think0_extra, think1=think1_extra))
++                                for item in lp_items:
+                                     yield "logprobs", item
+                             self._note(n, evs, st, rate)
+                             for ev in evs:
+diff --git a/serve/tests/test_qwen4_alignment.py b/serve/tests/test_qwen4_alignment.py
+new file mode 100644
+index 0000000..8c00c3a
+--- /dev/null
++++ b/serve/tests/test_qwen4_alignment.py
+@@ -0,0 +1,112 @@
++"""Tests for Qwen4-35B-A3B reasoning/sampling alignment and two-layer OutputParser cursor state."""
++from __future__ import annotations
++
++import threading
++import unittest
++from pathlib import Path
++
++from serve.api.logprobs import Channels
++from serve.engine.mock import MockEngine
++from serve.frontend import ChatTemplate, OutputParser, ParserCursor, openai_to_messages
++from serve.models.qwen import Qwen
++from serve.service import Service
++from serve.util.text import ByteTokenizer
++
++
++class Qwen4AlignmentTests(unittest.TestCase):
++    def setUp(self) -> None:
++        tpl_path = Path(__file__).resolve().parents[1] / "chat_template.jinja"
++        self.tpl = ChatTemplate.from_file(tpl_path)
++        self.dialect = Qwen()
++        self.tok = ByteTokenizer()
++
++    def test_distinct_reasoning_effort_levels(self) -> None:
++        msgs = [{"role": "user", "content": "Solve x^2 = 4"}]
++        svc = Service(MockEngine(self.tok, "</think>ok"), self.tok, self.tpl, model_name="qwen4", dialect=self.dialect)
++
++        def render(**req):
++            m, tools, kw = openai_to_messages({"messages": msgs, **req})
++            return svc.render_prompt(m, tools, kw)
++
++        p_default = render()
++        p_xhigh = render(reasoning_effort="xhigh")
++        p_max = render(reasoning_effort="max")
++        p_high = render(reasoning_effort="high")
++        p_med = render(reasoning_effort="medium")
++        p_low = render(reasoning_effort="low")
++        p_off = render(reasoning_effort="off")
++
++        self.assertEqual(p_default, p_xhigh)
++        self.assertEqual(p_xhigh, p_max)
++        self.assertIn("Reasoning effort is set to xhigh.", p_xhigh)
++        self.assertIn("Reasoning effort is set to high.", p_high)
++        self.assertNotEqual(p_high, p_xhigh)
++        self.assertNotIn("Reasoning effort is set to", p_med)
++        self.assertIn("Reasoning effort is set to low.", p_low)
++        self.assertTrue(p_off.endswith("<think>\n\n</think>\n\n"))
++
++    def test_mode_aware_qwen4_sampling_in_service_run(self) -> None:
++        seen_sampling: list[dict] = []
++
++        class RecordingEngine(MockEngine):
++            def generate(self, prompt, max_new, sampling=None, cancel=None, **kw):
++                seen_sampling.append(dict(sampling or {}))
++                return super().generate(prompt, max_new, sampling=sampling, cancel=cancel, **kw)
++
++        cfg = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
++        eng = RecordingEngine(self.tok, ["thinking</think>\n\nanswer", "direct answer"])
++        svc = Service(eng, self.tok, self.tpl, model_name="qwen4", dialect=self.dialect, sampling_defaults=cfg)
++
++        # 1. Thinking mode uses Thinking defaults (temp=1.0, top_p=0.95, top_k=20)
++        list(svc.run([1, 2], True, None, 32, {}, threading.Event()))
++        self.assertEqual(seen_sampling[-1]["temperature"], 1.0)
++        self.assertEqual(seen_sampling[-1]["top_p"], 0.95)
++        self.assertEqual(seen_sampling[-1]["top_k"], 20)
++
++        # 2. Non-thinking mode automatically pivots unrequested defaults to official Non-thinking parameters
++        list(svc.run([1, 2], False, None, 32, {}, threading.Event()))
++        self.assertEqual(seen_sampling[-1]["temperature"], 0.7)
++        self.assertEqual(seen_sampling[-1]["top_p"], 0.80)
++        self.assertEqual(seen_sampling[-1]["top_k"], 20)
++        self.assertEqual(seen_sampling[-1]["presence_penalty"], 1.5)
++
++        # 3. Client-explicit sampling fields always override mode defaults
++        list(svc.run([1, 2], False, None, 32, {"temperature": 0.15}, threading.Event()))
++        self.assertEqual(seen_sampling[-1]["temperature"], 0.15)
++        self.assertEqual(seen_sampling[-1]["top_p"], 0.80)
++
++    def test_two_layer_parser_cursor_and_logprobs_channels(self) -> None:
++        tools = [{"name": "lookup", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]
++        parser = OutputParser(thinking=True, tools=tools, stream_tools=False)
++        ch = Channels(thinking=True)
++        self.assertEqual(parser.cursor, ParserCursor(think_scope=True, mode="thinking"))
++
++        pieces = [
++            "Need lookup first.\n",
++            "<tool_call>\n<function=lookup>\n<parameter=q>\nada\n</parameter>\n</function>\n</tool_call>",
++            "\nstill thinking before close</think>\n\n",
++            "Final answer.",
++        ]
++        routed: list[tuple[str, str]] = []
++        all_events = []
++        for piece in pieces:
++            c0, c1, evs = parser.feed_cursor(piece)
++            all_events.extend(evs)
++            ent = {"token": piece, "logprob": -0.1, "bytes": [], "top_logprobs": []}
++            for chan, item, _ in ch.token_cursor(ent, c0, c1, evs):
++                routed.append((chan, item["token"]))
++        tail_evs = parser.finish()
++        all_events.extend(tail_evs)
++        for chan, item, _ in ch.finish(tail_evs):
++            routed.append((chan, item["token"]))
++
++        self.assertEqual(parser.cursor, ParserCursor(think_scope=False, mode="text"))
++        self.assertTrue(any(e.kind == "tool_call" and e.call.name == "lookup" for e in all_events))
++        self.assertTrue(any(e.kind == "reasoning" and "still thinking before close" in (e.text or "") for e in all_events))
++        self.assertTrue(any(e.kind == "content" and "Final answer." in (e.text or "") for e in all_events))
++        self.assertIn(("reasoning", "Need lookup first.\n"), routed)
++        self.assertIn(("content", "Final answer."), routed)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/serve/tests/test_reasoning_effort.py b/serve/tests/test_reasoning_effort.py
+index 93ede2e..4ffe657 100644
+--- a/serve/tests/test_reasoning_effort.py
++++ b/serve/tests/test_reasoning_effort.py
+@@ -237,7 +237,7 @@ class Vocabulary(unittest.TestCase):
+ 
+     def test_qwen_levels(self):
+         svc = qwen_service()
+-        for effort, word in (("low", "low"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh")):
++        for effort, word in (("low", "low"), ("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh")):
+             self.assertIn(f"Reasoning effort is set to {word}", self.render(svc, effort), effort)
+         self.assertNotIn("Reasoning effort is set to", self.render(svc, "medium"))     # medium is the model's own
+ 
+@@ -263,7 +263,7 @@ class Vocabulary(unittest.TestCase):
+ 
+ class HarnessReplay(unittest.TestCase):
+     """The body quecto-harness sends, with and without the caps /props reports, renders the effort it asked for."""
+-    WANT = {"qwen": {"xhigh": "effort is set to xhigh", "high": "effort is set to xhigh", "medium": "",
++    WANT = {"qwen": {"xhigh": "effort is set to xhigh", "high": "effort is set to high", "medium": "",
+                      "low": "effort is set to low"},
+             "ds": {"xhigh": "Reasoning Effort: 100 ", "high": "Reasoning Effort: 75 ", "medium": "Reasoning Effort: 75 ",
+                    "low": "Reasoning Effort: 50 "}}
+-- 
+2.39.5
+

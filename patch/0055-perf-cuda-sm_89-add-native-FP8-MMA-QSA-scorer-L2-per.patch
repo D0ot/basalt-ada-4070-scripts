@@ -1,0 +1,1100 @@
+From 08fe2e93b2fed9992dae0b33ff2041acc03802f3 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 18:18:23 +0000
+Subject: [PATCH 55/57] perf(cuda,sm_89): add native FP8 MMA QSA scorer, L2
+ persistence, and 4-col sub8 preload
+
+- Add native sm_89+ FP8 E4M3 Tensor Core QSA block scorer (qsa_block_scores_fp8 using mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 on Ada/Hopper and mxf8f6f4 block-scaled m16n8k32 on Blackwell) with matching 32-channel IEEE E4M3 query sub-block quantization, double-buffered 18 KiB QsaIdxFp8Row staging, and partitioned radix Top-K eligibility across all context depths.
+- Add lock-free per-ordinal CUDA SM/L2 queries and cudaAccessPolicyWindow stream L2 persistence helpers (cuda_device.hpp, core::ScopedStreamL2Persistence), fix single-device static SM caching in dense_tc.cu, scale QSA prefill score windows to 2/3 of physical L2 capacity, and pin m.sel_scores in persisting L2.
+- Widen row_dot_sub8 KC==32 and KC==64 register weight preload from NC<=2 to NC<=4 in iq_kernels.cu.
+---
+ include/basalt/core/device.hpp                |  27 ++
+ include/basalt/kernels/cuda_device.hpp        | 188 +++++++++++++
+ .../models/qwen4exp/kernels/qsa_select.hpp    |   8 +
+ .../qwen4exp/prefill/qsa_select_plan.hpp      |  51 +++-
+ src/core/device.cu                            |  19 +-
+ src/kernels/cuda/iq_kernels.cu                |   4 +-
+ src/models/qwen4exp/kernels/dense_tc.cu       |   9 +-
+ src/models/qwen4exp/kernels/q80_vhead.cu      |   5 +-
+ src/models/qwen4exp/kernels/qsa_select.cu     | 255 ++++++++++++++++--
+ src/models/qwen4exp/prefill/qsa.cpp           | 153 ++++++-----
+ src/platform/env.cpp                          |   2 +
+ .../qwen4exp/kernels/qsa_scores_parity.cpp    |  64 +++++
+ tests/models/qwen4exp/v20_fix1_host_test.cpp  |  27 ++
+ 13 files changed, 690 insertions(+), 122 deletions(-)
+ create mode 100644 include/basalt/kernels/cuda_device.hpp
+
+diff --git a/include/basalt/core/device.hpp b/include/basalt/core/device.hpp
+index 0cae03f..90efce9 100644
+--- a/include/basalt/core/device.hpp
++++ b/include/basalt/core/device.hpp
+@@ -70,6 +70,33 @@ double device_h2d_gbps(int ordinal);
+ void plan_sms_device(int ordinal);
+ int plan_sms(int ordinal = -1);
+ 
++// Lock-free per-ordinal physical SM count (`cudaDevAttrMultiProcessorCount`) and L2 cache capacity (`cudaDevAttrL2CacheSize`)
++// of `ordinal` (negative: the current CUDA device); 0 when unavailable.
++int device_sm_count(int ordinal = -1);
++int64_t device_l2_bytes(int ordinal = -1);
++
++// Pin `[base_ptr, base_ptr + num_bytes)` inside the current GPU's persisting L2 set-aside (`cudaAccessPolicyWindow`)
++// for kernels launched on `stream` (no-op if stream is capturing or hardware lacks persisting L2).
++bool set_stream_l2_persistence(void* stream, const void* base_ptr, uint64_t num_bytes, float hit_ratio = 1.0f);
++void reset_stream_l2_persistence(void* stream);
++
++class ScopedStreamL2Persistence {
++public:
++    ScopedStreamL2Persistence(void* stream, const void* base_ptr, uint64_t num_bytes, float hit_ratio = 1.0f)
++        : stream_(stream),
++          active_(stream != nullptr && set_stream_l2_persistence(stream, base_ptr, num_bytes, hit_ratio)) {}
++    ~ScopedStreamL2Persistence() {
++        if (active_) reset_stream_l2_persistence(stream_);
++    }
++    ScopedStreamL2Persistence(const ScopedStreamL2Persistence&) = delete;
++    ScopedStreamL2Persistence& operator=(const ScopedStreamL2Persistence&) = delete;
++    bool active() const noexcept { return active_; }
++
++private:
++    void* stream_ = nullptr;
++    bool active_ = false;
++};
++
+ // Throws when there is no CUDA device.  The engine targets one architecture and must say so rather than
+ // run slowly on something else: `CMakeLists.txt` refuses to COMPILE for another architecture, and
+ // this is the matching check at run time (a binary can be carried to a different machine).
+diff --git a/include/basalt/kernels/cuda_device.hpp b/include/basalt/kernels/cuda_device.hpp
+new file mode 100644
+index 0000000..763bcd3
+--- /dev/null
++++ b/include/basalt/kernels/cuda_device.hpp
+@@ -0,0 +1,188 @@
++// include/basalt/kernels/cuda_device.hpp - lock-free per-ordinal CUDA device attribute caches
++// and Ampere/Ada/Hopper L2 persistence window helpers (`cudaAccessPolicyWindow`).
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++
++#if defined(__CUDACC__) || defined(CUDART_VERSION)
++#include <cuda_runtime.h>
++
++namespace basalt::kernels {
++
++inline constexpr int kMaxCachedCudaOrdinals = 64;
++
++inline int cuda_resolve_ordinal(int ordinal) noexcept {
++    if (ordinal >= 0) return ordinal < kMaxCachedCudaOrdinals ? ordinal : 0;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxCachedCudaOrdinals) {
++        (void) cudaGetLastError();
++        return 0;
++    }
++    return dev;
++}
++
++inline int cuda_sm_count(int ordinal = -1) noexcept {
++    static std::atomic<int> cached[kMaxCachedCudaOrdinals] = {};
++    const int dev = cuda_resolve_ordinal(ordinal);
++    int v = cached[dev].load(std::memory_order_relaxed);
++    if (v == 0) {
++        int raw = 0;
++        if (cudaDeviceGetAttribute(&raw, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || raw <= 0) {
++            (void) cudaGetLastError();
++            v = -1;
++        } else {
++            v = raw;
++        }
++        cached[dev].store(v, std::memory_order_relaxed);
++    }
++    return v > 0 ? v : 0;
++}
++
++inline int64_t cuda_l2_bytes(int ordinal = -1) noexcept {
++    static std::atomic<int64_t> cached[kMaxCachedCudaOrdinals] = {};
++    const int dev = cuda_resolve_ordinal(ordinal);
++    int64_t v = cached[dev].load(std::memory_order_relaxed);
++    if (v == 0) {
++        int raw = 0;
++        if (cudaDeviceGetAttribute(&raw, cudaDevAttrL2CacheSize, dev) != cudaSuccess || raw <= 0) {
++            (void) cudaGetLastError();
++            v = -1;
++        } else {
++            v = (int64_t) raw;
++        }
++        cached[dev].store(v, std::memory_order_relaxed);
++    }
++    return v > 0 ? v : 0;
++}
++
++inline int64_t cuda_persisting_l2_max_bytes(int ordinal = -1) noexcept {
++#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
++    static std::atomic<int64_t> cached[kMaxCachedCudaOrdinals] = {};
++    const int dev = cuda_resolve_ordinal(ordinal);
++    int64_t v = cached[dev].load(std::memory_order_relaxed);
++    if (v == 0) {
++        int raw = 0;
++        if (cudaDeviceGetAttribute(&raw, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess || raw <= 0) {
++            (void) cudaGetLastError();
++            v = -1;
++        } else {
++            v = (int64_t) raw;
++        }
++        cached[dev].store(v, std::memory_order_relaxed);
++    }
++    return v > 0 ? v : 0;
++#else
++    (void) ordinal;
++    return 0;
++#endif
++}
++
++inline int64_t cuda_access_policy_max_window_bytes(int ordinal = -1) noexcept {
++#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
++    static std::atomic<int64_t> cached[kMaxCachedCudaOrdinals] = {};
++    const int dev = cuda_resolve_ordinal(ordinal);
++    int64_t v = cached[dev].load(std::memory_order_relaxed);
++    if (v == 0) {
++        int raw = 0;
++        if (cudaDeviceGetAttribute(&raw, cudaDevAttrMaxAccessPolicyWindowSize, dev) != cudaSuccess || raw <= 0) {
++            (void) cudaGetLastError();
++            v = -1;
++        } else {
++            v = (int64_t) raw;
++        }
++        cached[dev].store(v, std::memory_order_relaxed);
++    }
++    return v > 0 ? v : 0;
++#else
++    (void) ordinal;
++    return 0;
++#endif
++}
++
++inline bool cuda_set_stream_l2_persistence(cudaStream_t stream, const void* base_ptr, uint64_t num_bytes,
++                                           float hit_ratio = 1.0f) noexcept {
++#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
++    if (base_ptr == nullptr || num_bytes == 0) return false;
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    const int dev = cuda_resolve_ordinal(-1);
++    const int64_t l2 = cuda_l2_bytes(dev);
++    const int64_t max_persist = cuda_persisting_l2_max_bytes(dev);
++    const int64_t max_win = cuda_access_policy_max_window_bytes(dev);
++    if (l2 <= 0 || max_persist <= 0 || max_win <= 0) return false;
++
++    static std::atomic<int> pool_state[kMaxCachedCudaOrdinals] = {};
++    static std::atomic<size_t> pool_bytes[kMaxCachedCudaOrdinals] = {};
++    int st = pool_state[dev].load(std::memory_order_acquire);
++    if (st == 0) {
++        const size_t target = (size_t) std::min<int64_t>(max_persist, (l2 * 2) / 3);
++        size_t cur = 0;
++        if (cudaDeviceGetLimit(&cur, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur >= target) {
++            pool_bytes[dev].store(cur, std::memory_order_relaxed);
++            st = 1;
++        } else if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target) == cudaSuccess) {
++            pool_bytes[dev].store(target, std::memory_order_relaxed);
++            st = 1;
++        } else {
++            (void) cudaGetLastError();
++            st = 2;
++        }
++        pool_state[dev].store(st, std::memory_order_release);
++    }
++    if (st != 1) return false;
++
++    const size_t set_aside = pool_bytes[dev].load(std::memory_order_relaxed);
++    const uint64_t win_bytes = std::min<uint64_t>(num_bytes, (uint64_t) max_win);
++    const float cap_ratio =
++        (double) win_bytes > (double) set_aside ? (float) ((double) set_aside / (double) win_bytes) : 1.0f;
++    const float eff_ratio = std::clamp(hit_ratio * cap_ratio, 0.01f, 1.0f);
++
++    cudaStreamAttrValue attr{};
++    attr.accessPolicyWindow.base_ptr = const_cast<void*>(base_ptr);
++    attr.accessPolicyWindow.num_bytes = (size_t) win_bytes;
++    attr.accessPolicyWindow.hitRatio = eff_ratio;
++    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
++    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
++    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    return true;
++#else
++    (void) stream;
++    (void) base_ptr;
++    (void) num_bytes;
++    (void) hit_ratio;
++    return false;
++#endif
++}
++
++inline void cuda_reset_stream_l2_persistence(cudaStream_t stream) noexcept {
++#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
++        (void) cudaGetLastError();
++        return;
++    }
++    cudaStreamAttrValue attr{};
++    attr.accessPolicyWindow.base_ptr = nullptr;
++    attr.accessPolicyWindow.num_bytes = 0;
++    attr.accessPolicyWindow.hitRatio = 0.0f;
++    attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
++    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
++    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
++        (void) cudaGetLastError();
++    }
++#else
++    (void) stream;
++#endif
++}
++
++}  // namespace basalt::kernels
++#endif
+diff --git a/include/basalt/models/qwen4exp/kernels/qsa_select.hpp b/include/basalt/models/qwen4exp/kernels/qsa_select.hpp
+index 8782d9e..b9967a5 100644
+--- a/include/basalt/models/qwen4exp/kernels/qsa_select.hpp
++++ b/include/basalt/models/qwen4exp/kernels/qsa_select.hpp
+@@ -29,6 +29,14 @@ bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float*
+                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                            bool idx_fp8 = false, bool skip_identity = false);
+ 
++/// Native Ada/Hopper/Blackwell (`sm_89+`) FP8 E4M3 Tensor Core prompt scorer (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`)
++/// for `--qsa-idx fp8` (`QsaIdxFp8Row`, four 32-channel sub-blocks with IEEE FP32 scales; queries quantized once per CTA in
++/// matching 32-channel E4M3 sub-blocks, accumulated in FP32, with exact FP32 tail block `n_bid`).
++bool qsa_block_scores_fp8_ready(const QsaShapes& s);
++bool qsa_block_scores_fp8(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
++                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
++                          bool idx_fp8 = true, bool skip_identity = false);
++
+ /// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
+ /// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition
+ /// keeps its best blocks, a query of several partitions then selects among them, 16 lists of candidates a CTA and as
+diff --git a/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp b/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
+index 2fe9819..a5be54b 100644
+--- a/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
++++ b/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
+@@ -1,6 +1,6 @@
+ // include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp - pure host planning for QSA prefill block scoring
+-// and partitioned radix Top-K selection (reach-sized row stride, L2-resident query window, and deep-context FP32
+-// 3xTF32 scorer selection). Header-only and CUDA-free so host unit tests exercise the exact production rules.
++// and partitioned radix Top-K selection (reach-sized row stride, L2-scaled query window, sm_89+ FP8 MMA routing,
++// and deep-context FP32 3xTF32 scorer selection). Header-only and CUDA-free so host unit tests exercise exact rules.
+ #pragma once
+ 
+ #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+@@ -14,14 +14,35 @@ namespace basalt::prefill {
+ 
+ /// Deep-context FP32 prefill precision policy for `--qsa-idx fp32` (`!idx_fp8`):
+ ///   - `BASALT_QSA_PREFILL_FP32` unset / `"auto"` -> switch `!idx_fp8` from 7-bit BF16 MMA to 3xTF32 (~20-bit) once
+-///     `tp_nbid >= kAutoFp32Blocks` (4,096 blocks = 262,144 tokens, preserving full 2,535 tok/s BF16 throughput across
+-///     standard <=256K contexts while protecting long-tail Top-K recall on 512K-1M `--qsa-idx fp32` presets and matching
+-///     decode's exact FP32 indexer scoring).
++///     `tp_nbid >= kAutoFp32Blocks` (4,096 blocks, preserving full BF16 throughput across standard contexts while
++///     protecting long-tail Top-K recall on deep `--qsa-idx fp32` presets and matching decode's FP32 indexer scoring).
+ ///   - `"1"` / `"on"` / `"fp32"` / `"tf32x3"` -> always use 3xTF32 (`threshold = 0`).
+ ///   - `"0"` / `"off"` / `"bf16"` -> keep single-pass BF16 MMA at all depths (`threshold = INT64_MAX`).
+-///   - positive integer `<blocks>` -> custom block threshold (1 block = 64 tokens).
++///   - positive integer `<blocks>` -> custom block threshold.
+ inline constexpr int64_t kAutoFp32Blocks = 4096;
+ 
++/// Target L2 score-window budget: 2/3 of the executing GPU's physical L2 cache (`cudaDevAttrL2CacheSize`),
++/// clamped to `[4 MiB, 64 MiB]` (24 MiB on RTX 4070's 36 MiB L2; 48 MiB on RTX 4090's 72 MiB L2; defaults to 24 MiB
++/// when `l2_bytes <= 0` for deterministic offline host planning tests).
++inline constexpr int64_t kDefaultWindowScoreBytes = 24ll << 20;
++inline constexpr int64_t kMinWindowScoreBytes = 4ll << 20;
++inline constexpr int64_t kMaxWindowScoreBytes = 64ll << 20;
++
++inline constexpr int64_t qsa_l2_window_score_bytes(int64_t l2_bytes) noexcept {
++    if (l2_bytes <= 0) return kDefaultWindowScoreBytes;
++    const int64_t target = (l2_bytes * 2) / 3;
++    return std::clamp(target, kMinWindowScoreBytes, kMaxWindowScoreBytes);
++}
++
++inline bool parse_qsa_fp8_mma_enabled(const char* env_val) noexcept {
++    if (env_val == nullptr || *env_val == '\0') return true;
++    if (std::strcmp(env_val, "0") == 0 || std::strcmp(env_val, "off") == 0 ||
++        std::strcmp(env_val, "false") == 0 || std::strcmp(env_val, "no") == 0) {
++        return false;
++    }
++    return true;
++}
++
+ inline int64_t parse_qsa_prefill_fp32_threshold(const char* env_val, bool exp_select_3x = false) noexcept {
+     if (exp_select_3x) return 0;
+     if (env_val == nullptr || *env_val == '\0' || std::strcmp(env_val, "auto") == 0) return kAutoFp32Blocks;
+@@ -43,12 +64,13 @@ inline int64_t parse_qsa_prefill_fp32_threshold(const char* env_val, bool exp_se
+ struct QsaPrefillSelectPlan {
+     int64_t sel_win = 256;
+     int64_t sel_stride = 64;
+-    bool force_3x = false;   ///< skip BF16 and two-pass approximations in favor of 3xTF32 (`qsa_block_scores_tc`)
++    bool force_3x = false;   ///< skip BF16/FP8 single-pass MMA and two-pass approximations in favor of 3xTF32
+ };
+ 
+ inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t max_blocks, int64_t tp_nbid,
+                                                     uint64_t tp_bytes, bool idx_fp8, bool bf16_ready,
+-                                                    int64_t fp32_threshold_blocks) noexcept {
++                                                    int64_t fp32_threshold_blocks, int64_t l2_bytes = 0,
++                                                    bool fp8_mma_ready = false) noexcept {
+     namespace tp = basalt::kernels::two_pass;
+     QsaPrefillSelectPlan p;
+     p.sel_win = std::max<int64_t>(1, sel_batch);
+@@ -60,13 +82,14 @@ inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t m
+     const int64_t cols = std::max<int64_t>(64, std::min<int64_t>(max_blocks, (tp_nbid + 2 + 63) / 64 * 64));
+     p.sel_stride = cols;
+ 
+-    // Keep one sub-batch's FP32 scores within 24 MiB so Ada's 36 MiB L2 holds them between scoring and Top-K select,
+-    // even when `layout.cpp` widens `sel_batch` (e.g. 2048 at T=2048) inside the shared MoE scratch region at 512K-1M.
+-    constexpr int64_t kWindowScoreBytes = 24ll << 20;
+-    const int64_t max_rows = std::min((sel_batch * max_blocks) / cols, kWindowScoreBytes / (cols * 4));
++    // Scale one sub-batch's FP32 score window to 2/3 of the card's L2 cache (24 MiB on 36 MiB Ada RTX 4070) so L2
++    // holds `m.sel_scores` between scoring and partitioned radix Top-K select even when `layout.cpp` widens `sel_batch`.
++    const int64_t window_score_bytes = qsa_l2_window_score_bytes(l2_bytes);
++    const int64_t max_rows = std::min((sel_batch * max_blocks) / cols, window_score_bytes / (cols * 4));
+     const int64_t min_win = std::min<int64_t>(256, p.sel_win);
+     int64_t target_win = std::clamp<int64_t>((max_rows / 256) * 256, min_win, 4096);
+-    const bool may_use_two_pass = !p.force_3x && (idx_fp8 || !bf16_ready) && (tp_nbid + 1 >= tp::kMinBlocks);
++    const bool single_pass_mma = idx_fp8 ? fp8_mma_ready : bf16_ready;
++    const bool may_use_two_pass = !p.force_3x && !single_pass_mma && (tp_nbid + 1 >= tp::kMinBlocks);
+     if (may_use_two_pass) {
+         while (target_win > min_win && tp::layout(target_win, cols).total > tp_bytes) {
+             target_win -= 256;
+@@ -77,7 +100,7 @@ inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t m
+ }
+ 
+ /// Partitioned radix Top-K (`qsa_block_topk_part`) uses `m.attn` for multi-partition candidate lists, which is safe
+-/// whenever `two_pass` did not claim `m.attn` for key norms (`!tp_ok`) — covering BF16 MMA, 3xTF32, and FP8 `< 1M`.
++/// whenever `two_pass` did not claim `m.attn` for key norms (`!tp_ok`) — covering BF16 MMA, FP8 MMA, and 3xTF32.
+ inline constexpr bool qsa_can_use_topk_part(bool tp_ok) noexcept {
+     return !tp_ok;
+ }
+diff --git a/src/core/device.cu b/src/core/device.cu
+index ec0a79e..5c981e4 100644
+--- a/src/core/device.cu
++++ b/src/core/device.cu
+@@ -2,6 +2,7 @@
+ #include "basalt/core/gpu_mem_info.hpp"
+ #include "basalt/core/device.hpp"
+ #include "basalt/core/cuda_cc.hpp"
++#include "basalt/kernels/cuda_device.hpp"
+ #include "basalt/platform/dynlib.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -49,15 +50,25 @@ int plan_sms(int ordinal) {
+     if (dev < 0 || dev >= 64) dev = 0;
+     int v = g_plan_sms[dev].load(std::memory_order_relaxed);
+     if (v == 0) {
+-        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || v <= 0) {
+-            cudaGetLastError();
+-            v = 1;
+-        }
++        v = kernels::cuda_sm_count(dev);
++        if (v <= 0) v = 1;
+         g_plan_sms[dev].store(v, std::memory_order_relaxed);
+     }
+     return v;
+ }
+ 
++int device_sm_count(int ordinal) { return kernels::cuda_sm_count(ordinal); }
++
++int64_t device_l2_bytes(int ordinal) { return kernels::cuda_l2_bytes(ordinal); }
++
++bool set_stream_l2_persistence(void* stream, const void* base_ptr, uint64_t num_bytes, float hit_ratio) {
++    return kernels::cuda_set_stream_l2_persistence((cudaStream_t) stream, base_ptr, num_bytes, hit_ratio);
++}
++
++void reset_stream_l2_persistence(void* stream) {
++    kernels::cuda_reset_stream_l2_persistence((cudaStream_t) stream);
++}
++
+ int device_count() {
+     int count = 0;
+     if (cudaGetDeviceCount(&count) != cudaSuccess) {
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index f84cce2..9e6702b 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -2534,7 +2534,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
+                 a[1][c] += S::apply(w1, x + off[c] + kbx1 * (F::qk / 32), iqs1);
+             }
+         }
+-    } else if constexpr (KC == 32 && NC <= 2) {
++    } else if constexpr (KC == 32 && NC <= 4) {
+ #pragma unroll
+         for (int i = 0; i < 4; ++i)
+ #pragma unroll
+@@ -2557,7 +2557,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
+                 a[3][c] += S::apply(w3, x + off[c] + kbx3 * (F::qk / 32), iqs3);
+             }
+         }
+-    } else if constexpr (KC == 64 && NC <= 2) {
++    } else if constexpr (KC == 64 && NC <= 4) {
+ #pragma unroll
+         for (int i = 0; i < 4; ++i)
+ #pragma unroll
+diff --git a/src/models/qwen4exp/kernels/dense_tc.cu b/src/models/qwen4exp/kernels/dense_tc.cu
+index 7b20356..17b53d1 100644
+--- a/src/models/qwen4exp/kernels/dense_tc.cu
++++ b/src/models/qwen4exp/kernels/dense_tc.cu
+@@ -13,6 +13,7 @@
+ // weights are constant).  The q8_1 columns are read through L1.
+ #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+ #include "basalt/core/device.hpp"
++#include "basalt/kernels/cuda_device.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ 
+ #include <cuda_fp16.h>
+@@ -1228,13 +1229,7 @@ template<int TYPE, int S, int MT, int KS, int NB = 1>
+ }
+ 
+ [[maybe_unused]] int sm_count() {
+-    static const int n = [] {
+-        int dev = 0, v = 0;
+-        cudaGetDevice(&dev);
+-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+-        return v;
+-    }();
+-    return n;
++    return basalt::kernels::cuda_sm_count();
+ }
+ 
+ #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
+diff --git a/src/models/qwen4exp/kernels/q80_vhead.cu b/src/models/qwen4exp/kernels/q80_vhead.cu
+index 37b67db..ca45612 100644
+--- a/src/models/qwen4exp/kernels/q80_vhead.cu
++++ b/src/models/qwen4exp/kernels/q80_vhead.cu
+@@ -3,6 +3,7 @@
+ // Built with --use_fast_math like native_mmvq.cu, whose Q8_0 x q8_1 dot the exact rows repeat.
+ #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+ #include "basalt/kernels/dp4a.hpp"
++#include "basalt/kernels/cuda_device.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "q80p.cuh"
+ #include "smem_opt_in.cuh"
+@@ -764,9 +765,7 @@ void dispatch_kb(const void* w, const void* x, float* y, int n_out, int n_scr, i
+ 
+ template <int NC>
+ void launch_list(const float* y, int n_out, const int* k, VScratch* vs, unsigned* list, unsigned* link, cudaStream_t s) {
+-    int sms = 0, dev = 0;
+-    cudaGetDevice(&dev);
+-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
++    const int sms = basalt::kernels::cuda_sm_count();
+     q80p_list_kernel<NC><<<(unsigned) std::max(sms, 1), 256, 0, s>>>(y, n_out, k, vs, list, link);
+ }
+ 
+diff --git a/src/models/qwen4exp/kernels/qsa_select.cu b/src/models/qwen4exp/kernels/qsa_select.cu
+index 9fa12bf..00ab135 100644
+--- a/src/models/qwen4exp/kernels/qsa_select.cu
++++ b/src/models/qwen4exp/kernels/qsa_select.cu
+@@ -5,6 +5,7 @@
+ #include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
++#include "basalt/kernels/cuda_device.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -447,6 +448,183 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float*
+     }
+ }
+ 
++// ---- Native sm_89+ FP8 E4M3 Tensor Core block scorer (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`)
++// for `--qsa-idx fp8` (`QsaIdxFp8Row`, 144 B/block = 128 B E4M3 codes + 4 IEEE FP32 per-32-channel scales).
++constexpr int FP8_QT = 32;
++constexpr int FP8_NB = 64;
++constexpr int FP8_SMEM = 2 * FP8_NB * (int) sizeof(QsaIdxFp8Row);
++
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++#define SEL_FP8_MMA 1
++#else
++#define SEL_FP8_MMA 0
++#endif
++
++__device__ __forceinline__ void mma_e4m3_k32(float* f, const uint32_t* a, uint32_t b0, uint32_t b1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
++    constexpr unsigned short z = 0;
++    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
++                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
++                 : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3])
++                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
++                   "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z), "h"(z));
++#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
++    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
++                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3])
++                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++#else
++    (void) f; (void) a; (void) b0; (void) b1;
++#endif
++}
++
++__global__ void __launch_bounds__(256, 2) block_scores_fp8_kernel(const float* __restrict__ pooled,
++                                                                  const float* __restrict__ q_idx,
++                                                                  const int32_t* __restrict__ steps, int64_t nq,
++                                                                  int64_t max_blocks, int64_t reach,
++                                                                  float* __restrict__ out, int skip_identity = 0) {
++#if SEL_FP8_MMA
++    extern __shared__ __align__(16) uint8_t fp8_sm[];
++    pdl_wait();
++    pdl_launch_dependents();
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
++    const int64_t q0 = (int64_t) blockIdx.y * FP8_QT;
++    __shared__ int s_hi;
++    __shared__ int s_nbid[FP8_QT];
++    if (t == 0) s_hi = 0;
++    __syncthreads();
++    if (t < FP8_QT) {
++        int nb = 0;
++        if (q0 + t < nq) {
++            const int32_t* st = steps + (q0 + t) * kStepCount;
++            if (!skip_identity || st[kStepNKv] > st[kStepWidth]) nb = st[kStepNBid];
++        }
++        s_nbid[t] = nb;
++        if (nb > 0) atomicMax(&s_hi, nb);
++    }
++    __syncthreads();
++    const int64_t hi = s_hi < reach ? s_hi : reach;
++    const int64_t first = (int64_t) blockIdx.x * FP8_NB, stride = (int64_t) gridDim.x * FP8_NB;
++    if (first >= hi) return;
++
++    QsaIdxFp8Row* ksm = reinterpret_cast<QsaIdxFp8Row*>(fp8_sm);
++    const uint4* gbase = reinterpret_cast<const uint4*>(pooled);
++    uint4 pf0, pf1, pf2;
++    auto load = [&](int64_t b0) {
++        const int64_t rem_rows = hi - b0 < FP8_NB ? (hi - b0 > 0 ? hi - b0 : 0) : FP8_NB;
++        const int valid_u4 = (int) rem_rows * 9;
++        const int64_t g0 = b0 * 9;
++        pf0 = t < valid_u4 ? __ldg(gbase + g0 + t) : make_uint4(0u, 0u, 0u, 0u);
++        pf1 = (256 + t) < valid_u4 ? __ldg(gbase + g0 + 256 + t) : make_uint4(0u, 0u, 0u, 0u);
++        if (t < 64) pf2 = (512 + t) < valid_u4 ? __ldg(gbase + g0 + 512 + t) : make_uint4(0u, 0u, 0u, 0u);
++    };
++    auto store = [&](int buf) {
++        uint4* dst = reinterpret_cast<uint4*>(ksm + buf * FP8_NB);
++        dst[t] = pf0;
++        dst[256 + t] = pf1;
++        if (t < 64) dst[512 + t] = pf2;
++    };
++    load(first);
++    store(0);
++    __syncwarp();
++
++    uint32_t qa[IDX_DIM / 32][4];
++    float q_sc[IDX_DIM / 32][2];
++    const int qr0 = warp * 4 + (gid >> 2);
++#pragma unroll
++    for (int half = 0; half < 2; ++half) {
++        const int64_t qr = q0 + qr0 + half * 2;
++        const float* qp = q_idx + (qr < nq ? qr : 0) * IDX_HEADS * IDX_DIM + (gid & 3) * IDX_DIM;
++#pragma unroll
++        for (int k = 0; k < IDX_DIM / 32; ++k) {
++            float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f);
++            float4 v1 = make_float4(0.f, 0.f, 0.f, 0.f);
++            if (qr < nq) {
++                v0 = *reinterpret_cast<const float4*>(qp + k * 32 + lid * 4);
++                v1 = *reinterpret_cast<const float4*>(qp + k * 32 + 16 + lid * 4);
++            }
++            auto clean_f = [](float x) {
++                return ((__float_as_uint(x) & 0x7f800000u) == 0x7f800000u) ? 0.0f : x;
++            };
++            v0.x = clean_f(v0.x); v0.y = clean_f(v0.y); v0.z = clean_f(v0.z); v0.w = clean_f(v0.w);
++            v1.x = clean_f(v1.x); v1.y = clean_f(v1.y); v1.z = clean_f(v1.z); v1.w = clean_f(v1.w);
++            float amax = fmaxf(
++                fmaxf(fmaxf(idx_fp8_abs_ieee(v0.x), idx_fp8_abs_ieee(v0.y)),
++                      fmaxf(idx_fp8_abs_ieee(v0.z), idx_fp8_abs_ieee(v0.w))),
++                fmaxf(fmaxf(idx_fp8_abs_ieee(v1.x), idx_fp8_abs_ieee(v1.y)),
++                      fmaxf(idx_fp8_abs_ieee(v1.z), idx_fp8_abs_ieee(v1.w))));
++            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
++            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
++            const float sc = amax > 0.0f ? __fdiv_rn(amax, 448.0f) : 0.0f;
++            q_sc[k][half] = sc;
++            auto pack4 = [&](float4 v) -> uint32_t {
++                if (!(sc > 0.0f)) return 0u;
++                const uint32_t c0 = (uint8_t) __nv_cvt_float_to_fp8(__fdiv_rn(v.x, sc), __NV_SATFINITE, __NV_E4M3);
++                const uint32_t c1 = (uint8_t) __nv_cvt_float_to_fp8(__fdiv_rn(v.y, sc), __NV_SATFINITE, __NV_E4M3);
++                const uint32_t c2 = (uint8_t) __nv_cvt_float_to_fp8(__fdiv_rn(v.z, sc), __NV_SATFINITE, __NV_E4M3);
++                const uint32_t c3 = (uint8_t) __nv_cvt_float_to_fp8(__fdiv_rn(v.w, sc), __NV_SATFINITE, __NV_E4M3);
++                return c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
++            };
++            qa[k][half] = pack4(v0);
++            qa[k][half + 2] = pack4(v1);
++        }
++        __syncwarp();
++    }
++    __syncthreads();
++
++    int buf = 0;
++    for (int64_t b0 = first; b0 < hi; b0 += stride) {
++        const bool more = b0 + stride < hi;
++        if (more) load(b0 + stride);
++        const QsaIdxFp8Row* keys = ksm + buf * FP8_NB;
++        float acc[FP8_NB / 8][4];
++#pragma unroll
++        for (int n = 0; n < FP8_NB / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
++#pragma unroll
++        for (int k = 0; k < IDX_DIM / 32; ++k) {
++            const float fa0 = q_sc[k][0], fa1 = q_sc[k][1];
++#pragma unroll
++            for (int n = 0; n < FP8_NB / 8; ++n) {
++                const uint8_t* kr = keys[n * 8 + gid].qs + k * 32 + lid * 4;
++                const uint32_t b0w = *reinterpret_cast<const uint32_t*>(kr);
++                const uint32_t b1w = *reinterpret_cast<const uint32_t*>(kr + 16);
++                float f[4] = {0.f, 0.f, 0.f, 0.f};
++                mma_e4m3_k32(f, qa[k], b0w, b1w);
++                const float fb0 = keys[n * 8 + 2 * lid].scale[k];
++                const float fb1 = keys[n * 8 + 2 * lid + 1].scale[k];
++                acc[n][0] += f[0] * (fa0 * fb0);
++                acc[n][1] += f[1] * (fa0 * fb1);
++                acc[n][2] += f[2] * (fa1 * fb0);
++                acc[n][3] += f[3] * (fa1 * fb1);
++            }
++        }
++        const int nb0 = s_nbid[qr0], nb1 = s_nbid[qr0 + 2];
++#pragma unroll
++        for (int n = 0; n < FP8_NB / 8; ++n) {
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                float v = fmaxf(acc[n][j], 0.f);
++                v += __shfl_xor_sync(0xffffffffu, v, 4);
++                v += __shfl_xor_sync(0xffffffffu, v, 8);
++                const int half = j / 2;
++                const int64_t qr = q0 + qr0 + half * 2;
++                const int nb = half == 0 ? nb0 : nb1;
++                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
++                if ((gid & 3) == 0 && qr < nq && b < nb && b < max_blocks)
++                    out[qr * max_blocks + b] = v;
++            }
++        }
++        if (more) store(1 - buf);
++        __syncthreads();
++        buf = 1 - buf;
++    }
++#else
++    (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out; (void) skip_identity;
++    __trap();
++#endif
++}
++
++
+ // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
+ // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
+ // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
+@@ -1186,15 +1364,8 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
+         std::exit(1);
+     }
+     if (nq <= MQ && active_blocks <= 0) {
+-        static int grid_of[64] = {};
+-        int dev = 0;
+-        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+-        if (grid_of[dev] == 0) {
+-            int sms = 0;
+-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+-            grid_of[dev] = 2 * (sms > 0 ? sms : 64);
+-        }
+-        const dim3 g((unsigned) grid_of[dev]);
++        const int sms = cuda_sm_count();
++        const dim3 g((unsigned) (2 * (sms > 0 ? sms : 64)));
+         const int sk = skip_identity ? 1 : 0;
+         if (idx_fp8) {
+             if (nq <= 2)
+@@ -1242,16 +1413,8 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
+         basalt::log::error("basalt", "qsa_block_scores_seg: unsupported indexer geometry or row count");
+         std::exit(1);
+     }
+-    static std::atomic<int> seg_grid[64] = {};
+-    int dev = 0;
+-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+-    int grid_x = seg_grid[dev].load(std::memory_order_relaxed);
+-    if (grid_x == 0) {
+-        int sms = 0;
+-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+-        grid_x = 2 * (sms > 0 ? sms : 64);
+-        seg_grid[dev].store(grid_x, std::memory_order_relaxed);
+-    }
++    const int sms = cuda_sm_count();
++    const int grid_x = 2 * (sms > 0 ? sms : 64);
+     launch_pdl(block_scores_seg_kernel, dim3((unsigned) grid_x), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream,
+                t, q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+     const cudaError_t e = cudaGetLastError();
+@@ -1328,11 +1491,8 @@ bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float*
+                            bool idx_fp8, bool skip_identity) {
+     if (nq <= 0) return true;
+     if (idx_fp8 || nq > 65535 * BF_QT || !qsa_block_scores_bf16_ready(s)) return false;
+-    int dev = 0;
+-    cudaGetDevice(&dev);
+     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+-    int sms = 0;
+-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
++    const int sms = cuda_sm_count();
+     // stripes of key stages per query tile: about four CTAs an SM over the call (NInfer's worker count)
+     const int64_t tiles = (nq + BF_QT - 1) / BF_QT, stages = (reach + BF_NB - 1) / BF_NB;
+     int64_t stripes = (4 * (int64_t) (sms > 0 ? sms : 46) + tiles - 1) / tiles;
+@@ -1349,6 +1509,55 @@ bool qsa_block_scores_bf16(const float* pooled, const float* dead, const float*
+     return true;
+ }
+ 
++bool qsa_block_scores_fp8_ready(const QsaShapes& s) {
++    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
++    static std::atomic<int> ok[64] = {};
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
++        cudaGetLastError();
++        return false;
++    }
++    int st_ok = ok[dev].load(std::memory_order_acquire);
++    if (st_ok == 0) {
++        int major = 0, minor = 0;
++        cudaFuncAttributes fa{};
++        const bool supp =
++            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
++            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
++            (major * 10 + minor) >= 89 &&
++            cudaFuncGetAttributes(&fa, block_scores_fp8_kernel) == cudaSuccess &&
++            fa.ptxVersion >= 89 && fa.binaryVersion >= 89 &&
++            cudaFuncSetAttribute(block_scores_fp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FP8_SMEM) ==
++                cudaSuccess;
++        cudaGetLastError();
++        st_ok = supp ? 1 : 2;
++        ok[dev].store(st_ok, std::memory_order_release);
++    }
++    return st_ok == 1;
++}
++
++bool qsa_block_scores_fp8(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
++                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
++                          bool idx_fp8, bool skip_identity) {
++    if (nq <= 0) return true;
++    if (!idx_fp8 || nq > 65535 * FP8_QT || !qsa_block_scores_fp8_ready(s)) return false;
++    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
++    const int sms = cuda_sm_count();
++    const int64_t tiles = (nq + FP8_QT - 1) / FP8_QT, stages = (reach + FP8_NB - 1) / FP8_NB;
++    int64_t stripes = (4 * (int64_t) (sms > 0 ? sms : 46) + tiles - 1) / tiles;
++    if (stripes > stages / 8) stripes = stages / 8;
++    if (stripes < 1) stripes = 1;
++    const int sk = skip_identity ? 1 : 0;
++    cudaStream_t st = (cudaStream_t) stream;
++    launch_pdl(block_scores_fp8_kernel, dim3((unsigned) stripes, (unsigned) tiles), dim3(256), (size_t) FP8_SMEM, st,
++               pooled, q_idx, steps, nq, max_blocks, reach, scores, sk);
++    launch_pdl(block_scores_tail_kernel, dim3((unsigned) nq), dim3(32), (size_t) 0, st, dead, q_idx, steps, max_blocks,
++               scores, sk);
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_fp8: %s", cudaGetErrorString(e)); std::exit(1); }
++    return true;
++}
++
+ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                         const QsaShapes& s, int32_t* ids, void* stream) {
+     if (nq <= 0) return;
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index f54084b..95e7427 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -1,4 +1,5 @@
+ #include "run.hpp"
++#include "basalt/core/device.hpp"
+ #include "basalt/models/qwen4exp/prefill/qsa_select_plan.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+@@ -97,86 +98,100 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+         const auto raw = basalt::platform::env::get_raw("BASALT_QSA_PREFILL_FP32");
+         return parse_qsa_prefill_fp32_threshold(raw ? raw->c_str() : nullptr, exp_3x);
+     }();
++    static const bool fp8_mma_on = [&] {
++        const auto raw = basalt::platform::env::get_raw("BASALT_QSA_FP8_MMA");
++        return parse_qsa_fp8_mma_enabled(raw ? raw->c_str() : nullptr);
++    }();
++    static const bool l2_persist_on = basalt::platform::env::get_bool("BASALT_L2_PERSIST", true);
+     static const bool tp_check = !exp_3x && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
+     const uint64_t tp_bytes = m.attn_bytes;
+     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
+                                                              basalt::kernels::kStepNBid)];
+-    // the two-pass keys are prepared once, for a card or mode where the BF16 scorer declines
++    const bool fp8_ready = st.idx_fp8 && fp8_mma_on && basalt::kernels::qsa_block_scores_fp8_ready(s);
++    const bool bf16_ready = !st.idx_fp8 && basalt::kernels::qsa_block_scores_bf16_ready(s);
++    // the two-pass keys are prepared once, for a card or mode where the single-pass MMA scorer declines
+     bool tp_ok = false, tp_tried = false;
+-    // Reach-sized rows across all scorers (BF16 MMA, 3xTF32, and FP8): the scores scratch (sel_batch rows of max_blocks)
+-    // holds proportionally more queries per call at shorter depths so scores stay in L2 between scoring and partitioned
+-    // radix Top-K, while deep 512K-1M `--qsa-idx fp32` chunks (>256K tokens by default) automatically upgrade to 3xTF32.
++    // Reach-sized rows across all scorers (BF16 MMA, sm_89+ FP8 MMA, and 3xTF32): scale `sel_win` to 2/3 of the card's
++    // physical L2 cache and pin `m.sel_scores` in persisting L2 so `st.idx_pooled` streaming cannot evict scores before Top-K.
+     const QsaPrefillSelectPlan sel_plan = plan_qsa_prefill_select(
+         m.sel_batch, m.max_blocks, tp_nbid, tp_bytes, st.idx_fp8,
+-        basalt::kernels::qsa_block_scores_bf16_ready(s), fp32_thr_blocks);
++        bf16_ready, fp32_thr_blocks, core::device_l2_bytes(), fp8_ready);
+     const int64_t sel_win = sel_plan.sel_win, sel_stride = sel_plan.sel_stride;
+     const bool force_3x = sel_plan.force_3x;
+-    for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
+-        const int64_t nb = std::min(sel_win, T - t0);
+-        const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
+-        // the grid reaches the batch's last query's n_bid (they rise with the position)
+-        const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
+-                                                                basalt::kernels::kStepNBid)] + 1;
+-        // the scores in BF16 MMA (NInfer's indexer scorer); FP8 keys, deep FP32 contexts, or qsa_select_3x keep 3xTF32
+-        const bool bf_call = !force_3x && basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_dead,
+-                                                                                 m.q_idx + t0 * 512, steps0, nb,
+-                                                                                 sel_stride, s, m.sel_scores, m.cs,
+-                                                                                 active, st.idx_fp8);
+-        if (!bf_call && !tp_tried) {
+-            tp_tried = true;
+-            tp_ok = !force_3x && tp_nbid + 1 >= tp::kMinBlocks &&
+-                    basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, sel_win, sel_stride, m.attn,
+-                                                       tp_bytes, m.cs, st.idx_fp8);
+-        }
+-        const bool tp_call = !bf_call && tp_ok && active >= tp::kMinBlocks &&
+-                             basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+-                                                                        steps0, nb, sel_win, sel_stride, s,
+-                                                                        m.sel_scores, m.attn, tp_bytes, m.cs, active,
+-                                                                        st.idx_fp8);
+-        // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
+-        if (!bf_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+-                                                                          steps0, nb, sel_stride, s, m.sel_scores,
+-                                                                          m.cs, active, st.idx_fp8))
+-            basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+-                                              sel_stride, s, m.sel_scores, m.cs, active, false, st.idx_fp8);
+-        // the partitioned radix select (NInfer's) wherever m.attn is free (!tp_ok), covering BF16, 3xTF32, and FP8
+-        if (!(qsa_can_use_topk_part(tp_ok) &&
+-              basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+-                                                   m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
+-            basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+-                                            m.sel_ids + t0 * m.cap, m.cs, active);
+-        if (tp_call && tp_check) {
+-            // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
+-            if (m.tp_ref_sc == nullptr) {
+-                float* sc = nullptr;
+-                int32_t* ids = nullptr;
+-                const int64_t ref_rows = std::max<int64_t>(m.sel_batch, 4096);
+-                const bool ok =
+-                    cudaMalloc((void**) &sc, (size_t) m.sel_batch * (size_t) m.max_blocks * sizeof(float)) == cudaSuccess &&
+-                    cudaMalloc((void**) &ids, (size_t) ref_rows * (size_t) m.cap * sizeof(int32_t)) == cudaSuccess;
+-                if (sc) m.owned.push_back(sc);
+-                if (ids) m.owned.push_back(ids);
+-                if (!ok) {
+-                    err = "qsa_two_pass_check: no room for its buffers";
++    {
++        const uint64_t score_win_bytes = (uint64_t) std::min(sel_win, T) * (uint64_t) sel_stride * sizeof(float);
++        core::ScopedStreamL2Persistence l2_scores(l2_persist_on ? (void*) m.cs : nullptr, m.sel_scores, score_win_bytes);
++        for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
++            const int64_t nb = std::min(sel_win, T - t0);
++            const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
++            // the grid reaches the batch's last query's n_bid (they rise with the position)
++            const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
++                                                                    basalt::kernels::kStepNBid)] + 1;
++            const bool fp8_call = !force_3x && fp8_ready &&
++                                  basalt::kernels::qsa_block_scores_fp8(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
++                                                                        steps0, nb, sel_stride, s, m.sel_scores, m.cs,
++                                                                        active, st.idx_fp8);
++            const bool bf_call = !force_3x && !fp8_call &&
++                                 basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
++                                                                        steps0, nb, sel_stride, s, m.sel_scores, m.cs,
++                                                                        active, st.idx_fp8);
++            const bool mma_call = fp8_call || bf_call;
++            if (!mma_call && !tp_tried) {
++                tp_tried = true;
++                tp_ok = !force_3x && tp_nbid + 1 >= tp::kMinBlocks &&
++                        basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, sel_win, sel_stride, m.attn,
++                                                           tp_bytes, m.cs, st.idx_fp8);
++            }
++            const bool tp_call = !mma_call && tp_ok && active >= tp::kMinBlocks &&
++                                 basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
++                                                                            steps0, nb, sel_win, sel_stride, s,
++                                                                            m.sel_scores, m.attn, tp_bytes, m.cs, active,
++                                                                            st.idx_fp8);
++            // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
++            if (!mma_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
++                                                                               steps0, nb, sel_stride, s, m.sel_scores,
++                                                                               m.cs, active, st.idx_fp8))
++                basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
++                                                  sel_stride, s, m.sel_scores, m.cs, active, false, st.idx_fp8);
++            // the partitioned radix select (NInfer's) wherever m.attn is free (!tp_ok), covering BF16, FP8 MMA, and 3xTF32
++            if (!(qsa_can_use_topk_part(tp_ok) &&
++                  basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
++                                                       m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
++                basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
++                                                m.sel_ids + t0 * m.cap, m.cs, active);
++            if (tp_call && tp_check) {
++                // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
++                if (m.tp_ref_sc == nullptr) {
++                    float* sc = nullptr;
++                    int32_t* ids = nullptr;
++                    const int64_t ref_rows = std::max<int64_t>(m.sel_batch, 4096);
++                    const bool ok =
++                        cudaMalloc((void**) &sc, (size_t) m.sel_batch * (size_t) m.max_blocks * sizeof(float)) == cudaSuccess &&
++                        cudaMalloc((void**) &ids, (size_t) ref_rows * (size_t) m.cap * sizeof(int32_t)) == cudaSuccess;
++                    if (sc) m.owned.push_back(sc);
++                    if (ids) m.owned.push_back(ids);
++                    if (!ok) {
++                        err = "qsa_two_pass_check: no room for its buffers";
++                        return false;
++                    }
++                    m.tp_ref_sc = sc;
++                    m.tp_ref_ids = ids;
++                }
++                float* const ref_sc = m.tp_ref_sc;
++                int32_t* const ref_ids = m.tp_ref_ids;
++                if (!basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
++                                                          sel_stride, s, ref_sc, m.cs, active, st.idx_fp8)) {
++                    err = "qsa_two_pass_check: the tensor-core scorer did not run";
+                     return false;
+                 }
+-                m.tp_ref_sc = sc;
+-                m.tp_ref_ids = ids;
+-            }
+-            float* const ref_sc = m.tp_ref_sc;
+-            int32_t* const ref_ids = m.tp_ref_ids;
+-            if (!basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+-                                                      sel_stride, s, ref_sc, m.cs, active, st.idx_fp8)) {
+-                err = "qsa_two_pass_check: the tensor-core scorer did not run";
+-                return false;
+-            }
+-            basalt::kernels::qsa_block_topk(ref_sc, steps0, nb, sel_stride, m.cap, s, ref_ids, m.cs, active);
+-            if (!basalt::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
+-                                                     sel_win, sel_stride, m.cap, m.attn, m.cs)) {
+-                static std::atomic<bool> said{false};
+-                if (!said.exchange(true))
+-                    basalt::log::warn("basalt prefill", "qsa_two_pass_check: %lld blocks are too many to check",
+-                                      (long long) m.max_blocks);
++                basalt::kernels::qsa_block_topk(ref_sc, steps0, nb, sel_stride, m.cap, s, ref_ids, m.cs, active);
++                if (!basalt::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
++                                                         sel_win, sel_stride, m.cap, m.attn, m.cs)) {
++                    static std::atomic<bool> said{false};
++                    if (!said.exchange(true))
++                        basalt::log::warn("basalt prefill", "qsa_two_pass_check: %lld blocks are too many to check",
++                                          (long long) m.max_blocks);
++                }
+             }
+         }
+     }
+diff --git a/src/platform/env.cpp b/src/platform/env.cpp
+index 40a368c..dcba242 100644
+--- a/src/platform/env.cpp
++++ b/src/platform/env.cpp
+@@ -245,6 +245,8 @@ const std::vector<KnobSpec>& known_knobs() {
+         {"BASALT_NVFP4_VBIAS", KnobKind::Bool, "1", "apply 16x E4M3 scale bias on NVFP4 V micro-blocks"},
+         {"BASALT_QSA_DEC_TC", KnobKind::Bool, "0", "use BF16 Tensor Core MMA in sparse decode attention"},
+         {"BASALT_QSA_IDX_FP8", KnobKind::TriBool, "0", "default --qsa-idx auto to FP8 E4M3 pooled keys"},
++        {"BASALT_L2_PERSIST", KnobKind::Bool, "1", "pin hot score/KV scratch windows in GPU persisting L2 cache"},
++        {"BASALT_QSA_FP8_MMA", KnobKind::Bool, "1", "use sm_89+ FP8 E4M3 Tensor Core MMA on --qsa-idx fp8 prompt scoring"},
+         {"BASALT_QSA_PREFILL_FP32", KnobKind::Mode, "auto", "3xTF32 block threshold for FP32 sparse indexer"},
+         {"BASALT_SH_DEFER_GATE", KnobKind::Bool, "1", "defer shared-expert gate multiply after down projection"},
+         {"BASALT_SH_DTC", KnobKind::TriBool, "auto", "route shared expert through dense_tc vs MMVQ"},
+diff --git a/tests/models/qwen4exp/kernels/qsa_scores_parity.cpp b/tests/models/qwen4exp/kernels/qsa_scores_parity.cpp
+index 7a5f260..6f7aff8 100644
+--- a/tests/models/qwen4exp/kernels/qsa_scores_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_scores_parity.cpp
+@@ -274,6 +274,70 @@ int main(int argc, char** argv) {
+                         same ? "bitwise" : "DIFFERS", max_rel, max_tc_rel, ok ? "ok" : "FAIL");
+         }
+         cudaFree(d_tc);
++        if (k::qsa_block_scores_fp8_ready(S_)) {
++            const bool fp32_refused = !k::qsa_block_scores_fp8(d_pooled, d_dead, d_q, d_steps, 1, MAXB, S_, d_a, st, 64, false);
++            g_fail += !fp32_refused;
++            std::printf("%-30s FP8 MMA idx_fp8=false fallback guard: %s\n", "qsa_block_scores_fp8",
++                        fp32_refused ? "refused ok" : "FAIL");
++            float* d_f8 = dalloc<float>((size_t) 16 * MAXB);
++            for (const Case& c : cases) {
++                std::vector<float> q((size_t) c.nq * IQ * ID);
++                for (auto& x : q) x = nd(rng);
++                std::vector<float> q_deq(q.size());
++                for (int r = 0; r < c.nq * IQ; ++r) {
++                    k::QsaIdxFp8Row qrow{};
++                    k::host_qsa_idx_fp8_encode(q.data() + (size_t) r * ID, qrow);
++                    k::host_qsa_idx_fp8_decode(qrow, q_deq.data() + (size_t) r * ID);
++                }
++                std::vector<int32_t> steps((size_t) c.nq * k::kStepCount, 0);
++                for (int i = 0; i < c.nq; ++i) {
++                    steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
++                    steps[i * k::kStepCount + k::kStepNBid] = c.nbid[i];
++                    steps[i * k::kStepCount + k::kStepWidth] = 1;
++                }
++                up(d_q, q);
++                up(d_steps, steps);
++                const int64_t active = *std::max_element(c.nbid.begin(), c.nbid.end()) + 1;
++                ck(cudaMemset(d_f8, 0, (size_t) c.nq * MAXB * 4), "z");
++                ck(cudaMemset(d_b, 0, (size_t) c.nq * MAXB * 4), "z");
++                const bool ran = k::qsa_block_scores_fp8(reinterpret_cast<const float*>(d_pooled_fp8), d_dead, d_q,
++                                                         d_steps, c.nq, MAXB, S_, d_f8, st, active, true);
++                k::qsa_block_scores(reinterpret_cast<const float*>(d_pooled_fp8), d_dead, d_q, d_steps, c.nq, MAXB, S_,
++                                    d_b, st, active, false, true);
++                ck(cudaStreamSynchronize(st), "sync fp8 mma");
++                const auto got = down(d_f8, (size_t) c.nq * MAXB), ref = down(d_b, (size_t) c.nq * MAXB);
++                double max_fp8_rel = 0.0, err2_fp32 = 0.0, ref2_fp32 = 0.0;
++                bool tail_exact = ran, finite_ok = ran;
++                for (int i = 0; ran && i < c.nq; ++i) {
++                    for (int b = 0; b <= c.nbid[i]; ++b) {
++                        const float gv = got[(size_t) i * MAXB + b], rv = ref[(size_t) i * MAXB + b];
++                        if (!std::isfinite(gv)) { finite_ok = false; break; }
++                        if (b == c.nbid[i]) {
++                            tail_exact = tail_exact && (gv == rv);
++                        } else {
++                            const float* kb = pooled_deq.data() + (size_t) b * ID;
++                            double fp8_sc = 0.0;
++                            for (int h = 0; h < IQ; ++h) {
++                                const float* qb = q_deq.data() + ((size_t) i * IQ + h) * ID;
++                                double d = 0.0;
++                                for (int j = 0; j < ID; ++j) d += (double) kb[j] * (double) qb[j];
++                                if (d > 0.0) fp8_sc += d;
++                            }
++                            max_fp8_rel = std::max(max_fp8_rel, std::fabs((double) gv - fp8_sc) / std::max(1.0, std::fabs(fp8_sc)));
++                            const double df = (double) gv - (double) rv;
++                            err2_fp32 += df * df;
++                            ref2_fp32 += (double) rv * (double) rv;
++                        }
++                    }
++                }
++                const double fp32_rms_rel = ref2_fp32 > 0.0 ? std::sqrt(err2_fp32 / ref2_fp32) : 0.0;
++                const bool ok = ran && finite_ok && tail_exact && max_fp8_rel < 2.0e-4 && fp32_rms_rel < 3.0e-2;
++                g_fail += !ok;
++                std::printf("[FP8-MMA] %-20s tail=%s, vs FP8-double rel %.3g, vs FP32-Q RMS rel %.3g  %s\n", c.label,
++                            tail_exact ? "bitwise" : "DIFFERS", max_fp8_rel, fp32_rms_rel, ok ? "ok" : "FAIL");
++            }
++            cudaFree(d_f8);
++        }
+         cudaFree(d_dead_fp8);
+         cudaFree(d_pooled_fp8);
+     }
+diff --git a/tests/models/qwen4exp/v20_fix1_host_test.cpp b/tests/models/qwen4exp/v20_fix1_host_test.cpp
+index 7bf2390..e3b21e6 100644
+--- a/tests/models/qwen4exp/v20_fix1_host_test.cpp
++++ b/tests/models/qwen4exp/v20_fix1_host_test.cpp
+@@ -98,6 +98,33 @@ void test_qsa_prefill_select_plan() {
+                                                     /*bf16_ready=*/true, kAutoFp32Blocks);
+         check(p_fp32.force_3x && p_fp32.sel_win == 256, "1M FP32 3xTF32 also shrinks widened sel_batch=2048 down to 256");
+     }
++    // 6. Adaptive L2 cache window scaling & native sm_89+ FP8 MMA planning
++    {
++        check(qsa_l2_window_score_bytes(0) == (24ll << 20), "unknown L2 defaults to 24 MiB window");
++        check(qsa_l2_window_score_bytes(36ll << 20) == (24ll << 20), "RTX 4070 36 MiB L2 selects 24 MiB window");
++        check(qsa_l2_window_score_bytes(72ll << 20) == (48ll << 20), "RTX 4090 72 MiB L2 widens to 48 MiB window");
++        check(qsa_l2_window_score_bytes(6ll << 20) == (4ll << 20), "6 MiB L2 shrinks score window to 4 MiB");
++        check(parse_qsa_fp8_mma_enabled(nullptr) && parse_qsa_fp8_mma_enabled("1"), "BASALT_QSA_FP8_MMA enabled by default");
++        check(!parse_qsa_fp8_mma_enabled("0") && !parse_qsa_fp8_mma_enabled("off"), "BASALT_QSA_FP8_MMA=0/off disables FP8 MMA");
++
++        const auto p_small_l2 = plan_qsa_prefill_select(2048, max_blocks_1m, 2048, tp_bytes, /*idx_fp8=*/false,
++                                                        /*bf16_ready=*/true, kAutoFp32Blocks, /*l2_bytes=*/6ll << 20);
++        check((uint64_t) p_small_l2.sel_win * (uint64_t) p_small_l2.sel_stride * sizeof(float) <= (4ull << 20),
++              "6 MiB L2 caps sel_win inside 4 MiB score window");
++
++        const auto p_4090 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, /*tight_tp=*/1024, /*idx_fp8=*/true,
++                                                    /*bf16_ready=*/true, kAutoFp32Blocks, /*l2_bytes=*/72ll << 20,
++                                                    /*fp8_mma_ready=*/true);
++        check(p_4090.sel_win == 512,
++              "sm_89+ FP8 MMA on 72 MiB L2 widens 1M sel_win to 512 without clamping to two-pass m.attn scratch");
++
++        const uint64_t tight_tp_256 = tp::layout(256, max_blocks_1m).total;
++        const auto p_4090_legacy = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tight_tp_256, /*idx_fp8=*/true,
++                                                           /*bf16_ready=*/true, kAutoFp32Blocks, /*l2_bytes=*/72ll << 20,
++                                                           /*fp8_mma_ready=*/false);
++        check(p_4090_legacy.sel_win == 256,
++              "without sm_89+ FP8 MMA, 1M two-pass still clamps sel_win to m.attn scratch ceiling");
++    }
+ }
+ 
+ void test_folded_window_admit_draft_contract() {
+-- 
+2.39.5
+
