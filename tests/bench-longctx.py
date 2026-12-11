@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic ultra-long-context (64K -> 480K) prefix-cached incremental benchmark for Basalt-Ada.
+"""Deterministic ultra-long-context (64K -> 1,013K) prefix-cached incremental benchmark for Basalt-Ada.
 
 Measures how elastic KV cache expansion (`QfnRuntime::kv_fit` + `xcache.shrink`) trades VRAM hot-expert
 slots against KV depth across `UD-IQ4_XS` (4,922 initial slots) and `GSQ-RCO-IQ3_XXS` (7,333 initial slots):
@@ -7,7 +7,7 @@ slots against KV depth across `UD-IQ4_XS` (4,922 initial slots) and `GSQ-RCO-IQ3
      systems kernels, distributed consensus state machines, compiler SSA/IR passes, and numerical linear
      algebra notes) so consecutive depth targets D_1 < D_2 < ... < D_k share an exact byte prefix and reuse
      `basalt serve`'s prompt/conversation cache (`reused + read`).
-  2. Plants deterministic SHA-256 sentinel records every 16,384 tokens and queries 3 sentinels located near
+  2. Plants deterministic SHA-256 sentinel records every 8,192 tokens and queries 3 sentinels located near
      10%, 50%, and 90% of each target depth D (`needles_hit / 3`), followed by a 400-512 token `<think>` +
      C++20 synthesis task to measure steady-state decode tok/s, DFlash2 acceptance/window width, live VRAM
      expert slots after `xcache.shrink`, decode expert cache hit rate, adaptive swaps, and free system RAM.

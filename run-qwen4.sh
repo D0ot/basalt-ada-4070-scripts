@@ -9,7 +9,7 @@ PY="$BASALT_DIR/.venv/bin/python"
 
 usage() {
   cat <<'EOF'
-Usage: ./run-qwen4.sh [--build <v20|v19|v18|v17|v16|bin>] [MODE] [extra basalt serve args...]
+Usage: ./run-qwen4.sh [--build <v20-fix3|v20|v19|...|v12|bin|PATH>] [MODE] [extra basalt serve args...]
 
 Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (12 JSON configs: 256K / 512K / 1M / dual, all defaulting to
 `--ple-io direct` + `--ple-row-cache 4194304` [~544 MiB] + shared Q8_0 Engram table):
@@ -49,7 +49,9 @@ Streamlined 100% strictly lossless Qwen4-35B-A3B preset matrix (12 JSON configs:
      iq4-nomtp | q5-nomtp | gsq-nomtp 256K + `--spec 0 --suffix-draft 0` (pure AR baseline)
 
 Wrapper flags:
-  --build <v20|v19|v18|v17|bin> Select versioned build directory under Basalt-Ada/ (default: auto-match iter/v<N>, else bin/)
+  --build <v20-fix3|v20|...|v12|bin|PATH>
+                                Select versioned build directory under Basalt-Ada/ (default: active iter/v<N> build dir,
+                                else highest ready build-v20-fix3 -> build-v20..v12, else bin/)
 
 Common CLI override flags (passed directly to `basalt serve`, overriding JSON values):
   --port 8081                   Bind alternate port
@@ -73,10 +75,16 @@ Environment variables:
   HOST=127.0.0.1                Shortcut for --host 127.0.0.1
   BASALT_MODEL=/path/to.basalt  Run the chosen preset with a different .basalt trunk file
   BASALT_PLE_MODEL=/path|self   Override `ple-model` (`self` removes `ple-model` to use trunk's built-in table)
+  Engine diagnostic & sm_89 ablation overrides (latched once at startup via basalt::platform::env and printed as
+  `basalt env: active overrides: ...` whenever set; avoid `--profile` during throughput A/B runs):
+  BASALT_DEC_MOE_GLUE=0|1       Toggle 40-layer `dec_moe_glue` VRAM group-plan/gate-up + side-stream ring fusion (`1` = default on; `0` = `dec_moe_route` + `skip_xq`)
+  BASALT_HC8_FFN_Q8=0|1         Toggle Half-1 FFN inline IEEE `q8_1` inside `hc8_gr` (`hc8_up_q8`) / `hc_fused_a3b` (`1` = default on)
+  BASALT_HC8_ATTN_Q8=0|1        Toggle Half-0 Attn inline FTZ `q8_1` inside `hc8_gr` (`gr0_q8`, `1` = default on)
+  BASALT_HC_FUSED=auto|0|1      Half-0 `hc_fused_read` (`hc_fused_a3b`; `auto`: on for sm_90+ or >=96-SM sm_89, off on 46-SM RTX 4070 where `hc8_gr` wins)
+  BASALT_HC_FFN=auto|0|1        Half-1 FFN `hc_fused_read` (`auto`: follows `BASALT_HC_FUSED` on sm_90+ or 256-expert packs; `1` enables Half-1 independently; `0` = `hc8_gr`)
   BASALT_NVFP4_ROT=0|1          Opt-in Hadamard rotation on `--kv nvfp4` (`1` = rotated A/B, default `0` = unrotated)
+  BASALT_NVFP4_VBIAS=0|1        16x exponent bias on `--kv nvfp4` V micro-block scales (`1` = default on, `0` = unbiased)
   BASALT_QSA_IDX_FP8=0|1        Override `--qsa-idx auto` pooled-key storage (`1` = FP8 E4M3, `0` = FP32)
-  BASALT_HC_FUSED=0|1           Toggle persistent `hc_fused_a3b` (auto: on for sm_90+ or >=96-SM sm_89; 46-SM 4070 defaults to `hc8_gr` inline-q8)
-  BASALT_HC_FFN=0|1             Toggle Half-1 FFN `hc_fused_a3b` IEEE `q8_1` (`1` = default on with 40-layer `dec_moe_glue`)
   BASALT_ASYNC_LOAN_RETURN=0|1  Toggle async TTFT loan return (`1` = default async, `0` = sync refill before decode)
   BASALT_QSA_PREFILL_FP32=MODE  FP32 QSA prefill scorer threshold (`auto`=256K/4096 blocks default, `1`=always 3xTF32, `0`=always BF16, `<blocks>`=custom)
   BASALT_QSA_DEC_TC=0|1         Opt-in sm_89 FP32-acc MMA on decode/verify QSA (`1` = enable, default `0` = bitwise CUDA-core)
@@ -133,6 +141,8 @@ resolve_bin_dir() {
   br="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
   if [[ "$br" =~ ^iter/(v[0-9A-Za-z._-]+)$ ]] && [[ -x "$BASALT_DIR/build-${BASH_REMATCH[1]}/basalt" ]]; then
     echo "$BASALT_DIR/build-${BASH_REMATCH[1]}"
+  elif [[ -x "$BASALT_DIR/build-v20-fix3/basalt" ]]; then
+    echo "$BASALT_DIR/build-v20-fix3"
   elif [[ -x "$BASALT_DIR/build-v20-fix2/basalt" ]]; then
     echo "$BASALT_DIR/build-v20-fix2"
   elif [[ -x "$BASALT_DIR/build-v20-fix1/basalt" ]]; then

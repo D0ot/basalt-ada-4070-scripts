@@ -8,9 +8,14 @@ CONTAINER_DIR="${CONTAINER_DIR:-$WORKSPACE/container}"
 RUNTIME_DIR="${RUNTIME_DIR:-$CONTAINER_DIR/runtime}"
 PY="${BASALT_PYTHON:-/opt/basalt-venv/bin/python}"
 
-if [[ -x "$BASALT_DIR/bin/basalt" ]] && "$BASALT_DIR/bin/basalt" --version >/dev/null 2>&1; then
+probe_bin() {
+  local b="$1"
+  [[ -x "$b" ]] && { "$b" --version >/dev/null 2>&1 || "$b" --help >/dev/null 2>&1; }
+}
+
+if probe_bin "$BASALT_DIR/bin/basalt"; then
   BIN="$BASALT_DIR/bin/basalt"
-elif [[ -x "$CONTAINER_DIR/build-ada/bin/basalt" ]] && "$CONTAINER_DIR/build-ada/bin/basalt" --version >/dev/null 2>&1; then
+elif probe_bin "$CONTAINER_DIR/build-ada/bin/basalt"; then
   BIN="$CONTAINER_DIR/build-ada/bin/basalt"
 else
   BIN="$BASALT_DIR/bin/basalt"
@@ -50,16 +55,22 @@ Available modes (default: iq4):
 
   4. Zero-file CLI overlays:
      {iq4,gsq,q5}-nvfp4                   256K + --kv nvfp4 --qsa-idx fp32
+     {iq4,gsq,q5}-nvfp4-fp8               256K + --kv nvfp4 --qsa-idx fp8
+     {iq4,gsq,q5}-512k-fp8                512K + --kv nvfp4 --qsa-idx fp8
+     {iq4,gsq,q5}-512k-k8v4               512K + --kv k8v4 --qsa-idx fp32
      {iq4,gsq,q5}-dual-nvfp4              dual 256K + --kv nvfp4 --qsa-idx fp32
      {iq4,gsq,q5}-1m-256k                 1M streamed + --kv-resident 262144 (256K hot window)
      {iq4,gsq,q5}-1m-fp8                  1M streamed + --qsa-idx fp8
      {iq4,gsq,q5}-mtp                     256K + --drafter mtp
+     {iq4,gsq,q5}-nomtp                   256K + --spec 0 --suffix-draft 0
      {iq4,gsq,q5}-ram                     256K + --ple-io ram
+     {iq4,gsq,q5}-auto                    256K + --ple-io auto
 
 Optional environment variables:
   HOST=0.0.0.0                            Bind address inside container
   PORT=8080                               Bind port inside container
   BASALT_MODEL=/mnt/storage/doot/models/basalt/xxx.basalt
+  BASALT_PLE_MODEL=/path/to.gguf|self     Override ple-model (`self` uses trunk's embedded PLE)
   LOG_FILE=./container/runtime/serve.log  Tee stdout/stderr to a log file
 
 Examples:
@@ -81,7 +92,7 @@ if [[ ! -x "$BIN" ]]; then
   exit 1
 fi
 
-if ! "$BIN" --version >/dev/null 2>&1; then
+if ! probe_bin "$BIN"; then
   echo "[basalt-serve] '$BIN' cannot execute in this container (likely built on host Arch glibc)." >&2
   echo "[basalt-serve] Run 'basalt-build' inside the container first to compile a container-compatible binary." >&2
   exit 1
@@ -102,8 +113,17 @@ case "$MODE" in
   iq4-nvfp4|code-nvfp4)
     CFG="$CFG_DIR/qwen4-iq4-256k.json"; CANON_MODE="iq4-nvfp4"; TIER="iq4"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
+  iq4-nvfp4-fp8|code-nvfp4-fp8)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"; CANON_MODE="iq4-nvfp4-fp8"; TIER="iq4"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8) ;;
   iq4-512k|512k)
     CFG="$CFG_DIR/qwen4-iq4-512k.json"; CANON_MODE="iq4-512k"; TIER="iq4" ;;
+  iq4-512k-fp8|512k-fp8)
+    CFG="$CFG_DIR/qwen4-iq4-512k.json"; CANON_MODE="iq4-512k-fp8"; TIER="iq4"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8) ;;
+  iq4-512k-k8v4|512k-k8v4)
+    CFG="$CFG_DIR/qwen4-iq4-512k.json"; CANON_MODE="iq4-512k-k8v4"; TIER="iq4"
+    MODE_OVERRIDES+=(--kv k8v4 --qsa-idx fp32) ;;
   iq4-1m|1m|code-1m)
     CFG="$CFG_DIR/qwen4-iq4-1m.json"; CANON_MODE="iq4-1m"; TIER="iq4" ;;
   iq4-1m-256k|1m-256k)
@@ -120,17 +140,32 @@ case "$MODE" in
   iq4-mtp|256k-mtp)
     CFG="$CFG_DIR/qwen4-iq4-256k.json"; CANON_MODE="iq4-mtp"; TIER="iq4"
     MODE_OVERRIDES+=(--drafter mtp) ;;
+  iq4-nomtp)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"; CANON_MODE="iq4-nomtp"; TIER="iq4"
+    MODE_OVERRIDES+=(--spec 0 --suffix-draft 0) ;;
   iq4-ram)
     CFG="$CFG_DIR/qwen4-iq4-256k.json"; CANON_MODE="iq4-ram"; TIER="iq4"
     MODE_OVERRIDES+=(--ple-io ram) ;;
+  iq4-auto)
+    CFG="$CFG_DIR/qwen4-iq4-256k.json"; CANON_MODE="iq4-auto"; TIER="iq4"
+    MODE_OVERRIDES+=(--ple-io auto) ;;
 
   gsq|iq3|gsq-256k|gsq-lowram|gsq-direct|iq3-lowram)
     CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-256k"; TIER="gsq" ;;
   gsq-nvfp4|iq3-nvfp4)
     CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-nvfp4"; TIER="gsq"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
+  gsq-nvfp4-fp8|iq3-nvfp4-fp8)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-nvfp4-fp8"; TIER="gsq"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8) ;;
   gsq-512k|iq3-512k)
     CFG="$CFG_DIR/qwen4-gsq-512k.json"; CANON_MODE="gsq-512k"; TIER="gsq" ;;
+  gsq-512k-fp8|iq3-512k-fp8)
+    CFG="$CFG_DIR/qwen4-gsq-512k.json"; CANON_MODE="gsq-512k-fp8"; TIER="gsq"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8) ;;
+  gsq-512k-k8v4|iq3-512k-k8v4)
+    CFG="$CFG_DIR/qwen4-gsq-512k.json"; CANON_MODE="gsq-512k-k8v4"; TIER="gsq"
+    MODE_OVERRIDES+=(--kv k8v4 --qsa-idx fp32) ;;
   gsq-1m|iq3-1m)
     CFG="$CFG_DIR/qwen4-gsq-1m.json"; CANON_MODE="gsq-1m"; TIER="gsq" ;;
   gsq-1m-256k|iq3-1m-256k)
@@ -147,17 +182,32 @@ case "$MODE" in
   gsq-mtp)
     CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-mtp"; TIER="gsq"
     MODE_OVERRIDES+=(--drafter mtp) ;;
+  gsq-nomtp)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-nomtp"; TIER="gsq"
+    MODE_OVERRIDES+=(--spec 0 --suffix-draft 0) ;;
   gsq-ram|iq3-ram)
     CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-ram"; TIER="gsq"
     MODE_OVERRIDES+=(--ple-io ram) ;;
+  gsq-auto|iq3-auto)
+    CFG="$CFG_DIR/qwen4-gsq-256k.json"; CANON_MODE="gsq-auto"; TIER="gsq"
+    MODE_OVERRIDES+=(--ple-io auto) ;;
 
   q5|research|q5-256k|q5kxl|q5-lowram|q5-direct)
     CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-256k"; TIER="q5" ;;
   q5-nvfp4|research-nvfp4)
     CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-nvfp4"; TIER="q5"
     MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp32) ;;
+  q5-nvfp4-fp8|research-nvfp4-fp8)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-nvfp4-fp8"; TIER="q5"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8) ;;
   q5-512k|q5-agent)
     CFG="$CFG_DIR/qwen4-q5-512k.json"; CANON_MODE="q5-512k"; TIER="q5" ;;
+  q5-512k-fp8)
+    CFG="$CFG_DIR/qwen4-q5-512k.json"; CANON_MODE="q5-512k-fp8"; TIER="q5"
+    MODE_OVERRIDES+=(--kv nvfp4 --qsa-idx fp8) ;;
+  q5-512k-k8v4)
+    CFG="$CFG_DIR/qwen4-q5-512k.json"; CANON_MODE="q5-512k-k8v4"; TIER="q5"
+    MODE_OVERRIDES+=(--kv k8v4 --qsa-idx fp32) ;;
   q5-1m|research-1m)
     CFG="$CFG_DIR/qwen4-q5-1m.json"; CANON_MODE="q5-1m"; TIER="q5" ;;
   q5-1m-256k)
@@ -174,9 +224,15 @@ case "$MODE" in
   q5-mtp)
     CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-mtp"; TIER="q5"
     MODE_OVERRIDES+=(--drafter mtp) ;;
+  q5-nomtp)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-nomtp"; TIER="q5"
+    MODE_OVERRIDES+=(--spec 0 --suffix-draft 0) ;;
   q5-ram)
     CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-ram"; TIER="q5"
     MODE_OVERRIDES+=(--ple-io ram) ;;
+  q5-auto)
+    CFG="$CFG_DIR/qwen4-q5-256k.json"; CANON_MODE="q5-auto"; TIER="q5"
+    MODE_OVERRIDES+=(--ple-io auto) ;;
 
   *)
     echo "[basalt-serve] Unknown mode: $MODE" >&2
@@ -216,23 +272,41 @@ cleanup() {
   [[ -n "$TMP_CFG" && -f "$TMP_CFG" ]] && rm -f "$TMP_CFG"
 }
 
-if [[ -n "${BASALT_MODEL:-}" ]]; then
-  if [[ ! -f "$BASALT_MODEL" ]]; then
+if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
+  if [[ -n "${BASALT_MODEL:-}" && ! -f "$BASALT_MODEL" ]]; then
     echo "[basalt-serve] BASALT_MODEL not found: $BASALT_MODEL" >&2
     exit 1
   fi
-  MODEL_BASE="$(basename "$BASALT_MODEL")"
-  PROFILE_SAVE="$PROFILE_DIR/${MODEL_BASE}.prof"
+  if [[ -n "${BASALT_PLE_MODEL:-}" && "${BASALT_PLE_MODEL}" != "self" && ! -f "$BASALT_PLE_MODEL" ]]; then
+    echo "[basalt-serve] BASALT_PLE_MODEL not found: $BASALT_PLE_MODEL" >&2
+    exit 1
+  fi
+  if [[ -n "${BASALT_MODEL:-}" ]]; then
+    MODEL_BASE="$(basename "$BASALT_MODEL")"
+    PROFILE_SAVE="$PROFILE_DIR/${MODEL_BASE}.prof"
+  fi
   TMP_CFG="$(mktemp /tmp/basalt-container-config-XXXXXX.json)"
   trap cleanup EXIT INT TERM
-  "$PY" - "$CFG" "$TMP_CFG" "$BASALT_MODEL" "$PROFILE_SAVE" <<'PYEOF'
-import json, sys
-src, dst, model, prof_save = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+  "$PY" - "$CFG" "$TMP_CFG" "${BASALT_MODEL:-}" "${BASALT_PLE_MODEL:-}" "$PROFILE_SAVE" <<'PYEOF'
+import json, os, pathlib, sys
+src, dst, model, ple_model, prof_save = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 with open(src, "r", encoding="utf-8") as f:
     data = json.load(f)
-data["models"][0]["model"] = model
-if "expert-profile-save" in data["models"][0]:
-    data["models"][0]["expert-profile-save"] = prof_save
+m = data["models"][0]
+if model:
+    m["model"] = os.path.abspath(model)
+    if "expert-profile-save" in m:
+        m["expert-profile-save"] = prof_save
+    if not ple_model and "ple-model" in m and not os.path.isfile(m["ple-model"]):
+        sib = pathlib.Path(m["model"]).parent / os.path.basename(m["ple-model"])
+        if sib.is_file():
+            m["ple-model"] = str(sib)
+        else:
+            m.pop("ple-model", None)
+if ple_model == "self":
+    m.pop("ple-model", None)
+elif ple_model:
+    m["ple-model"] = os.path.abspath(ple_model)
 with open(dst, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2, ensure_ascii=False)
 PYEOF

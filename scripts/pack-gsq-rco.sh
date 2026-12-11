@@ -20,6 +20,7 @@ RUNNER="${RUNNER:-manual}"
 WORKERS="${WORKERS:-16}"
 DRY_RUN=0
 FORCE=0
+NO_PLE=0
 SKIP_UNIT_TESTS=0
 _PACK_SCRIPTS_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 _PACK_ENGINE_SHA="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
@@ -28,7 +29,7 @@ MANIFEST_JSON="$ROOT/docs/reports/basalt_ada_gsq_model_prep_manifest_${_PACK_SCR
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/pack-gsq-rco.sh --gguf <TRUNK-00001-of-00002.gguf> --engram <ENGRAM-Q8_0.gguf> [options]
+Usage: ./scripts/pack-gsq-rco.sh --gguf <TRUNK-00001-of-00002.gguf> (--engram <ENGRAM-Q8_0.gguf> | --no-ple) [options]
 
 Auditable 5-stage packing & verification pipeline for ISTA-DASLab Qwen4-35B-A3B-GSQ-RCO (IQ3_XXS)
 paired with an INT8 (Q8_0) quantized per_layer_token_embd.weight Engram table:
@@ -46,9 +47,11 @@ paired with an INT8 (Q8_0) quantized per_layer_token_embd.weight Engram table:
 
 Required inputs:
   --gguf <FILE.gguf>          GSQ-RCO shard-1 trunk GGUF (read-only)
-  --engram <FILE.gguf>        INT8 (Q8_0) Engram / PLE table GGUF (`per_layer_token_embd.weight`, read-only)
+  --engram <FILE.gguf>        INT8 (Q8_0) Engram / PLE table GGUF (`per_layer_token_embd.weight`, read-only; optional with --no-ple)
 
 Options:
+  --no-ple                    Omit `per_layer_token_embd.weight` from the trunk pack (`meta.ple.embedded=false`) so multiple
+                              trunk packs can share one external `--ple-model` file at runtime (v14+ production layout)
   --sections-from <BASE>      Existing .basalt pack supplying `dflash2/data`, `mtp/*`, `vision/*`
                               (default: /mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt;
                                pass `none` to build with `--no-vision` and without copied drafter sections)
@@ -81,6 +84,7 @@ while [[ $# -gt 0 ]]; do
     --workers) WORKERS="${2:?--workers requires an integer}"; shift 2 ;;
     --report) REPORT_MD="${2:?--report requires a Markdown path}"; shift 2 ;;
     --manifest) MANIFEST_JSON="${2:?--manifest requires a JSON path}"; shift 2 ;;
+    --no-ple) NO_PLE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --skip-unit-tests) SKIP_UNIT_TESTS=1; shift ;;
     --force) FORCE=1; shift ;;
@@ -88,8 +92,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$TRUNK_GGUF" || -z "$ENGRAM_GGUF" ]]; then
-  echo "ERROR: Both --gguf <TRUNK.gguf> and --engram <ENGRAM-Q8_0.gguf> are required." >&2
+if [[ -z "$TRUNK_GGUF" || ( "$NO_PLE" -eq 0 && -z "$ENGRAM_GGUF" ) ]]; then
+  echo "ERROR: --gguf <TRUNK.gguf> and either --engram <ENGRAM-Q8_0.gguf> or --no-ple are required." >&2
   echo >&2
   usage >&2
   exit 2
@@ -99,7 +103,7 @@ if [[ ! -f "$TRUNK_GGUF" ]]; then
   echo "ERROR: Trunk GGUF not found: $TRUNK_GGUF" >&2
   exit 1
 fi
-if [[ ! -f "$ENGRAM_GGUF" ]]; then
+if [[ -n "$ENGRAM_GGUF" && ! -f "$ENGRAM_GGUF" ]]; then
   echo "ERROR: Engram GGUF not found: $ENGRAM_GGUF" >&2
   exit 1
 fi
@@ -127,18 +131,20 @@ trap cleanup EXIT
 echo "========================================================================"
 echo "[Stage 1/5] Pre-flight Read-Only Source & DEC_MOE Geometry Audit"
 echo "========================================================================"
-"$PY" - "$BASALT_DIR" "$TRUNK_GGUF" "$ENGRAM_GGUF" "$SECTIONS_FROM" "$MMPROJ_GGUF" "$OUT_PACK" "$WORK_DIR/preflight.json" <<'PYEOF'
+"$PY" - "$BASALT_DIR" "$TRUNK_GGUF" "$ENGRAM_GGUF" "$SECTIONS_FROM" "$MMPROJ_GGUF" "$OUT_PACK" "$WORK_DIR/preflight.json" "$NO_PLE" <<'PYEOF'
 import hashlib, json, os, re, struct, sys
 from collections import Counter
 from pathlib import Path
 
 basalt_dir = Path(sys.argv[1])
 trunk_p = Path(sys.argv[2]).resolve()
-engram_p = Path(sys.argv[3]).resolve()
+engram_arg = sys.argv[3]
+engram_p = Path(engram_arg).resolve() if engram_arg else None
 sec_from_arg = sys.argv[4]
 mmproj_arg = sys.argv[5]
 out_p = Path(sys.argv[6]).resolve()
 out_json = Path(sys.argv[7])
+no_ple = bool(int(sys.argv[8]))
 
 sys.path.insert(0, str(basalt_dir / "tools"))
 sys.path.insert(0, str(basalt_dir / "tools" / "convert"))
@@ -172,8 +178,8 @@ def load_dm_pairs(cuh_path: Path) -> set[tuple[int, int]]:
 DM_PAIRS = load_dm_pairs(basalt_dir / "src" / "models" / "qwen4exp" / "kernels" / "dec_moe.cuh")
 
 g_trunk = GGUFFile(trunk_p)
-g_eng = GGUFFile(engram_p)
-src_model = S.SourceModel([trunk_p, engram_p])
+g_eng = GGUFFile(engram_p) if (engram_p and not no_ple) else None
+src_model = S.SourceModel([trunk_p] if g_eng is None else [trunk_p, engram_p])
 kv = g_trunk.metadata
 arch = kv.get("general.architecture")
 if arch != "qwen4exp":
@@ -216,17 +222,30 @@ for l in range(n_trunk):
 if unsupported_pairs:
     raise SystemExit(f"PREFLIGHT FAIL: unsupported DEC_MOE expert pairs: {unsupported_pairs}")
 
-# Inspect Engram / PLE GGUF
-eng_tensors = {t.name: t for t in g_eng.tensors}
-if "per_layer_token_embd.weight" not in eng_tensors:
-    raise SystemExit(f"PREFLIGHT FAIL: {engram_p} lacks 'per_layer_token_embd.weight' (found: {list(eng_tensors)})")
-t_ple = eng_tensors["per_layer_token_embd.weight"]
-ple_bytes = t_ple.expected_bytes()
-eng_size = engram_p.stat().st_size
-if ple_bytes is None or g_eng.data_start + t_ple.offset + ple_bytes > eng_size:
-    raise SystemExit(f"PREFLIGHT FAIL: per_layer_token_embd.weight in {engram_p} is truncated or unsupported")
-if t_ple.type_name not in ("IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16"):
-    raise SystemExit(f"PREFLIGHT FAIL: unsupported PLE type {t_ple.type_name} (PleTable supports IQ4_NL/Q5_0/Q5_1/Q8_0/BF16)")
+# Inspect Engram / PLE GGUF (unless --no-ple shared-PLE trunk mode is active)
+engram_info = None
+if g_eng is not None:
+    eng_tensors = {t.name: t for t in g_eng.tensors}
+    if "per_layer_token_embd.weight" not in eng_tensors:
+        raise SystemExit(f"PREFLIGHT FAIL: {engram_p} lacks 'per_layer_token_embd.weight' (found: {list(eng_tensors)})")
+    t_ple = eng_tensors["per_layer_token_embd.weight"]
+    ple_bytes = t_ple.expected_bytes()
+    eng_size = engram_p.stat().st_size
+    if ple_bytes is None or g_eng.data_start + t_ple.offset + ple_bytes > eng_size:
+        raise SystemExit(f"PREFLIGHT FAIL: per_layer_token_embd.weight in {engram_p} is truncated or unsupported")
+    if t_ple.type_name not in ("IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16"):
+        raise SystemExit(f"PREFLIGHT FAIL: unsupported PLE type {t_ple.type_name} (PleTable supports IQ4_NL/Q5_0/Q5_1/Q8_0/BF16)")
+    engram_info = {
+        "path": str(engram_p),
+        "name": engram_p.name,
+        "size_bytes": eng_size,
+        "fingerprint": fast_fp(engram_p),
+        "tensor_count": len(g_eng.tensors),
+        "ple_type": t_ple.type_name,
+        "ple_type_id": t_ple.type_id,
+        "ple_shape": [int(x) for x in t_ple.shape],
+        "ple_bytes": ple_bytes,
+    }
 
 mmproj_info = None
 if mmproj_arg:
@@ -302,17 +321,8 @@ info = {
         "qsa_kv_types": qsa_kv_types,
         "expert_layers": expert_layers,
     },
-    "engram": {
-        "path": str(engram_p),
-        "name": engram_p.name,
-        "size_bytes": eng_size,
-        "fingerprint": fast_fp(engram_p),
-        "tensor_count": len(g_eng.tensors),
-        "ple_type": t_ple.type_name,
-        "ple_type_id": t_ple.type_id,
-        "ple_shape": [int(x) for x in t_ple.shape],
-        "ple_bytes": ple_bytes,
-    },
+    "no_ple": no_ple,
+    "engram": engram_info,
     "sections_from": base_info,
     "mmproj": mmproj_info,
     "dm_pairs_count": len(DM_PAIRS),
@@ -322,7 +332,10 @@ info = {
 out_json.write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
 print(f"  Trunk GGUF   : {trunk_p.name} ({trunk_p.stat().st_size / (1<<30):.3f} GiB, {len(g_trunk.tensors)} raw tensors, {n_trunk} trunk layers)")
 print(f"  Output Head  : {info['trunk']['output_weight_type']} | Token Embd: {info['trunk']['token_embd_type']} | Expert Layers Checked: {len(expert_layers)}/{n_trunk} DEC_MOE OK ({len(DM_PAIRS)} engine pairs)")
-print(f"  Engram GGUF  : {engram_p.name} ({t_ple.type_name}, shape={list(t_ple.shape)}, {ple_bytes / (1<<30):.3f} GiB)")
+if engram_info:
+    print(f"  Engram GGUF  : {engram_info['name']} ({engram_info['ple_type']}, shape={engram_info['ple_shape']}, {engram_info['ple_bytes'] / (1<<30):.3f} GiB)")
+else:
+    print("  Engram Mode  : --no-ple (omitted from trunk pack; external --ple-model required at runtime)")
 if mmproj_info:
     print(f"  Vision mmproj: {mmproj_info['name']} ({mmproj_info['size_bytes'] / (1<<20):.1f} MiB, projector={mmproj_info['projector_type']}, proj_dim={mmproj_info['projection_dim']})")
 if base_info:
@@ -342,9 +355,13 @@ CONV_COMMON_ARGS=(
   "$BASALT_DIR/tools/convert/convert.py"
   --compat-bf16
   --gguf "$TRUNK_GGUF"
-  --gguf "$ENGRAM_GGUF"
-  --out "$OUT_PACK"
 )
+if [[ "$NO_PLE" -eq 1 ]]; then
+  CONV_COMMON_ARGS+=(--no-ple)
+else
+  CONV_COMMON_ARGS+=(--gguf "$ENGRAM_GGUF")
+fi
+CONV_COMMON_ARGS+=(--out "$OUT_PACK")
 if [[ "$SECTIONS_FROM" == "none" ]]; then
   if [[ -n "$MMPROJ_GGUF" ]]; then
     CONV_COMMON_ARGS+=(--mmproj "$MMPROJ_GGUF")
@@ -421,10 +438,11 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   echo "========================================================================"
   T1="$(date +%s)"
   set +e
+  VERIFY_GGUF_ARGS=(--gguf "$TRUNK_GGUF")
+  [[ "$NO_PLE" -eq 0 ]] && VERIFY_GGUF_ARGS+=(--gguf "$ENGRAM_GGUF")
   "$PY" "$BASALT_DIR/tools/convert/convert.py" \
     --verify "$OUT_PACK" \
-    --gguf "$TRUNK_GGUF" \
-    --gguf "$ENGRAM_GGUF" \
+    "${VERIFY_GGUF_ARGS[@]}" \
     --workers "$WORKERS" | tee "$WORK_DIR/verify.log"
   VERIFY_RC=${PIPESTATUS[0]}
   set -e
@@ -492,13 +510,22 @@ invariants.append({
     "detail": f"output.weight={trunk['output_weight_type']}, token_embd.weight={trunk['token_embd_type']}, QSA BF16 K/V layers={qsa_bf16_count}/{len(trunk['qsa_kv_types'])}",
 })
 
-inv_ple_src = engram["ple_type"] == "Q8_0" and len(engram["ple_shape"]) == 2 and engram["ple_shape"][0] == 128
-invariants.append({
-    "id": "INV-3",
-    "name": "INT8 (Q8_0) Engram / PLE 词表几何与完整性",
-    "passed": bool(inv_ple_src),
-    "detail": f"type={engram['ple_type']}, shape={engram['ple_shape']}, bytes={engram['ple_bytes']} ({engram['ple_bytes']/(1<<30):.3f} GiB)",
-})
+no_ple_mode = bool(pf.get("no_ple"))
+if no_ple_mode:
+    invariants.append({
+        "id": "INV-3",
+        "name": "共享 Engram (--no-ple) 纯净主干模式检查",
+        "passed": engram is None,
+        "detail": "--no-ple enabled; per_layer_token_embd.weight omitted for external --ple-model sharing",
+    })
+else:
+    inv_ple_src = bool(engram) and engram["ple_type"] == "Q8_0" and len(engram["ple_shape"]) == 2 and engram["ple_shape"][0] == 128
+    invariants.append({
+        "id": "INV-3",
+        "name": "INT8 (Q8_0) Engram / PLE 词表几何与完整性",
+        "passed": bool(inv_ple_src),
+        "detail": f"type={engram['ple_type']}, shape={engram['ple_shape']}, bytes={engram['ple_bytes']} ({engram['ple_bytes']/(1<<30):.3f} GiB)",
+    })
 
 if base_info is not None:
     vocab_note = (f"pack mtp/draft_vocab={base_info['mtp_draft_vocab_rows']} rows"
@@ -562,12 +589,20 @@ if not is_dry and out_pack.is_file():
         "passed": bool(all_aligned and len(sec_rows) >= 12),
         "detail": f"sections={len(sec_rows)}, all_2mib_aligned={all_aligned}, total_gib={out_pack.stat().st_size/(1<<30):.3f}",
     })
-    invariants.append({
-        "id": "INV-6",
-        "name": "Q8_0 Engram 未被 --sections-from 覆盖且字节级落盘一致",
-        "passed": bool(ple_meta and ple_meta.get("type") == engram["ple_type"] and ple_meta.get("bytes") == engram["ple_bytes"]),
-        "detail": f"meta.tensors['per_layer_token_embd.weight']={ple_meta}",
-    })
+    if no_ple_mode:
+        invariants.append({
+            "id": "INV-6",
+            "name": "--no-ple 主干包不内嵌 PLE 张量且记录 meta.ple.embedded=false",
+            "passed": bool(ple_meta is None and (meta.get("ple") or {}).get("embedded") is False),
+            "detail": f"meta.ple={meta.get('ple')}, has_ple_tensor={ple_meta is not None}",
+        })
+    else:
+        invariants.append({
+            "id": "INV-6",
+            "name": "Q8_0 Engram 未被 --sections-from 覆盖且字节级落盘一致",
+            "passed": bool(ple_meta and ple_meta.get("type") == engram["ple_type"] and ple_meta.get("bytes") == engram["ple_bytes"]),
+            "detail": f"meta.tensors['per_layer_token_embd.weight']={ple_meta}",
+        })
     if base_info is not None:
         want_vis = bool(mmproj_info or base_info.get("has_vision_mmproj"))
         vis_ok = (not want_vis) or ("vision/mmproj" in mf.sections and bool(meta.get("vision")))
@@ -621,7 +656,10 @@ md.append("")
 md.append("| 角色 | 文件名 | 大小 (GiB) | 首尾 64 MiB + 长度 SHA-256 指纹 |")
 md.append("| :--- | :--- | ---: | :--- |")
 md.append(f"| 主干 GGUF (`--gguf`) | `{trunk['name']}` | `{trunk['size_bytes']/(1<<30):.3f}` | `{trunk['fingerprint']}` |")
-md.append(f"| Engram 词表 (`--engram`) | `{engram['name']}` | `{engram['size_bytes']/(1<<30):.3f}` | `{engram['fingerprint']}` |")
+if engram:
+    md.append(f"| Engram 词表 (`--engram`) | `{engram['name']}` | `{engram['size_bytes']/(1<<30):.3f}` | `{engram['fingerprint']}` |")
+else:
+    md.append("| Engram 词表 (`--no-ple`) | `(运行时通过 --ple-model 外部共享)` | `0.000` | `—` |")
 if mmproj_info:
     md.append(f"| 视觉投影器 (`--mmproj`) | `{mmproj_info['name']}` | `{mmproj_info['size_bytes']/(1<<30):.3f}` | `{mmproj_info['fingerprint']}` |")
 if base_info:

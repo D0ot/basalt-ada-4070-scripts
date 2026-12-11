@@ -699,13 +699,21 @@ patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
 tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
 assert len(patches) >= 52, f"Expected >= 52 orthogonal topic patches (0001..NNNN) in patch/, found {len(patches)}"
 if (basalt_dir / ".git").exists():
+    br_res = subprocess.run(
+        ["git", "-C", str(basalt_dir), "symbolic-ref", "--quiet", "--short", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    eng_br = br_res.stdout.strip() if br_res.returncode == 0 else ""
     rev = subprocess.run(
         ["git", "-C", str(basalt_dir), "rev-list", "--count", "620095845f868e4cb618fd3e092905a35fe31ecb..HEAD"],
         capture_output=True, text=True, check=False,
     )
     if rev.returncode == 0 and rev.stdout.strip().isdigit():
         exp_n = int(rev.stdout.strip())
-        assert len(patches) == exp_n, f"patch/ count ({len(patches)}) != Basalt-Ada commits above 620095845f86 ({exp_n})"
+        if "-fix" in eng_br:
+            assert len(patches) <= exp_n, f"patch/ count ({len(patches)}) > Basalt-Ada fix branch commits ({exp_n})"
+        else:
+            assert len(patches) == exp_n, f"patch/ count ({len(patches)}) != Basalt-Ada commits above 620095845f86 ({exp_n})"
 for idx, pat in enumerate(patches, start=1):
     assert pat.name.startswith(f"{idx:04d}-"), f"Patch sequence gap at {pat.name} (expected {idx:04d}-*)"
 assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
@@ -777,7 +785,7 @@ print(f"OK: {len(mods)} Python test modules (migrations + tools + serve) passed 
 PYPAR
 }
 
-run_gate "migrations, tools & serve Python unit tests (all 125 modules isolated)" gate_python_unit_suite
+run_gate "migrations, tools & serve Python unit tests (all 126 modules isolated)" gate_python_unit_suite
 
 run_gate "run-qwen4.sh SIGTERM forwarding + TMP_CFG/LOG_FILE cleanup self-test" "$PY" - "$ROOT" <<'PYEOF'
 import os, pathlib, signal, subprocess, tempfile, time
@@ -965,9 +973,11 @@ PYRUN
 
   if command -v g++ >/dev/null 2>&1; then
     for src in "$BASALT_DIR"/src/platform/*.cpp; do
-      g++ -std=c++20 -O2 -Wall -Wextra -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" -c "$src" -o "$tdir/obj/$(basename "${src%.cpp}").o"
+      g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" -c "$src" -o "$tdir/obj/$(basename "${src%.cpp}").o"
     done
     ar rcs "$tdir/libplatform.a" "$tdir"/obj/*.o
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/platform/env_test.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/platform_env_test"
+    "$tdir/platform_env_test"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/conversation_cache_test.cpp" -o "$tdir/conversation_cache_test"
     "$tdir/conversation_cache_test"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/conversation_memory_test.cpp" "$BASALT_DIR/src/core/conversation_memory.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/conversation_memory_test"
@@ -980,7 +990,7 @@ PYRUN
     "$tdir/dual_dflash2_plan_test"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/v20_fix1_host_test.cpp" "$BASALT_DIR/src/spec/draft_policy.cpp" -o "$tdir/v20_fix1_host_test"
     "$tdir/v20_fix1_host_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp" -o "$tdir/nvfp4_idx_fp8_host_test"
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/nvfp4_idx_fp8_host_test"
     "$tdir/nvfp4_idx_fp8_host_test"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/load/ple_io_test.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/ple_io_test"
     "$tdir/ple_io_test"
@@ -993,7 +1003,7 @@ PYRUN
   fi
 }
 
-run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/PLE-Q8_0 unit suite (11 binaries)" gate_host_cpp_unit_suite
+run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/PLE-Q8_0 unit suite (12 binaries)" gate_host_cpp_unit_suite
 fi
 
 if [[ "$STAGE0_ONLY" -eq 1 ]]; then
@@ -1011,7 +1021,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
 
   REQ_STAGE1_BINS=(
-    dual_dflash2_plan_test v20_fix1_host_test nvfp4_idx_fp8_host_test ple_q5_1_parity ple_bf16_parity
+    platform_env_test dual_dflash2_plan_test v20_fix1_host_test nvfp4_idx_fp8_host_test ple_q5_1_parity ple_bf16_parity
     iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
     dequant_f16_parity elementwise_parity quantize_act_parity dense_ops_parity dense_tc_parity bf16_gemv_parity
     gqa_attn_parity rope_parity
@@ -1041,6 +1051,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   if [[ -d "$BUILD_DIR/CMakeFiles" && -f "$BASALT_DIR/tools/check_isa_isolation.py" ]]; then
     run_gate "check_isa_isolation.py (zero EVEX/AVX-512 leakage outside isolated AVX-512 TUs)" "$PY" "$BASALT_DIR/tools/check_isa_isolation.py" "$BUILD_DIR"
   fi
+  run_gate "platform_env_test (cross-platform latched BASALT_* parser + active override registry)" "$(require_test_bin platform_env_test)"
   run_gate "dual_dflash2_plan_test (dual-constant 8/16 + 8+8 & 8+3 batch_round + 3-store ctx_rows + DraftPolicy)" "$(require_test_bin dual_dflash2_plan_test)"
   run_gate "v20_fix1_host_test (QSA prefill plan + folded admit_draft + persistent DraftPolicy + wide sampler tail)" "$(require_test_bin v20_fix1_host_test)"
   run_gate "nvfp4_idx_fp8_host_test (NVFP4/FP8 E4M3 host precision contract)" "$(require_test_bin nvfp4_idx_fp8_host_test)"

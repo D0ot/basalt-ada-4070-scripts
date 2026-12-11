@@ -1435,7 +1435,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Evaluate Basalt relaxed-drafting accuracy vs decode throughput.")
     ap.add_argument("--self-test", action="store_true", help="Compile & run all 8 golden C++20 reference harnesses and unit checks offline.")
     ap.add_argument("--mode", default="gsq", help="run-qwen4.sh preset mode (default: gsq)")
-    ap.add_argument("--build", default="v12", help="Basalt-Ada build version directory (default: v12)")
+    ap.add_argument("--build", default="v20", help="Basalt-Ada build version directory (default: v20)")
     ap.add_argument("--port", type=int, default=18095, help="Temporary local HTTP port (default: 18095)")
     ap.add_argument("--rds", default="0.0,0.40,0.35,0.30,0.20", help="Comma-separated relaxed-drafting thresholds (0.0 = lossless)")
     ap.add_argument("--seeds", default="42,43,44,45,46", help="Comma-separated integer seeds")

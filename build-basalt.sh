@@ -30,6 +30,7 @@ Options:
   --no-activate           Keep current Basalt-Ada/bin/* untouched after archiving build-v<N>
   --allow-mismatch        Allow building even if scripts repo & Basalt-Ada branches differ
   --models "<list>"       Override BASALT_MODELS (default: "qwen4exp;inkling2")
+  --basalt-version <ver>  Override CMake -DBASALT_VERSION stamped into --version (or set BASALT_BUILD_VERSION)
   --cuda-root <dir>       Override CUDA toolkit root (default: CUDA_ROOT/CUDA_HOME, /opt/cuda, /usr/local/cuda, or PATH nvcc)
   --cuda-arch <arch>      Override CMAKE_CUDA_ARCHITECTURES (default: 89)
   --gcc-version <N>       Override GCC/G++ major version (default: auto-detect highest nvcc-supported gcc-N/g++-N)
@@ -187,6 +188,7 @@ FROM_BUILD="build-ada"
 CUDA_ROOT="${CUDA_ROOT:-}"
 CUDA_ARCH="${CUDA_ARCH:-89}"
 GCC_VERSION="${GCC_VERSION:-}"
+BASALT_BUILD_VERSION="${BASALT_BUILD_VERSION:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -205,7 +207,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --snapshot-bin)
       ACTION="snapshot"
-      VER="$(normalize_ver "${2:?--snapshot-bin requires a version like v8}")"
+      VER="$(normalize_ver "${2:?--snapshot-bin requires a version like v20}")"
       shift 2
       ;;
     --from-build)
@@ -230,6 +232,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --models)
       MODELS="${2:?--models requires a semicolon-separated model list}"
+      shift 2
+      ;;
+    --basalt-version)
+      BASALT_BUILD_VERSION="${2:?--basalt-version requires a version string (e.g. 0.5.7-v20)}"
       shift 2
       ;;
     --cuda-root)
@@ -399,6 +405,10 @@ if [[ -d "$BIN_DIR" ]]; then
 fi
 
 echo "[build-basalt] Configuring build-$VER (Basalt-Ada=$ENGINE_BR@$ENGINE_SHA, scripts=$SCRIPTS_BR@$SCRIPTS_SHA, testing=$TESTING_FLAG, cuda=$CUDA_ROOT, arch=$CUDA_ARCH, cxx=$CXX_COMPILER)"
+CMAKE_EXTRA_VER=()
+if [[ -n "$BASALT_BUILD_VERSION" ]]; then
+  CMAKE_EXTRA_VER+=("-DBASALT_VERSION=${BASALT_BUILD_VERSION}")
+fi
 cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
@@ -409,6 +419,7 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_CUDA_HOST_COMPILER="$CXX_COMPILER" \
   -DWERROR=OFF \
   -DBUILD_TESTING="$TESTING_FLAG" \
+  "${CMAKE_EXTRA_VER[@]}" \
   "-DBASALT_MODELS=${MODELS}"
 
 # Build shipped binaries + the complete Qwen4-35B-A3B / Flash-Next unit, CPU SIMD, PLE/Direct-IO,
@@ -428,7 +439,7 @@ if [[ "$TESTING_FLAG" == "ON" ]]; then
     prefill_layout_test prefill_fused_iq_test prefill_fused_moe_test
     sampler_parity logprobs_parity elementwise_parity dequant_f16_parity quantize_act_parity iq_parity iq_multi_parity
     grammar_guard_test iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
-    draft_policy_test platform_system_test tokenizer_test
+    draft_policy_test platform_system_test platform_env_test tokenizer_test
     ple_reader_test ple_reader_ram_test ple_q5_1_parity ple_bf16_parity ple_win_parity ple_key_rows_parity
     prefill_mmq_kq_test prefill_mmq_iq1s_test
     qsa_parity qsa_scores_parity dual_dflash2_plan_test v20_fix1_host_test qsa_topk_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
@@ -454,6 +465,7 @@ done
 
 cat > "$BUILD_DIR/BUILD_INFO.txt" <<EOF
 version=$VER
+basalt_version=${BASALT_BUILD_VERSION:-default}
 engine_branch=$ENGINE_BR
 engine_commit=$ENGINE_SHA
 scripts_branch=$SCRIPTS_BR

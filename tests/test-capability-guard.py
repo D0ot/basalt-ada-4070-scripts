@@ -14,7 +14,7 @@ Closes two critical engineering blind spots:
 Four orthogonal capability defense stages:
   Stage 1 - Greedy Token, Batch, Speculative T-Width, .bcs Snapshot & Cross-Version Identity:
             (1A) Basalt-Ada/tools/batch_identity.py (batch=1 vs batch=2 alone vs batch=2 concurrent)
-                 under --kv int8 --qsa-idx fp8 at temperature=0 (batch windows support int8/fp16 KV).
+                 under --kv int8 --qsa-idx fp8 at temperature=0 (batch windows support int8/fp16/nvfp4 KV).
             (1B) Speculative window invariance (--spec 0 pure AR vs --spec 8 multi-token verify)
                  and disk .bcs (format=36, nvfp4+fp8) park -> cold-restart -> reload greedy equivalence
                  with strict RESUME >= 8400 & log restore assertion.
@@ -41,8 +41,8 @@ Four orthogonal capability defense stages:
 Usage:
   chmod +x tests/test-capability-guard.py
   ./tests/test-capability-guard.py --self-test
-  ./tests/test-capability-guard.py --build v16 --tier gsq
-  ./tests/test-capability-guard.py --build v16 --tier gsq --quick
+  ./tests/test-capability-guard.py --build v20 --tier gsq
+  ./tests/test-capability-guard.py --build v20 --tier gsq --quick
   # Historical backtracking against pristine upstream 620095845f86 on an embedded-PLE IQ4 pack:
   ./tests/test-capability-guard.py --build v16 --tier iq4 \
     --ref-engine Basalt-Ada/build-v0-upstream/basalt \
@@ -1589,7 +1589,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Standalone capability & historical backtracking guard suite for Basalt-Ada.")
     ap.add_argument("--self-test", action="store_true", help="Run offline math, NaN-injection & gate unit tests and exit.")
     ap.add_argument("--root", default="", help="Path to basalt-ada workspace root (auto-detected by default).")
-    ap.add_argument("--build", default="v16", help="Candidate Basalt-Ada build selector or binary path (default: v16).")
+    ap.add_argument("--build", default="v20", help="Candidate Basalt-Ada build selector or binary path (default: v20).")
     ap.add_argument("--tier", choices=("gsq", "iq4", "q5"), default="gsq", help="Model tier to audit (default: gsq).")
     ap.add_argument("--ref-engine", default="", help="Optional historical/upstream engine binary or build selector (e.g. v0-upstream, v12, v14).")
     ap.add_argument("--ref-model", default="", help="Optional embedded-PLE .basalt path for historical --ref-engine builds pre-patch/0016.")

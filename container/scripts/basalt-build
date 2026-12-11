@@ -11,6 +11,7 @@ CUDA_ARCH="${CUDA_ARCH:-89}"
 BASALT_MODELS="${BASALT_MODELS:-qwen4exp;inkling2}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 BUILD_TESTING="${BUILD_TESTING:-OFF}"
+BASALT_BUILD_VERSION="${BASALT_BUILD_VERSION:-}"
 USE_CCACHE="${USE_CCACHE:-0}"
 JOBS="${JOBS:-$(nproc)}"
 
@@ -33,6 +34,7 @@ Options:
   --no-tests              Set BUILD_TESTING=OFF
   --all-models            Build all supported models (BASALT_MODELS=all)
   --models LIST           Custom BASALT_MODELS list (default: "qwen4exp;inkling2")
+  --basalt-version VER    Custom -DBASALT_VERSION string reported by --version (or BASALT_BUILD_VERSION)
   --arch CC               CUDA architecture (default: 89)
   --build-type TYPE       Release | RelWithDebInfo | Debug (default: Release)
   --ccache                Enable ccache for C/C++ host compilation
@@ -57,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --no-tests) BUILD_TESTING=OFF; RECONFIGURE=1; shift ;;
     --all-models) BASALT_MODELS="all"; RECONFIGURE=1; shift ;;
     --models) BASALT_MODELS="${2:?--models requires a value}"; RECONFIGURE=1; shift 2 ;;
+    --basalt-version) BASALT_BUILD_VERSION="${2:?--basalt-version requires a value}"; RECONFIGURE=1; shift 2 ;;
     --arch) CUDA_ARCH="${2:?--arch requires a value}"; RECONFIGURE=1; shift 2 ;;
     --build-type) BUILD_TYPE="${2:?--build-type requires a value}"; RECONFIGURE=1; shift 2 ;;
     --ccache) USE_CCACHE=1; RECONFIGURE=1; shift ;;
@@ -102,6 +105,9 @@ if [[ ! -f "$BUILD_DIR/build.ninja" || "$RECONFIGURE" -eq 1 ]]; then
     "-DBUILD_TESTING=$BUILD_TESTING"
     "-DBASALT_MODELS=$BASALT_MODELS"
   )
+  if [[ -n "$BASALT_BUILD_VERSION" ]]; then
+    CMAKE_ARGS+=("-DBASALT_VERSION=$BASALT_BUILD_VERSION")
+  fi
   if [[ "$USE_CCACHE" -eq 1 ]] && command -v ccache >/dev/null 2>&1; then
     mkdir -p "${CCACHE_DIR:-$CONTAINER_DIR/ccache}"
     CMAKE_ARGS+=(

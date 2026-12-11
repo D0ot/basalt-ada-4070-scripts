@@ -7,7 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BASALT_DIR="${BASALT_DIR:-$ROOT/Basalt-Ada}"
-BUILD_VER="${BUILD_VER:-v12}"
+BUILD_VER="${BUILD_VER:-v20}"
 BUILD_DIR="${BUILD_DIR:-$BASALT_DIR/build-${BUILD_VER#iter/}}"
 PY="$BASALT_DIR/.venv/bin/python"
 [[ -x "$PY" ]] || PY="python3"
