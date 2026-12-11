@@ -1,0 +1,636 @@
+From e8c394422a3c417c54ce5b4e525d9c7050651e50 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 17:22:57 +0000
+Subject: [PATCH] refactor,fix,test(qwen4exp,tools,serve): sink active_geometry
+ to kernels, harden pack/scorer checks, and fix answer_now race
+
+- qwen4exp/kernels & CMake: move ModelGeometry, active_geometry(), and
+  set_active_geometry() from decode/layout.{hpp,cpp} down into
+  kernels/geometry.{hpp,cpp} inside model_qwen4exp_kernels (re-exported by
+  decode/layout.hpp), severing the upward kernels/moe_fused -> engine symbol
+  dependency and dropping model_qwen4exp_engine from 10 lightweight kernel
+  parity/bench executables.
+- q80_vhead: accept default CUDA stream (stream == nullptr) in
+  q80p_mmvq_rows_multi consistently with q80p_pack/mmvq/vhead, document
+  q80p_supported's 1..8 single-wave/split-head contract, and add nullptr
+  stream coverage in q80_vhead_parity.
+- dense_tc_parity: replace positional magic indices into the 57-entry CASES[]
+  table with exact case_by_name() lookups across main(), bench(), and bench_pair().
+- tools/convert & quality_suite: enforce 4096-byte offset alignment on mtp/gguf
+  in verify_pack.py (with negative regression test in test_convert_hy4flash.py)
+  and raise an explicit ModuleNotFoundError in score.py when safetensors is absent.
+- serve/tests: bound post-response wait for handler _end_request() -> live.close()
+  in test_answer_now.test_by_the_clients_request_id to eliminate parallel teardown races.
+---
+ CMakeLists.txt                                | 22 +++----
+ .../basalt/models/qwen4exp/decode/layout.hpp  | 54 +----------------
+ .../models/qwen4exp/kernels/geometry.hpp      | 60 +++++++++++++++++++
+ .../models/qwen4exp/kernels/q80_vhead.hpp     |  2 +
+ serve/tests/test_answer_now.py                |  6 +-
+ src/models/qwen4exp/decode/layout.cpp         | 11 ----
+ src/models/qwen4exp/kernels/fused_gr.cu       |  2 +-
+ src/models/qwen4exp/kernels/geometry.cpp      | 20 +++++++
+ src/models/qwen4exp/kernels/hc_fused.cu       |  2 +-
+ src/models/qwen4exp/kernels/q80_vhead.cu      |  2 +-
+ .../qwen4exp/kernels/s2_expert_grouped.cu     |  2 +-
+ src/models/qwen4exp/prefill/moe_fused.cu      |  2 +-
+ src/models/qwen4exp/prefill/moe_fused_iq.cu   |  2 +-
+ src/models/qwen4exp/qwen4exp.cmake            |  1 +
+ .../qwen4exp/kernels/dense_tc_parity.cpp      | 24 +++++---
+ .../qwen4exp/kernels/q80_vhead_parity.cpp     | 21 ++++++-
+ tools/convert/test_convert_hy4flash.py        | 16 +++++
+ tools/convert/verify_pack.py                  |  4 +-
+ tools/quality_suite/score.py                  |  6 ++
+ tools/quality_suite/test_score.py             | 10 ++++
+ 20 files changed, 176 insertions(+), 93 deletions(-)
+ create mode 100644 include/basalt/models/qwen4exp/kernels/geometry.hpp
+ create mode 100644 src/models/qwen4exp/kernels/geometry.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fa4df18..b396fbe 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1387,15 +1387,15 @@ basalt_gpu_test(NAME shared_expert_parity COMMAND shared_expert_parity --selftes
+ # the MoE half of a decode layer: the engine's launch sequence against the persistent experts kernel (GPU, synthetic)
+ add_executable(pk_moe_bench tests/models/qwen4exp/kernels/pk_moe_bench.cpp)
+ target_include_directories(pk_moe_bench PRIVATE ${_gpu_include_directories})
+-target_link_libraries(pk_moe_bench PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
++target_link_libraries(pk_moe_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ 
+ add_executable(hc_fused_parity tests/models/qwen4exp/kernels/hc_fused_parity.cpp)
+ target_include_directories(hc_fused_parity PRIVATE ${_gpu_include_directories})
+-target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
++target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME hc_fused_parity COMMAND hc_fused_parity 20 1 8 --check-only --stress 200)
+ add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp)
+ target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
+-target_link_libraries(mid_chain_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
++target_link_libraries(mid_chain_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME mid_chain_parity COMMAND mid_chain_parity 20)
+ set_tests_properties(mid_chain_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+ # mid_chain with one SM held (mid_chain_parity --hold), built with a short wait bound: below it the launch waits for the
+@@ -1403,7 +1403,7 @@ set_tests_properties(mid_chain_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
+ add_executable(mid_chain_hold tests/models/qwen4exp/kernels/mid_chain_parity.cpp src/models/qwen4exp/kernels/mid_chain.cu)
+ target_include_directories(mid_chain_hold PRIVATE ${_gpu_include_directories})
+ target_compile_definitions(mid_chain_hold PRIVATE MKB_NS=200000000ull)
+-target_link_libraries(mid_chain_hold PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
++target_link_libraries(mid_chain_hold PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME mid_chain_hold COMMAND mid_chain_hold 1 --hold 50)
+ basalt_gpu_test(NAME mid_chain_hold_abort COMMAND mid_chain_hold 1 --hold 600)
+ set_tests_properties(mid_chain_hold mid_chain_hold_abort PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+@@ -1414,7 +1414,7 @@ basalt_gpu_test(NAME qsa_mid_parity COMMAND qsa_mid_parity)
+ set_tests_properties(qsa_mid_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+ add_executable(gr_parity tests/models/qwen4exp/kernels/gr_parity.cpp)
+ target_include_directories(gr_parity PRIVATE ${_gpu_include_directories})
+-target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
++target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME gr_parity COMMAND gr_parity --selftest)
+ 
+ add_executable(gdn_parity tests/models/qwen4exp/kernels/gdn_parity.cpp)
+@@ -1629,14 +1629,14 @@ target_link_libraries(q4_attn_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtim
+ basalt_gpu_test(NAME q4_attn_bench COMMAND q4_attn_bench)
+ add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
+ target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
+-target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
++target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
+ 
+ # The per-hit and grouped expert kernels vs the reference ones, bitwise (GPU, synthetic, no model).
+ # `--bench` adds timings on engine-like shapes.
+ add_executable(s2_expert_grouped_parity tests/models/qwen4exp/kernels/s2_expert_grouped_parity.cpp)
+ target_include_directories(s2_expert_grouped_parity PRIVATE ${_gpu_include_directories})
+-target_link_libraries(s2_expert_grouped_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine ${_gpu_runtime_target})
++target_link_libraries(s2_expert_grouped_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME s2_expert_grouped_parity COMMAND s2_expert_grouped_parity --selftest)
+ endif()
+ 
+@@ -2090,7 +2090,7 @@ target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share)
+ add_library(model_qwen4exp_moe_fused STATIC src/models/qwen4exp/prefill/moe_fused.cu src/models/qwen4exp/prefill/moe_fused_iq.cu)
+ target_include_directories(model_qwen4exp_moe_fused PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+ target_compile_options(model_qwen4exp_moe_fused PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+-target_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq ${_gpu_runtime_target})
++target_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq model_qwen4exp_kernels ${_gpu_runtime_target})
+ target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
+ endif()
+ # a prompt chunk's products against FP8 E4M3 weights on the FP8 tensor cores (W8A8)
+@@ -2152,12 +2152,12 @@ if(BUILD_TESTING)
+   if(BASALT_MODEL_QWEN4EXP)
+   # the fused int8 experts against a double-precision reference and the MMQ path (exit 77 without int8 tensor cores)
+   add_executable(prefill_fused_moe_test tests/models/qwen4exp/prefill/prefill_fused_moe_test.cpp)
+-  target_link_libraries(prefill_fused_moe_test PRIVATE model_qwen4exp_moe_fused model_qwen4exp_engine ${_gpu_runtime_target})
++  target_link_libraries(prefill_fused_moe_test PRIVATE model_qwen4exp_moe_fused ${_gpu_runtime_target})
+   basalt_gpu_test(NAME prefill_fused_moe_test COMMAND prefill_fused_moe_test)
+   set_tests_properties(prefill_fused_moe_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+   # the same for the native packs' formats (IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS, down Q2_0 IQ4_NL)
+   add_executable(prefill_fused_iq_test tests/models/qwen4exp/prefill/prefill_fused_iq_test.cpp)
+-  target_link_libraries(prefill_fused_iq_test PRIVATE model_qwen4exp_moe_fused model_qwen4exp_engine ${_gpu_runtime_target})
++  target_link_libraries(prefill_fused_iq_test PRIVATE model_qwen4exp_moe_fused ${_gpu_runtime_target})
+   basalt_gpu_test(NAME prefill_fused_iq_test COMMAND prefill_fused_iq_test)
+   set_tests_properties(prefill_fused_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+   endif()
+@@ -2268,7 +2268,7 @@ if(BUILD_TESTING)
+   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
+   add_executable(dec_moe_parity tests/models/qwen4exp/kernels/dec_moe_parity.cpp)
+   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
+-  target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_engine artifact ggml_quants ${_gpu_runtime_target})
++  target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels kernels_cpu artifact ggml_quants ${_gpu_runtime_target})
+   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
+   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
+   basalt_gpu_test(NAME dec_moe_parity_kq_35b COMMAND dec_moe_parity --kq --35b)
+diff --git a/include/basalt/models/qwen4exp/decode/layout.hpp b/include/basalt/models/qwen4exp/decode/layout.hpp
+index 80222c3..febd600 100644
+--- a/include/basalt/models/qwen4exp/decode/layout.hpp
++++ b/include/basalt/models/qwen4exp/decode/layout.hpp
+@@ -16,65 +16,13 @@
+ #pragma once
+ 
+ #include "basalt/core/weights.hpp"
++#include "basalt/models/qwen4exp/kernels/geometry.hpp"
+ 
+ #include <cstdint>
+ #include <string>
+ 
+ namespace basalt::core {
+ 
+-/// The model's geometry, taken from the model definition and the artifact's own metadata.  Every field here
+-/// is a number a kernel depends on, so a change is a change to a kernel contract and not a tuning knob.
+-struct ModelGeometry {
+-    int64_t n_embd = 2560;
+-    int64_t n_layers = 48;
+-    int64_t qsa_interval = 4;      ///< every 4th layer is full attention: layers 3, 7, ... 47
+-
+-    // GDN (36 layers)
+-    int64_t ssm_state_size = 128;
+-    int64_t ssm_k_heads = 16;
+-    int64_t ssm_v_heads = 48;
+-    int64_t ssm_d_conv = 4;
+-    int64_t ssm_conv_channels = 10240;   ///< 2*128*16 + 128*48
+-    int64_t ssm_value_dim = 6144;        ///< 128 * 48
+-
+-    // QSA (12 layers)
+-    int64_t n_head = 24;
+-    int64_t n_head_kv = 2;
+-    int64_t head_dim = 256;
+-    int64_t idx_q_heads = 4;
+-    int64_t idx_key_dim = 128;
+-
+-    // gated residual, on every layer
+-    int64_t hc = 4;
+-    int64_t hc_lr = 320;
+-
+-    // MoE, on every layer
+-    int64_t n_expert = 512;
+-    int64_t n_expert_used = 10;
+-    int64_t n_ff = 640;
+-
+-    // PLE (Engram) & vocabulary
+-    int64_t ple_head_dim = 160;
+-    int64_t n_vocab = 248320;
+-
+-    int64_t hc_dim() const { return hc * n_embd; }
+-    /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
+-    int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
+-    int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
+-    /// S2 (Q2_0) single-expert blob size for MTP / canonical S2 experts.
+-    uint64_t s2_blob_bytes() const { return 3ull * ((uint64_t) n_embd * (uint64_t) n_ff * 18ull / 64ull); }
+-};
+-
+-/// Active model geometry for the loaded qwen4exp model (defaults to Flash-Next 2560/48/640/10).
+-const ModelGeometry& active_geometry();
+-void set_active_geometry(const ModelGeometry& g);
+-
+-/// True for the full-attention layers.  the model definition gives this twice over - `full_attention_interval
+-/// = 4` and an explicit `attention.compress_ratios` array - and this is the first of the two.
+-inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
+-    return layer % g.qsa_interval == g.qsa_interval - 1;
+-}
+-
+ /// One layer's tensors, resolved by NAME.  `get("attn_qkv.weight")` looks up `blk.<layer>.attn_qkv.weight`
+ /// and returns null if the pack does not have it - a null is information, because a GDN layer has no
+ /// `attn_q` and a QSA layer has no `attn_qkv`.
+diff --git a/include/basalt/models/qwen4exp/kernels/geometry.hpp b/include/basalt/models/qwen4exp/kernels/geometry.hpp
+new file mode 100644
+index 0000000..e580ff8
+--- /dev/null
++++ b/include/basalt/models/qwen4exp/kernels/geometry.hpp
+@@ -0,0 +1,60 @@
++// include/basalt/models/qwen4exp/kernels/geometry.hpp - active model geometry contract shared by qwen4exp kernels, prefill, and decode.
++#pragma once
++
++#include <cstdint>
++
++namespace basalt::core {
++
++/// The model's geometry, taken from the model definition and the artifact's own metadata. Every field here
++/// is a number a kernel depends on, so a change is a change to a kernel contract and not a tuning knob.
++struct ModelGeometry {
++    int64_t n_embd = 2560;
++    int64_t n_layers = 48;
++    int64_t qsa_interval = 4;      ///< every 4th layer is full attention: layers 3, 7, ... 47
++
++    // GDN (36 layers)
++    int64_t ssm_state_size = 128;
++    int64_t ssm_k_heads = 16;
++    int64_t ssm_v_heads = 48;
++    int64_t ssm_d_conv = 4;
++    int64_t ssm_conv_channels = 10240;   ///< 2*128*16 + 128*48
++    int64_t ssm_value_dim = 6144;        ///< 128 * 48
++
++    // QSA (12 layers)
++    int64_t n_head = 24;
++    int64_t n_head_kv = 2;
++    int64_t head_dim = 256;
++    int64_t idx_q_heads = 4;
++    int64_t idx_key_dim = 128;
++
++    // gated residual, on every layer
++    int64_t hc = 4;
++    int64_t hc_lr = 320;
++
++    // MoE, on every layer
++    int64_t n_expert = 512;
++    int64_t n_expert_used = 10;
++    int64_t n_ff = 640;
++
++    // PLE (Engram) & vocabulary
++    int64_t ple_head_dim = 160;
++    int64_t n_vocab = 248320;
++
++    int64_t hc_dim() const { return hc * n_embd; }
++    /// `layer % qsa_interval == qsa_interval - 1` is full attention. Derived, not a second list.
++    int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
++    int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
++    /// S2 (Q2_0) single-expert blob size for MTP / canonical S2 experts.
++    uint64_t s2_blob_bytes() const { return 3ull * ((uint64_t) n_embd * (uint64_t) n_ff * 18ull / 64ull); }
++};
++
++/// Active model geometry for the loaded qwen4exp model (defaults to Flash-Next 2560/48/640/10).
++const ModelGeometry& active_geometry();
++void set_active_geometry(const ModelGeometry& g);
++
++/// True for the full-attention layers (`full_attention_interval = 4`).
++inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
++    return layer % g.qsa_interval == g.qsa_interval - 1;
++}
++
++}  // namespace basalt::core
+diff --git a/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp b/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
+index 0883ff4..39a23c5 100644
+--- a/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
++++ b/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
+@@ -18,6 +18,8 @@
+ 
+ namespace basalt::kernels {
+ 
++/// Single-wave kernel & 2-GPU split-head column contract (`n_in` in {2048, 2560}, `ncols` in 1..8).
++/// Single-GPU `q80p_mmvq`, `q80p_mmvq_rows_multi`, and `q80p_vhead` (no link) additionally slice `ncols` in 9..16.
+ bool q80p_supported(int n_in, int ncols);
+ /// Rows [0, n) of a Q8_0 head (2176 bytes for n_in 2048, 2720 for 2560) rewritten as planes, in place.
+ void q80p_pack(void* rows, int64_t n, void* stream, int n_in = 2560);
+diff --git a/serve/tests/test_answer_now.py b/serve/tests/test_answer_now.py
+index 7e76da9..f59a9a3 100644
+--- a/serve/tests/test_answer_now.py
++++ b/serve/tests/test_answer_now.py
+@@ -197,7 +197,11 @@ class AnswerNowServer(unittest.TestCase):
+         self.assertEqual(code, 200, b)
+         th.join(30)
+         self.check_closed("/v1/chat/completions", False, out["r"][2], b["request_id"])
+-        code, b = self.answer_now({"request_id": "quecto-7"})       # afterwards: finished
++        deadline = time.monotonic() + 2.0                           # wait for handler _end_request() -> live.close()
++        code, b = self.answer_now({"request_id": "quecto-7"})
++        while code == 409 and b.get("error", {}).get("state") == "answering" and time.monotonic() < deadline:
++            time.sleep(0.005)
++            code, b = self.answer_now({"request_id": "quecto-7"})
+         self.assertEqual((code, b["error"]["state"], b["error"]["code"]), (409, "finished", "not_thinking"))
+ 
+     def test_a_window_that_ends_inside_a_character_goes_on_to_a_clean_point(self):
+diff --git a/src/models/qwen4exp/decode/layout.cpp b/src/models/qwen4exp/decode/layout.cpp
+index c2c04ea..eb3ff1e 100644
+--- a/src/models/qwen4exp/decode/layout.cpp
++++ b/src/models/qwen4exp/decode/layout.cpp
+@@ -1,15 +1,11 @@
+ // src/models/qwen4exp/decode/layout.cpp - the shape checks.  See the header for why this exists.
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+-#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+-#include "basalt/kernels/gdn_prompt.hpp"
+ 
+ #include <cstdio>
+ 
+ namespace basalt::core {
+ namespace {
+ 
+-ModelGeometry g_active_geo{};
+-
+ /// A required 2-D shape.  `ne0` is the CONTIGUOUS axis, matching the manifest and `s_gemv`'s convention
+ /// (`y[o] = sum_i x[i]*W[i][o]`, row o contiguous of length ne0).
+ struct Want2 {
+@@ -138,13 +134,6 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
+ 
+ }  // namespace
+ 
+-const ModelGeometry& active_geometry() { return g_active_geo; }
+-void set_active_geometry(const ModelGeometry& g) {
+-    g_active_geo = g;
+-    basalt::kernels::ple_set_geometry((int) g.n_embd, (int) g.ple_head_dim);
+-    basalt::kernels::gdn_prompt_set_v_heads((int) g.ssm_v_heads);
+-}
+-
+ std::string LayerView::name(const char* suffix) const {
+     return "blk." + std::to_string(layer_) + "." + suffix;
+ }
+diff --git a/src/models/qwen4exp/kernels/fused_gr.cu b/src/models/qwen4exp/kernels/fused_gr.cu
+index f90c762..3df6fc6 100644
+--- a/src/models/qwen4exp/kernels/fused_gr.cu
++++ b/src/models/qwen4exp/kernels/fused_gr.cu
+@@ -2,7 +2,7 @@
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+ #include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
+-#include "basalt/models/qwen4exp/decode/layout.hpp"
++#include "basalt/models/qwen4exp/kernels/geometry.hpp"
+ #include "basalt/kernels/bf16_bits.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+diff --git a/src/models/qwen4exp/kernels/geometry.cpp b/src/models/qwen4exp/kernels/geometry.cpp
+new file mode 100644
+index 0000000..97128bd
+--- /dev/null
++++ b/src/models/qwen4exp/kernels/geometry.cpp
+@@ -0,0 +1,20 @@
++// src/models/qwen4exp/kernels/geometry.cpp - active qwen4exp model geometry state owned by model_qwen4exp_kernels.
++#include "basalt/models/qwen4exp/kernels/geometry.hpp"
++#include "basalt/kernels/gdn_prompt.hpp"
++#include "basalt/models/qwen4exp/kernels/ngram.hpp"
++
++namespace basalt::core {
++
++namespace {
++ModelGeometry g_active_geo{};
++}  // namespace
++
++const ModelGeometry& active_geometry() { return g_active_geo; }
++
++void set_active_geometry(const ModelGeometry& g) {
++    g_active_geo = g;
++    basalt::kernels::ple_set_geometry((int) g.n_embd, (int) g.ple_head_dim);
++    basalt::kernels::gdn_prompt_set_v_heads((int) g.ssm_v_heads);
++}
++
++}  // namespace basalt::core
+diff --git a/src/models/qwen4exp/kernels/hc_fused.cu b/src/models/qwen4exp/kernels/hc_fused.cu
+index da2ebda..1daf6ac 100644
+--- a/src/models/qwen4exp/kernels/hc_fused.cu
++++ b/src/models/qwen4exp/kernels/hc_fused.cu
+@@ -6,7 +6,7 @@
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/core/diag.hpp"
+ #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+-#include "basalt/models/qwen4exp/decode/layout.hpp"
++#include "basalt/models/qwen4exp/kernels/geometry.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/kernels/q8_1_finite.hpp"
+ 
+diff --git a/src/models/qwen4exp/kernels/q80_vhead.cu b/src/models/qwen4exp/kernels/q80_vhead.cu
+index 99b28ee..c23e096 100644
+--- a/src/models/qwen4exp/kernels/q80_vhead.cu
++++ b/src/models/qwen4exp/kernels/q80_vhead.cu
+@@ -873,7 +873,7 @@ void dispatch_rows_mapped_kb(const void* w, const int32_t* rows, const void* x,
+ bool q80p_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                           int n_rows, int ncols, void* stream) {
+     if ((n_in != 2048 && n_in != 2560) || ncols < 1 || ncols > 16 || n_rows <= 0 ||
+-        !weights || !rows || !x_q8_1 || !y || !stream)
++        !weights || !rows || !x_q8_1 || !y)
+         return false;
+     const auto s = (cudaStream_t) stream;
+     const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(Q81Block);
+diff --git a/src/models/qwen4exp/kernels/s2_expert_grouped.cu b/src/models/qwen4exp/kernels/s2_expert_grouped.cu
+index f2a5925..0da9ffd 100644
+--- a/src/models/qwen4exp/kernels/s2_expert_grouped.cu
++++ b/src/models/qwen4exp/kernels/s2_expert_grouped.cu
+@@ -14,7 +14,7 @@
+ // The two agree to float rounding and not to the bit, which is the same contract `s_gemv_parity` carries for
+ // the same reason.  `moe_hit_parity` is the check.
+ #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+-#include "basalt/models/qwen4exp/decode/layout.hpp"
++#include "basalt/models/qwen4exp/kernels/geometry.hpp"
+ #include "basalt/kernels/dp4a.hpp"
+ #include "basalt/kernels/packed_byte.hpp"
+ 
+diff --git a/src/models/qwen4exp/prefill/moe_fused.cu b/src/models/qwen4exp/prefill/moe_fused.cu
+index cac5ce3..0972584 100644
+--- a/src/models/qwen4exp/prefill/moe_fused.cu
++++ b/src/models/qwen4exp/prefill/moe_fused.cu
+@@ -18,7 +18,7 @@
+ // for the k of a half-block: mma k index 16h + 4t + j stands for weight (and activation) 16h + t + 4j.  The
+ // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
+ #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+-#include "basalt/models/qwen4exp/decode/layout.hpp"
++#include "basalt/models/qwen4exp/kernels/geometry.hpp"
+ 
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+diff --git a/src/models/qwen4exp/prefill/moe_fused_iq.cu b/src/models/qwen4exp/prefill/moe_fused_iq.cu
+index 4977d42..52d6768 100644
+--- a/src/models/qwen4exp/prefill/moe_fused_iq.cu
++++ b/src/models/qwen4exp/prefill/moe_fused_iq.cu
+@@ -35,7 +35,7 @@
+ //     item's first weights into L2 while the current one runs.
+ // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
+ #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
+-#include "basalt/models/qwen4exp/decode/layout.hpp"
++#include "basalt/models/qwen4exp/kernels/geometry.hpp"
+ 
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+diff --git a/src/models/qwen4exp/qwen4exp.cmake b/src/models/qwen4exp/qwen4exp.cmake
+index 3e4645c..0c342fd 100644
+--- a/src/models/qwen4exp/qwen4exp.cmake
++++ b/src/models/qwen4exp/qwen4exp.cmake
+@@ -2,6 +2,7 @@
+ 
+ # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
+ add_library(model_qwen4exp_kernels STATIC
++  src/models/qwen4exp/kernels/geometry.cpp
+   src/models/qwen4exp/kernels/ngram.cpp
+   src/models/qwen4exp/kernels/dec_moe.cu
+   src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
+diff --git a/tests/models/qwen4exp/kernels/dense_tc_parity.cpp b/tests/models/qwen4exp/kernels/dense_tc_parity.cpp
+index 1fd2b27..637e4b4 100644
+--- a/tests/models/qwen4exp/kernels/dense_tc_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dense_tc_parity.cpp
+@@ -97,6 +97,14 @@ const Case CASES[] = {
+     {"out4 Q2_0", 42, 4096, 2048, 18, {0, -1}},
+ };
+ 
++const Case& case_by_name(const char* want) {
++    for (const Case& c : CASES) {
++        if (std::strcmp(c.name, want) == 0) return c;
++    }
++    std::fprintf(stderr, "dense_tc_parity: unknown case name '%s'\n", want);
++    std::abort();
++}
++
+ uint16_t sane_half(std::mt19937& rng) {
+     const uint32_t r = rng();
+     return (uint16_t) (((r >> 31) << 15) | ((5u + (r >> 10) % 5u) << 10) | (r & 0x3ffu));
+@@ -488,9 +496,7 @@ double time_graph(F&& call, int NL, cudaStream_t s, int reps = 7) {
+ void bench(cudaStream_t s, const char* pick, bool warm) {
+     std::vector<const Case*> sel;
+     for (const Case& c : CASES) {
+-        bool on = pick == nullptr ? (&c == &CASES[0] || &c == &CASES[1] || &c == &CASES[3] || &c == &CASES[4] ||
+-                                     &c == &CASES[7] || &c == &CASES[12])
+-                                  : false;
++        bool on = pick == nullptr ? (&c == &case_by_name("qkv Q6_K") || &c == &case_by_name("qkv Q4_K") || &c == &case_by_name("qkv IQ4_XS") || &c == &case_by_name("z Q6_K") || &c == &case_by_name("out Q6_K") || &c == &case_by_name("q Q6_K")) : false;
+         if (pick != nullptr) {
+             std::string all(pick), name(c.name);
+             for (std::size_t a = 0; a <= all.size();) {
+@@ -540,10 +546,10 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
+ 
+ // --bench-pair: dense_tc_pair of qkv + z against dense_tc qkv then native z, L2-cold (--bench-warm: L2-warm)
+ void bench_pair(cudaStream_t s, bool warm) {
+-    const int pairs[][2] = {{0, 6}, {1, 5}, {3, 5}, {0, 4}, {1, 6}, {3, 6}, {25, 26}};
++    const char* const pairs[][2] = {{"qkv Q6_K", "z IQ3_S"}, {"qkv Q4_K", "z IQ4_XS"}, {"qkv IQ4_XS", "z IQ4_XS"}, {"qkv Q6_K", "z Q6_K"}, {"qkv Q4_K", "z IQ3_S"}, {"qkv IQ4_XS", "z IQ3_S"}, {"qkv Q8_0", "z Q8_0"}};
+     std::printf("\npair bench: us per call (median of 7 graph replays)\n");
+     for (const auto& pr : pairs) {
+-        const Case &a = CASES[pr[0]], &b = CASES[pr[1]];
++        const Case &a = case_by_name(pr[0]), &b = case_by_name(pr[1]);
+         const std::size_t wba = basalt::kernels::native_mmvq_weight_bytes(a.type, a.n_in, a.n_out);
+         const std::size_t wbb = basalt::kernels::native_mmvq_weight_bytes(b.type, b.n_in, b.n_out);
+         const std::size_t wb = ((wba + 255) & ~(std::size_t) 255) + ((wbb + 255) & ~(std::size_t) 255);
+@@ -623,9 +629,11 @@ int main(int argc, char** argv) {
+                 ok = parity(c, s) && ok;
+             ok = edge_scale_parity(s) && ok;
+         }
+-        const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
+-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {33, 34}, {33, 37}, {51, 52}, {54, 55}, {41, 37}};
+-        for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
++        const char* const pairs[][2] = {
++            {"qkv Q6_K", "z IQ3_S"}, {"qkv Q4_K", "z IQ4_XS"}, {"qkv Q5_K", "z Q6_K"}, {"qkv IQ4_XS", "z IQ3_S"}, {"qkv Q6_K", "z IQ4_XS"}, {"qkv Q3_K", "z Q3_K"}, {"qkv IQ4_XS", "z Q3_K"}, {"qkv Q2_0", "z Q2_0"}, {"qkv Q3_K", "z Q2_0"}, {"qkv Q4_K", "z Q3_K"},
++            {"qkv Q2_0", "z Q3_K"}, {"qkv Q8_0", "z Q8_0"}, {"qkv Q8_0", "z Q6_K"}, {"qkv Q6_K", "z Q8_0"}, {"qkv4 IQ4_NL", "z4 IQ4_NL"}, {"qkv4 IQ4_NL", "z4 IQ3_S"}, {"q4 Q3_K", "z4 Q3_K"}, {"q4 Q2_0", "z4 Q2_0"}, {"q4 Q6_K", "z4 IQ3_S"}
++        };
++        for (const auto& pr : pairs) ok = pair_parity(case_by_name(pr[0]), case_by_name(pr[1]), s) && ok;
+     }
+     if (run_bench) {
+         if (bench_pair_on) bench_pair(s, warm);
+diff --git a/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp b/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
+index 88deca7..3ee7d13 100644
+--- a/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
++++ b/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
+@@ -228,7 +228,26 @@ static int run_width(int kNin, int rows, int iters) {
+                 }
+             }
+         }
+-        std::printf("q80p_mmvq_rows_multi nsub %d ncols 1..%d: %s\n", nsub, kMaxT, all_ok ? "bitwise + -inf OK" : "DIFFERS");
++        // Also verify default stream (nullptr) acceptance and bitwise parity on 16 columns.
++        if (all_ok) {
++            ck(cudaStreamSynchronize(s), "pre-null sync");
++            ck(cudaMemset(ysub, 0xa5, (size_t) kMaxT * nsub * sizeof(float)), "ysub null poison");
++            if (!k::q80p_mmvq_rows_multi(wp, dmap, xq, ysub, kNin, nsub, kMaxT, nullptr)) {
++                all_ok = false;
++            } else {
++                ck(cudaMemcpy(hsub.data(), ysub, (size_t) kMaxT * nsub * sizeof(float), cudaMemcpyDeviceToHost), "ysub null down");
++                for (int c = 0; c < kMaxT && all_ok; ++c) {
++                    for (int i = 0; i < nsub; ++i) {
++                        const float got = hsub[(size_t) c * nsub + i];
++                        const int wid = hmap[(size_t) i];
++                        const bool ok = (wid < 0) ? (std::isinf(got) && got < 0.0f)
++                                                  : same_bits(got, one[(size_t) c * rows + wid]);
++                        if (!ok) { all_ok = false; break; }
++                    }
++                }
++            }
++        }
++        std::printf("q80p_mmvq_rows_multi nsub %d ncols 1..%d (+nullptr stream): %s\n", nsub, kMaxT, all_ok ? "bitwise + -inf OK" : "DIFFERS");
+         if (!all_ok) fail = 1;
+         cudaFree(dmap);
+         cudaFree(ysub);
+diff --git a/tools/convert/test_convert_hy4flash.py b/tools/convert/test_convert_hy4flash.py
+index 8c6087c..075003f 100644
+--- a/tools/convert/test_convert_hy4flash.py
++++ b/tools/convert/test_convert_hy4flash.py
+@@ -301,6 +301,22 @@ class Hy4FlashTest(unittest.TestCase):
+         self.assertIn("mtp/gguf", m.names())
+         self.assertTrue(verify_pack.verify(str(out_pack), str(q_gguf)))
+ 
++        # Corrupting an mtp/gguf tensor offset away from 4096-byte alignment must be caught by verify_pack.
++        from model_file import ModelWriter
++        bad_pack = self.t / "out-mtp-unaligned.basalt"
++        mw = ModelWriter(str(bad_pack))
++        for sec in m.names():
++            if sec == "meta":
++                bad_meta = json.loads(m.read("meta"))
++                bad_meta["mtp"]["tensors"]["blk.3.nextn.eh_proj.weight"]["offset"] = 64
++                mw.add_bytes("meta", json.dumps(bad_meta).encode("utf-8"))
++            elif sec == "mtp/gguf":
++                mw.add_bytes("mtp/gguf", b"\0" * 64 + m.read("mtp/gguf"))
++            else:
++                mw.add_bytes(sec, m.read(sec))
++        mw.close()
++        self.assertFalse(verify_pack.verify(str(bad_pack), str(q_gguf)))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tools/convert/verify_pack.py b/tools/convert/verify_pack.py
+index 469edf4..f351dc5 100644
+--- a/tools/convert/verify_pack.py
++++ b/tools/convert/verify_pack.py
+@@ -232,8 +232,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+             e = loc[3]
+             if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
+                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
+-            if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
+-                bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
++            if loc[0] in ("gguf", "mtp/gguf") and loc[1] % TENSOR_ALIGN:
++                bad(f"{name}: offset {loc[1]} in {loc[0]} is not 4096 aligned")
+ 
+     # bytes: one task per tensor
+     def pack_bytes_hash(name, loc):
+diff --git a/tools/quality_suite/score.py b/tools/quality_suite/score.py
+index 3212626..04017b9 100644
+--- a/tools/quality_suite/score.py
++++ b/tools/quality_suite/score.py
+@@ -10,7 +10,12 @@ try:
+ except ModuleNotFoundError:
+     safe_open = load_file = None
+ 
++def _require_safetensors():
++    if load_file is None:
++        raise ModuleNotFoundError("safetensors is required to load reference .safetensors files (pip install safetensors)")
++
+ def load(ref, test, sel=None):
++    _require_safetensors()
+     t = load_file(ref); ro = t["row_off"]; roles = t["roles"]; n = len(roles)
+     rl = np.diff(ro); rows = np.nonzero(rl > 0)[0]            # rows with data, in order
+     if sel is not None: rows = rows[np.isin(np.searchsorted(t["conv_off"], rows, side="right") - 1, sel)]
+@@ -33,6 +38,7 @@ def load_basalt(ref, files, binary=0, sel=None):
+     position (target == tokens[pos+1]) or as the target index (target == tokens[pos]), detected on the first
+     row. Reference ids missing from a text row's top-K get that row's smallest listed log-prob (an upper
+     bound) and are counted; use K large enough to cover the reference ids."""
++    _require_safetensors()
+     t = load_file(ref); ro = t["row_off"]; conv_off = t["conv_off"]; tok = t["tokens"]
+     rl = np.diff(ro); rows = np.nonzero(rl > 0)[0]
+     convs = list(range(len(conv_off) - 1)) if sel is None else list(sel)
+diff --git a/tools/quality_suite/test_score.py b/tools/quality_suite/test_score.py
+index 36ff66b..f3dc979 100644
+--- a/tools/quality_suite/test_score.py
++++ b/tools/quality_suite/test_score.py
+@@ -152,5 +152,15 @@ class RolesTest(unittest.TestCase):
+         self.assertEqual(common.smoke_convs(off, stride=20, max_len=50), [])
+ 
+ 
++class MissingSafetensorsTest(unittest.TestCase):
++    def test_missing_safetensors_raises_clear_module_not_found(self):
++        from unittest import mock
++        with mock.patch.object(score, "load_file", None):
++            with self.assertRaisesRegex(ModuleNotFoundError, "safetensors is required"):
++                score.load("missing.safetensors", "missing.bin")
++            with self.assertRaisesRegex(ModuleNotFoundError, "safetensors is required"):
++                score.load_basalt("missing.safetensors", ["conv.txt"])
++
++
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.39.5
+

@@ -71,6 +71,8 @@ SKIP_SOLO=0
 SKIP_HTTP=0
 STAGE0_ONLY=0
 BUILD_IF_MISSING=0
+ALLOW_STALE_BUILD=0
+USER_OUT_MD=0
 REPARSE_DIR=""
 OUT_MD="$ROOT/docs/basalt_ada_test_results_iteration20.md"
 STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -107,6 +109,7 @@ Self-contained Iteration 20 (iter/v20) Native Single-Beat 16-Row sm_89 Verify Ke
 
 Options:
   --build                   Run `./build-basalt.sh <detected-ver> --testing` if missing or engine commit changed
+  --allow-stale-build       Allow running GPU/Stage 1..3 against a BUILD_DIR whose BUILD_INFO.txt SHA differs from HEAD
   --baseline-build <VER>    Baseline build version for side-by-side comparison (default: v19)
   --workdir <DIR>           Reuse/write into a specific work directory
   --gguf <FILE.gguf>        Raw GSQ-RCO shard-1 GGUF for 40-layer real-weight `dec_moe_parity`
@@ -133,6 +136,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --build) BUILD_IF_MISSING=1; shift ;;
+    --allow-stale-build) ALLOW_STALE_BUILD=1; shift ;;
     --baseline-build) BASELINE_VER="${2:?--baseline-build requires a version}"; shift 2 ;;
     --workdir) WORK_DIR="${2:?--workdir requires a directory path}"; shift 2 ;;
     --gguf) GSQ_GGUF="${2:?--gguf requires a file path}"; shift 2 ;;
@@ -151,19 +155,21 @@ while [[ $# -gt 0 ]]; do
     --skip-http) SKIP_HTTP=1; shift ;;
     --port) TEST_PORT="${2:?--port requires a port number}"; shift 2 ;;
     --reparse) REPARSE_DIR="${2:?--reparse requires a results directory}"; shift 2 ;;
-    --out) OUT_MD="${2:?--out requires a markdown path}"; shift 2 ;;
+    --out) OUT_MD="${2:?--out requires a markdown path}"; USER_OUT_MD=1; shift 2 ;;
+    --out=*) OUT_MD="${1#--out=}"; USER_OUT_MD=1; shift ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
 if [[ -n "$USER_BUILD_DIR" ]]; then
   BUILD_DIR="$USER_BUILD_DIR"
-elif [[ "$BUILD_IF_MISSING" -eq 1 || -x "$BASALT_DIR/build-${DETECTED_VER}/basalt" || "$DETECTED_VER" == "v20" ]]; then
-  BUILD_DIR="$BASALT_DIR/build-${DETECTED_VER}"
-elif [[ -x "$BASALT_DIR/build-v20/basalt" ]]; then
-  BUILD_DIR="$BASALT_DIR/build-v20"
 else
   BUILD_DIR="$BASALT_DIR/build-${DETECTED_VER}"
+fi
+
+# Never clobber the tracked full-suite report when running a partial/single-stage invocation without explicit --out.
+if [[ "$USER_OUT_MD" -eq 0 && ( "$STAGE0_ONLY" -eq 1 || "$SKIP_STAGE0" -eq 1 || "$SKIP_PARITY" -eq 1 || "$SKIP_BENCH" -eq 1 || "$SKIP_SOLO" -eq 1 || "$SKIP_HTTP" -eq 1 ) ]]; then
+  OUT_MD="$WORK_DIR/report.md"
 fi
 
 detect_cuda_root() {
@@ -474,8 +480,11 @@ if [[ "$STAGE0_ONLY" -eq 0 ]]; then
       echo "[Build] $BUILD_DIR is at $_built_sha (HEAD=$ENGINE_SHA); syncing via build-basalt.sh $DETECTED_VER --testing..."
       "$ROOT/build-basalt.sh" "$DETECTED_VER" --testing
       BUILD_DIR="$BASALT_DIR/build-${DETECTED_VER}"
+    elif [[ "$ALLOW_STALE_BUILD" -eq 1 ]]; then
+      echo "WARNING: $BUILD_DIR was built from Basalt-Ada@$_built_sha, but current HEAD is $ENGINE_SHA (--allow-stale-build set)." >&2
     else
-      echo "WARNING: $BUILD_DIR was built from Basalt-Ada@$_built_sha, but current HEAD is $ENGINE_SHA (pass --build to sync)." >&2
+      echo "ERROR: $BUILD_DIR was built from Basalt-Ada@$_built_sha, but current HEAD is $ENGINE_SHA (fail-closed; pass --build to rebuild or --allow-stale-build to override)." >&2
+      exit 1
     fi
   fi
 fi
@@ -594,9 +603,9 @@ wait_http_ready() {
 # Stage 0: 12-Config Validation, 52-Patch Plain-Text Audit, Static Architecture Gates & Offline Unit Suites
 # ------------------------------------------------------------------------------
 if [[ "$SKIP_STAGE0" -eq 0 ]]; then
-echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 52 patches (0001..0052), static architecture gates, and offline unit suites..."
+echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), plain-text patches (0001..NNNN), static architecture gates, and offline unit suites..."
 
-run_gate "12-config serve.config + dual parallel=2 + 52-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "12-config serve.config + dual parallel=2 + plain-text patch sequence audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, os, pathlib, subprocess, sys
 
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
@@ -639,7 +648,7 @@ assert count_1m == 3, f"Expected 3 *-1m.json presets, got {count_1m}"
 
 patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
 tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
-assert len(patches) == 52, f"Expected 52 orthogonal topic patches (0001..0052) in patch/, found {len(patches)}"
+assert len(patches) >= 52, f"Expected >= 52 orthogonal topic patches (0001..NNNN) in patch/, found {len(patches)}"
 if (basalt_dir / ".git").exists():
     rev = subprocess.run(
         ["git", "-C", str(basalt_dir), "rev-list", "--count", "620095845f868e4cb618fd3e092905a35fe31ecb..HEAD"],
