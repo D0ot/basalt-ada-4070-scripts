@@ -6,7 +6,7 @@
 #
 # CLI style matches tests/test-iter18.sh (no ad-hoc environment variables required):
 #   Stage 0: 12-config v2 JSON validation (256K / 512K / 1M / dual untouched; vision="off", rd=0.0, ple-io="direct"+4M)
-#            + 40-topic plain-text patch audit (0001..0040, 0 .tgz) + Python offline self-tests
+#            + 44-topic plain-text patch audit (0001..0044, 0 .tgz) + Python offline self-tests
 #   Stage 1: Host & sm_89 CUDA parity & stack-frame gates:
 #            - dual_dflash2_plan_test, dense_tc_parity, q6k_vhead_parity, q6k_head_parity, hc8_parity --bench, gr_parity --selftest
 #            - qsa_scores_parity 20, qsa_seg_parity, nvfp4_idx_fp8_host_test, kv_stream_parity, sampler_parity, iq_multi_parity, dec_moe_parity
@@ -38,7 +38,20 @@ if [[ -z "${BASALT_DIR:-}" ]]; then
   fi
 fi
 
-BUILD_DIR="${BUILD_DIR:-$BASALT_DIR/build-v20}"
+DETECTED_VER="v20"
+_det_br="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+if [[ "$_det_br" =~ ^iter/(v20[0-9A-Za-z._-]*)$ ]]; then
+  DETECTED_VER="${BASH_REMATCH[1]}"
+fi
+if [[ -z "${BUILD_DIR:-}" ]]; then
+  if [[ -x "$BASALT_DIR/build-${DETECTED_VER}/basalt" || "$DETECTED_VER" == "v20" ]]; then
+    BUILD_DIR="$BASALT_DIR/build-${DETECTED_VER}"
+  elif [[ -x "$BASALT_DIR/build-v20/basalt" ]]; then
+    BUILD_DIR="$BASALT_DIR/build-v20"
+  else
+    BUILD_DIR="$BASALT_DIR/build-${DETECTED_VER}"
+  fi
+fi
 BASELINE_VER="${BASELINE_VER:-v19}"
 PY="$BASALT_DIR/.venv/bin/python"
 [[ -x "$PY" ]] || PY="python3"
@@ -91,6 +104,7 @@ Self-contained Iteration 20 (iter/v20) Native Single-Beat 16-Row sm_89 Verify Ke
   - patch/0038: Native single-beat 1..16-col q6k_vhead, q6k_head_mmvq & q6k_head_mmvq_rows_multi (+0 B solo arena delta)
   - patch/0039: Native single-beat 1..16-row hc8_gr_read_multi (inline FTZ/IEEE q8_1), fused_gr_read_multi & bf16_mmvf_multi
   - patch/0040: Fix gr_parity linkage, eliminate sm_89 stack spills (353/353 0 B), and optimize 16-row hc8_gr/bf16_mmvf/dense_tc
+  - patch/0041..0044: Fix folded admit_draft, /v1/trim synchronous dual spill, QSA 1M L2/FP32 select plan, persistent DraftPolicy cost inheritance, wide sampler tail clamp, and sm_89/gcc-15 zero-warning build
 
 Options:
   --build                   Run `./build-basalt.sh v20 --testing` automatically if build-v20 is missing
@@ -417,9 +431,10 @@ kill_active_server() {
 
 if [[ "$STAGE0_ONLY" -eq 0 && ! -x "$BUILD_DIR/basalt" ]]; then
   if [[ "$BUILD_IF_MISSING" -eq 1 ]]; then
-    "$ROOT/build-basalt.sh" v20 --testing
+    "$ROOT/build-basalt.sh" "$DETECTED_VER" --testing
+    BUILD_DIR="$BASALT_DIR/build-${DETECTED_VER}"
   else
-    echo "ERROR: $BUILD_DIR/basalt not found. Run './build-basalt.sh v20 --testing' or pass --build (or --stage0-only)." >&2
+    echo "ERROR: $BUILD_DIR/basalt not found. Run './build-basalt.sh $DETECTED_VER --testing' or pass --build (or --stage0-only)." >&2
     exit 1
   fi
 fi
@@ -510,12 +525,12 @@ wait_http_ready() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: 12-Config Validation, 40-Patch Plain-Text Audit & Offline Self-Tests
+# Stage 0: 12-Config Validation, 44-Patch Plain-Text Audit & Offline Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 40 patches (0001..0040), and offline tests..."
+echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 44 patches (0001..0044), and offline tests..."
 
-run_gate "12-config serve.config + dual parallel=2 + 40-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
-import glob, json, os, pathlib, sys
+run_gate "12-config serve.config + dual parallel=2 + 44-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+import glob, json, os, pathlib, subprocess, sys
 
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(basalt_dir))
@@ -557,11 +572,19 @@ assert count_1m == 3, f"Expected 3 *-1m.json presets, got {count_1m}"
 
 patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
 tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
-assert len(patches) == 40, f"Expected 40 orthogonal topic patches (0001..0040) in patch/, found {len(patches)}"
+assert len(patches) == 44, f"Expected 44 orthogonal topic patches (0001..0044) in patch/, found {len(patches)}"
+if (basalt_dir / ".git").exists():
+    rev = subprocess.run(
+        ["git", "-C", str(basalt_dir), "rev-list", "--count", "620095845f868e4cb618fd3e092905a35fe31ecb..HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    if rev.returncode == 0 and rev.stdout.strip().isdigit():
+        exp_n = int(rev.stdout.strip())
+        assert len(patches) == exp_n, f"patch/ count ({len(patches)}) != Basalt-Ada commits above 620095845f86 ({exp_n})"
 for idx, pat in enumerate(patches, start=1):
     assert pat.name.startswith(f"{idx:04d}-"), f"Patch sequence gap at {pat.name} (expected {idx:04d}-*)"
 assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 12 JSON configs & 40 orthogonal topic patches (0001..0040) verified, 0 .tgz tarballs.")
+print(f"OK: 12 JSON configs & {len(patches)} orthogonal topic patches (0001..{len(patches):04d}) verified, 0 .tgz tarballs.")
 PYEOF
 
 run_gate "bench-longctx.py --self-test" "$PY" "$ROOT/tests/bench-longctx.py" --self-test
@@ -572,8 +595,137 @@ run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR:$
   serve.tests.test_responses \
   serve.tests.test_content_fences \
   serve.tests.test_quoted_think_end \
+  serve.tests.test_budget_wrap \
+  serve.tests.test_config \
   serve.tests.test_trim \
   serve.tests.test_sleep
+
+run_gate "run-qwen4.sh SIGTERM forwarding + TMP_CFG/LOG_FILE cleanup self-test" "$PY" - "$ROOT" <<'PYEOF'
+import os, pathlib, signal, subprocess, tempfile, time
+
+root = pathlib.Path(os.sys.argv[1])
+with tempfile.TemporaryDirectory() as td:
+    td_p = pathlib.Path(td)
+    mock_bdir = td_p / "mock-build"
+    mock_bdir.mkdir()
+    child_pid_file = td_p / "child.pid"
+    cfg_seen_file = td_p / "cfg.path"
+    log_file = td_p / "server.log"
+    fake_model = td_p / "dummy.basalt"
+    fake_model.write_bytes(b"BASALT")
+
+    mock_bin = mock_bdir / "basalt"
+    mock_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib, signal, sys, time\n"
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()))\n"
+        "if '--config' in sys.argv:\n"
+        "    c = sys.argv[sys.argv.index('--config') + 1]\n"
+        f"    pathlib.Path({str(cfg_seen_file)!r}).write_text(c)\n"
+        "stop = False\n"
+        "def on_term(s, f):\n"
+        "    global stop\n"
+        "    print('[mock-basalt] graceful SIGTERM shutdown', flush=True)\n"
+        "    stop = True\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "print('[mock-basalt] ready', flush=True)\n"
+        "while not stop:\n"
+        "    time.sleep(0.05)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(0o755)
+
+    env = dict(os.environ, BASALT_MODEL=str(fake_model), LOG_FILE=str(log_file))
+    proc = subprocess.Popen(
+        [str(root / "run-qwen4.sh"), "--build", str(mock_bdir), "iq4"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if child_pid_file.exists() and log_file.exists() and "[mock-basalt] ready" in log_file.read_text(encoding="utf-8"):
+            break
+        time.sleep(0.05)
+    assert child_pid_file.exists(), "mock basalt child never started"
+    cpid = int(child_pid_file.read_text().strip())
+    tmp_cfg = pathlib.Path(cfg_seen_file.read_text().strip())
+    assert tmp_cfg.name.startswith("basalt-config-") and tmp_cfg.exists(), f"Expected temp config, got {tmp_cfg}"
+
+    # Send SIGTERM ONLY to the run-qwen4.sh wrapper PID (not process group), simulating systemd KillMode=process
+    os.kill(proc.pid, signal.SIGTERM)
+    rc = proc.wait(timeout=10.0)
+    assert rc == 0, f"Expected clean rc=0 after forwarded SIGTERM, got {rc}"
+    assert not tmp_cfg.exists(), f"Temporary config {tmp_cfg} was leaked!"
+    try:
+        os.kill(cpid, 0)
+        raise AssertionError(f"Child process {cpid} still alive (orphaned)!")
+    except ProcessLookupError:
+        pass
+    log_txt = log_file.read_text(encoding="utf-8")
+    assert "[mock-basalt] graceful SIGTERM shutdown" in log_txt, f"Missing graceful shutdown line in {log_txt!r}"
+
+    # Sub-test B: pure LOG_FILE mode (no BASALT_MODEL / TMP_CFG="") must exit 0 and flush all trailing output
+    pure_log = td_p / "pure_log.log"
+    mock_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stdout.write('pure-log-line\\n' * 2000)\n"
+        "sys.stdout.flush()\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(0o755)
+    env_pure = dict(os.environ, LOG_FILE=str(pure_log))
+    env_pure.pop("BASALT_MODEL", None)
+    env_pure.pop("BASALT_PLE_MODEL", None)
+    res_pure = subprocess.run(
+        [str(root / "run-qwen4.sh"), "--build", str(mock_bdir), "iq4"],
+        env=env_pure,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10.0,
+    )
+    assert res_pure.returncode == 0, f"Pure LOG_FILE clean exit returned rc={res_pure.returncode} (stderr={res_pure.stderr!r})"
+    assert pure_log.read_text(encoding="utf-8").count("pure-log-line\n") == 2000, "LOG_FILE truncated trailing lines before exit"
+
+    # Sub-test C: instant non-zero child failure (exit 42) must never be swallowed by SIGCHLD / cleanup races
+    mock_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stderr.write('instant fatal error\\n')\n"
+        "sys.exit(42)\n",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(0o755)
+    for trial in range(8):
+        env_fail = dict(env_pure) if (trial % 2 == 0) else dict(os.environ, BASALT_MODEL=str(fake_model), LOG_FILE=str(pure_log))
+        res_fail = subprocess.run(
+            [str(root / "run-qwen4.sh"), "--build", str(mock_bdir), "iq4"],
+            env=env_fail,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10.0,
+        )
+        assert res_fail.returncode == 42, f"Trial {trial}: expected rc=42 on instant child failure, got {res_fail.returncode}"
+print("OK: run-qwen4.sh forwards non-group SIGTERM, preserves pure-LOG_FILE & fast-fail exit codes, flushes tee, and removes TMP_CFG.")
+PYEOF
+
+if command -v g++ >/dev/null 2>&1; then
+  run_gate "offline g++ C++20 host unit suite (dual_dflash2_plan_test + v20_fix1_host_test)" bash -c '
+    set -euo pipefail
+    tb="$(mktemp -d)"
+    trap "rm -rf -- \"\$tb\"" EXIT
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$1/include" -I"$1/src"       "$1/tests/models/qwen4exp/dual_dflash2_plan_test.cpp" "$1/src/spec/draft_policy.cpp" -o "$tb/dual_dflash2_plan_test"
+    "$tb/dual_dflash2_plan_test"
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$1/include" -I"$1/src"       "$1/tests/models/qwen4exp/v20_fix1_host_test.cpp" "$1/src/spec/draft_policy.cpp" -o "$tb/v20_fix1_host_test"
+    "$tb/v20_fix1_host_test"
+  ' _ "$BASALT_DIR"
+fi
 
 if [[ "$STAGE0_ONLY" -eq 1 ]]; then
   synthesize_report "$WORK_DIR" "$OUT_MD" "$RUNNER"
@@ -590,7 +742,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
 
   if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     MISSING_V20_BINS=()
-    for req_t in dual_dflash2_plan_test dense_tc_parity q6k_vhead_parity q6k_head_parity hc8_parity gr_parity route_window_parity qsa_scores_parity qsa_seg_parity nvfp4_idx_fp8_host_test kv_stream_parity sampler_parity iq_multi_parity dec_moe_parity; do
+    for req_t in dual_dflash2_plan_test v20_fix1_host_test dense_tc_parity q6k_vhead_parity q6k_head_parity hc8_parity gr_parity route_window_parity qsa_scores_parity qsa_seg_parity nvfp4_idx_fp8_host_test kv_stream_parity sampler_parity iq_multi_parity dec_moe_parity; do
       [[ -n "$(find_test_bin "$req_t")" ]] || MISSING_V20_BINS+=("$req_t")
     done
     if [[ "${#MISSING_V20_BINS[@]}" -gt 0 ]]; then
@@ -602,6 +754,10 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   PLAN_BIN="$(find_test_bin dual_dflash2_plan_test)"
   [[ -n "$PLAN_BIN" ]] || { echo "ERROR: dual_dflash2_plan_test missing in $BUILD_DIR" >&2; exit 1; }
   run_gate "dual_dflash2_plan_test (dual-constant 8/16 + 8+8 & 8+3 batch_round + 3-store ctx_rows + DraftPolicy)" "$PLAN_BIN"
+
+  FIX1_BIN="$(find_test_bin v20_fix1_host_test)"
+  [[ -n "$FIX1_BIN" ]] || { echo "ERROR: v20_fix1_host_test missing in $BUILD_DIR" >&2; exit 1; }
+  run_gate "v20_fix1_host_test (QSA prefill plan + folded admit_draft + persistent DraftPolicy + wide sampler tail)" "$FIX1_BIN"
 
   DTC_BIN="$(find_test_bin dense_tc_parity)"
   [[ -n "$DTC_BIN" ]] || { echo "ERROR: dense_tc_parity missing in $BUILD_DIR" >&2; exit 1; }
@@ -923,7 +1079,7 @@ run_dual_http_matrix() {
   ACTIVE_SRV_PID=$!
   wait_http_ready "$TEST_PORT" "$srv_log"
 
-  "$PY" - "$TEST_PORT" "$mode" "$expected_alias" "$test_sleep" "$srv_log" >> "$HTTP_JSONL" <<'PYEOF'
+  "$PY" - "$TEST_PORT" "$mode" "$expected_alias" "$test_sleep" "$srv_log" "$cache_dir" >> "$HTTP_JSONL" <<'PYEOF'
 import concurrent.futures
 import hashlib
 import json
@@ -938,6 +1094,7 @@ port = int(sys.argv[1])
 mode, expected_alias = sys.argv[2], sys.argv[3]
 test_sleep = int(sys.argv[4])
 srv_log = pathlib.Path(sys.argv[5])
+cache_dir = pathlib.Path(sys.argv[6])
 base = f"http://127.0.0.1:{port}"
 
 def get_json(path: str) -> dict:
@@ -1051,8 +1208,21 @@ long_prompt_b = (
     "Below is an uncached C++20 module archive:\n" + "".join(blocks) +
     "\nSummarize the hash-mixing pattern and write a 120-line C++20 benchmark harness exercising `ov_sec_000::step` through `ov_sec_015::step`."
 )
+def read_full_log() -> str:
+    txt_l = srv_log.read_text(encoding="utf-8", errors="replace") if srv_log.exists() else ""
+    m_e = re.search(r"\[server\]\s+engine log:\s*(\S+)", txt_l)
+    if m_e:
+        ep_l = pathlib.Path(m_e.group(1))
+        if ep_l.exists():
+            raw_e = ep_l.read_text(encoding="utf-8", errors="replace")
+            lb = raw_e.rfind("basalt: system:")
+            txt_l = txt_l + "\n" + (raw_e[lb:] if lb >= 0 else raw_e)
+    return txt_l
+
 ov_tps, ov_dl, ov_ca, ov_cb = run_pair(code_b, long_prompt_b, 0.0, 0.2, 448, delay_b=0.40)
 ov_status = "PASS" if (ov_ca > 64 and ov_cb > 64) else "FAIL"
+m_ov_3d = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", read_full_log()))
+ov_extra = f", ov={m_ov_3d[-1].group(1)}w/{m_ov_3d[-1].group(2)}c" if m_ov_3d else ""
 
 # 3E: Live /v1/vram (resize if --vram-elastic is enabled; else verify clean HTTP 400 elastic-KV mutual-exclusion guard),
 #     /v1/trim, and optional SLEEP -> WAKE
@@ -1076,8 +1246,34 @@ else:
         err_body = exc.read().decode("utf-8", errors="replace")
         assert exc.code == 400 and "vram-elastic" in err_body, f"Unexpected /v1/vram error {exc.code}: {err_body}"
     vram_note = "vram-guard=400"
+# Populate both dual slots with distinct >=8,192-token conversations (QfnRuntime::disk_min_tokens() == 8192)
+# right before POST /v1/trim, keeping Step 3D's short-decode + delayed-12K ov_active test untouched.
+def make_trim_prompt(tag: str) -> str:
+    segs = []
+    for idx in range(48):
+        h = hashlib.sha256(f"iter20-trim-{tag}-{salt}-{idx}".encode("utf-8")).hexdigest()[:16]
+        segs.append(
+            f"namespace trim_{tag}_{idx:03d} {{ constexpr uint64_t kTag = 0x{h}ULL; "
+            f"inline uint64_t mix(uint64_t x) noexcept {{ return (x ^ kTag) * 0x9e3779b97f4a7c15ULL + {idx * 41}ULL; }} }}\n" * 6
+        )
+    return (
+        f"Archive {tag}:\n" + "".join(segs) +
+        f"\nReply with a single C++20 static_assert line confirming `trim_{tag}_000::kTag != trim_{tag}_047::kTag`."
+    )
+
+run_pair(make_trim_prompt("slot_a"), make_trim_prompt("slot_b"), 0.0, 0.0, 32)
+
 st_tr, _ = post_json("/v1/trim", {})
 assert st_tr == 200, f"/v1/trim failed: {st_tr}"
+conv_bcs = [p for p in cache_dir.glob("*.bcs") if re.fullmatch(r"[0-9a-f]{16}-[0-9a-f]{16}\.bcs", p.name)]
+assert len(conv_bcs) >= 2, (
+    f"Expected >=2 spilled top-level slot conversation .bcs files in {cache_dir} after /v1/trim, "
+    f"found {len(conv_bcs)} (all .bcs={len(list(cache_dir.glob('*.bcs')))})"
+)
+# Reclaim tmpfs (/tmp) RAM immediately after verifying .bcs persistence so idle-sleep RAM checks and subsequent
+# high-footprint modes (especially q5-dual on 64 GiB hosts) do not lose MemAvailable to multi-GiB .bcs snapshots.
+for bcs_f in cache_dir.glob("*.bcs"):
+    bcs_f.unlink(missing_ok=True)
 
 life_note = f"{vram_note}+trim=OK"
 if test_sleep == 1:
@@ -1106,25 +1302,16 @@ if test_sleep == 1:
     assert st_w == 200 and r_w["choices"][0]["message"]["content"].strip()
     life_note = f"{vram_note}+trim+sleep/wake=OK" if slept else f"{vram_note}+trim+sleep-ram-guard=OK"
 
-full_log = srv_log.read_text(encoding="utf-8", errors="replace") if srv_log.exists() else ""
-eng_log_txt = ""
-m_el = re.search(r"\[server\]\s+engine log:\s*(\S+)", full_log)
-if m_el:
-    ep = pathlib.Path(m_el.group(1))
-    if ep.exists():
-        raw_eng = ep.read_text(encoding="utf-8", errors="replace")
-        last_boot = raw_eng.rfind("basalt: system:")
-        eng_log_txt = raw_eng[last_boot:] if last_boot >= 0 else raw_eng
-        full_log = full_log + "\n" + eng_log_txt
+full_log = read_full_log()
 
 m_slots_all = list(re.finditer(r"expert cache\s+(\d+)\s+slots", full_log))
 init_slots = int(m_slots_all[-1].group(1)) if m_slots_all else 0
 m_df2 = re.search(r"dflash2:\s*5 layers.*?stores=(\d+)", full_log, re.IGNORECASE)
 drafter_tag = f"dflash2 ({m_df2.group(1)}-store 16-row)" if m_df2 else ("dflash2" if "dflash2" in full_log.lower() else "mtp/other")
 assert "dflash2" in full_log.lower(), f"Expected DFlash2 active on {mode}, check {srv_log}"
-
-m_ov = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", full_log))
-ov_extra = f", ov={m_ov[-1].group(1)}w/{m_ov[-1].group(2)}c" if m_ov else ""
+if not ov_extra:
+    m_ov = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", full_log))
+    ov_extra = f", ov={m_ov[0].group(1)}w/{m_ov[0].group(2)}c" if m_ov else ""
 
 print(json.dumps({
     "mode": mode,
@@ -1145,6 +1332,7 @@ print(json.dumps({
 PYEOF
 
   kill_active_server
+  rm -rf -- "$cache_dir"
 }
 
 run_dual_sleep_wake_probe() {

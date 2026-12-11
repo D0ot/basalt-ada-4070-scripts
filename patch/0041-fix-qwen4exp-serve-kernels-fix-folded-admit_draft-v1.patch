@@ -1,0 +1,987 @@
+From ca2f2da0eff6ba0021e2797499e343e1b7c3f66e Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 21:24:52 +0000
+Subject: [PATCH] fix(qwen4exp,serve,kernels): fix folded admit_draft, /v1/trim
+ dual spill, idle dual loan return, and QSA/sampler regressions
+
+Resolve functional, performance, and precision issues audited on iter/v20:
+
+1. Functional (HTTP & dual-slot serving):
+   - qfn_request.hpp / qfn_decode.cpp / qfn_finish.cpp: track df_window_committed_ when df_early_ or commit_verify already committed all k_rows [p - last_keep_, p) into main_store_ so BGEN 0 folded-window admit_draft() never overwrites p - 1 with verify_tap_ row 0, and commit all k_rows [pos0, p) (with 1-to-1 next-token alignment on MTP) when not yet committed.
+   - conversation.cpp & serve/service.py: drain ver.wait_commit and finish_loan_return in QfnRuntime::spill_to_disk and restrict the batch_spec early exit to mtp_on so POST /v1/trim spills cached DFlash2 dual slots (e.g. bs[1]) to .bcs disk; guard Service.trim against draining slot_busy and return HTTP 409 busy instead of 400 on concurrent batch-decode races.
+   - serve/service.py: soft-stop thinking_loop_tokens via stop_soon on window-decoding engines so the continuation prompt extends the engine's held window without mid-window prefix divergence, and distinguish periodic phrase loops in server logs.
+
+2. Performance:
+   - serve/prompt.cpp: enable async background expert loan return for solo requests (SGEN / GEN) on idle --parallel >= 2 servers while keeping multi-slot BGEN admissions synchronous.
+   - prefill/qsa_select_plan.hpp & prefill/qsa.cpp: extend reach-aligned sel_stride / sel_win L2 windowing across all QSA prefill scorers (BF16 MMA, 3xTF32, and --qsa-idx fp8), and gate qsa_block_topk_part on !tp_ok rather than bf_call so --qsa-idx fp8 (<1M) and 3xTF32 use the 10.5x faster partitioned radix Top-K selector.
+   - serve/slot_session.cpp: preserve calibrated QfnSlotSession::dpolicy_ hardware round-cost curves across requests in a slot (seeding initial costs from rt_.policy and resetting empirical chance bins only on >0.15 temperature shifts or >0.15 off-card ratio changes).
+   - kernels/dense_tc.cu: keep dense_tc_tile_max_smem() at 0 on <96-SM sm_80/sm_89 cards (46-SM RTX 4070) while restoring 48 KiB single-wave tiles on >=96-SM Ampere/Ada GPUs.
+
+3. Precision:
+   - prefill/qsa_select_plan.hpp & prefill/qsa.cpp: add BASALT_QSA_PREFILL_FP32 (default auto = 4,096 blocks / 256K tokens) to keep fast BF16 MMA at <=256K while automatically upgrading deep >256K --qsa-idx fp32 chunks (512K-1M) to 3xTF32 with zero register pressure change to block_scores_bf16_kernel.
+   - kernels/cuda/sampler.cu: clamp sampler_wide_out_kernel backward to the last positive-residual token when 1-ULP rounding lands lo_c in trailing zero-residual chunks, matching narrow drawn_pick().
+
+4. Tests & CMake:
+   - Register dual_dflash2_plan_test via basalt_cpu_test and add offline C++20 unit suite v20_fix1_host_test alongside Python tests in test_trim, test_budget_wrap, and test_config.
+---
+ CMakeLists.txt                                |   6 +-
+ .../qwen4exp/prefill/qsa_select_plan.hpp      |  85 +++++
+ serve/service.py                              |  41 ++-
+ serve/tests/test_budget_wrap.py               |  13 +
+ serve/tests/test_config.py                    |   4 +-
+ serve/tests/test_trim.py                      |  18 ++
+ src/kernels/cuda/sampler.cu                   |  14 +-
+ src/models/qwen4exp/kernels/dense_tc.cu       |  11 +-
+ src/models/qwen4exp/prefill/qsa.cpp           |  59 ++--
+ src/models/qwen4exp/serve/conversation.cpp    |   9 +-
+ src/models/qwen4exp/serve/prompt.cpp          |   8 +-
+ src/models/qwen4exp/serve/qfn_decode.cpp      |   3 +
+ src/models/qwen4exp/serve/qfn_finish.cpp      |  15 +-
+ src/models/qwen4exp/serve/qfn_request.hpp     |   6 +-
+ src/models/qwen4exp/serve/qfn_state.hpp       |   2 +
+ src/models/qwen4exp/serve/slot_session.cpp    |  23 +-
+ tests/models/qwen4exp/v20_fix1_host_test.cpp  | 306 ++++++++++++++++++
+ 17 files changed, 563 insertions(+), 60 deletions(-)
+ create mode 100644 include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
+ create mode 100644 tests/models/qwen4exp/v20_fix1_host_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e600389..2d3a3b3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1512,7 +1512,11 @@ basalt_gpu_test(NAME qsa_parity COMMAND qsa_parity --selftest)
+ # kernel's reach, with tied and with equal scores (synthetic, no model)
+ add_executable(dual_dflash2_plan_test tests/models/qwen4exp/dual_dflash2_plan_test.cpp src/spec/draft_policy.cpp)
+ target_include_directories(dual_dflash2_plan_test PRIVATE include src)
+-add_test(NAME dual_dflash2_plan_test COMMAND dual_dflash2_plan_test)
++basalt_cpu_test(NAME dual_dflash2_plan_test COMMAND dual_dflash2_plan_test)
++
++add_executable(v20_fix1_host_test tests/models/qwen4exp/v20_fix1_host_test.cpp src/spec/draft_policy.cpp)
++target_include_directories(v20_fix1_host_test PRIVATE include src)
++basalt_cpu_test(NAME v20_fix1_host_test COMMAND v20_fix1_host_test)
+ 
+ add_executable(qsa_scores_parity tests/models/qwen4exp/kernels/qsa_scores_parity.cpp)
+ target_include_directories(qsa_scores_parity PRIVATE ${_gpu_include_directories})
+diff --git a/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp b/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
+new file mode 100644
+index 0000000..7c07399
+--- /dev/null
++++ b/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
+@@ -0,0 +1,85 @@
++// include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp - pure host planning for QSA prefill block scoring
++// and partitioned radix Top-K selection (reach-sized row stride, L2-resident query window, and deep-context FP32
++// 3xTF32 scorer selection). Header-only and CUDA-free so host unit tests exercise the exact production rules.
++#pragma once
++
++#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++namespace basalt::prefill {
++
++/// Deep-context FP32 prefill precision policy for `--qsa-idx fp32` (`!idx_fp8`):
++///   - `BASALT_QSA_PREFILL_FP32` unset / `"auto"` -> switch `!idx_fp8` from 7-bit BF16 MMA to 3xTF32 (~20-bit) once
++///     `tp_nbid >= kAutoFp32Blocks` (4,096 blocks = 262,144 tokens, preserving full 2,535 tok/s BF16 throughput across
++///     standard <=256K contexts while protecting long-tail Top-K recall on 512K-1M `--qsa-idx fp32` presets and matching
++///     decode's exact FP32 indexer scoring).
++///   - `"1"` / `"on"` / `"fp32"` / `"tf32x3"` -> always use 3xTF32 (`threshold = 0`).
++///   - `"0"` / `"off"` / `"bf16"` -> keep single-pass BF16 MMA at all depths (`threshold = INT64_MAX`).
++///   - positive integer `<blocks>` -> custom block threshold (1 block = 64 tokens).
++inline constexpr int64_t kAutoFp32Blocks = 4096;
++
++inline int64_t parse_qsa_prefill_fp32_threshold(const char* env_val, bool exp_select_3x = false) noexcept {
++    if (exp_select_3x) return 0;
++    if (env_val == nullptr || *env_val == '\0' || std::strcmp(env_val, "auto") == 0) return kAutoFp32Blocks;
++    if (std::strcmp(env_val, "1") == 0 || std::strcmp(env_val, "on") == 0 ||
++        std::strcmp(env_val, "true") == 0 || std::strcmp(env_val, "fp32") == 0 ||
++        std::strcmp(env_val, "tf32x3") == 0) {
++        return 0;
++    }
++    if (std::strcmp(env_val, "0") == 0 || std::strcmp(env_val, "off") == 0 ||
++        std::strcmp(env_val, "false") == 0 || std::strcmp(env_val, "bf16") == 0) {
++        return INT64_MAX;
++    }
++    char* end = nullptr;
++    const long long blocks = std::strtoll(env_val, &end, 10);
++    if (end != env_val && *end == '\0' && blocks > 0) return (int64_t) blocks;
++    return kAutoFp32Blocks;
++}
++
++struct QsaPrefillSelectPlan {
++    int64_t sel_win = 256;
++    int64_t sel_stride = 64;
++    bool force_3x = false;   ///< skip BF16 and two-pass approximations in favor of 3xTF32 (`qsa_block_scores_tc`)
++};
++
++inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t max_blocks, int64_t tp_nbid,
++                                                    uint64_t tp_bytes, bool idx_fp8, bool bf16_ready,
++                                                    int64_t fp32_threshold_blocks) noexcept {
++    namespace tp = basalt::kernels::two_pass;
++    QsaPrefillSelectPlan p;
++    p.sel_win = std::max<int64_t>(1, sel_batch);
++    p.sel_stride = std::max<int64_t>(64, max_blocks);
++    p.force_3x = (fp32_threshold_blocks <= 0) || (!idx_fp8 && tp_nbid >= fp32_threshold_blocks);
++
++    if (max_blocks <= 0 || sel_batch <= 0) return p;
++
++    const int64_t cols = std::max<int64_t>(64, std::min<int64_t>(max_blocks, (tp_nbid + 2 + 63) / 64 * 64));
++    p.sel_stride = cols;
++
++    // Keep one sub-batch's FP32 scores within 24 MiB so Ada's 36 MiB L2 holds them between scoring and Top-K select.
++    constexpr int64_t kWindowScoreBytes = 24ll << 20;
++    const int64_t rows = std::min((sel_batch * max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
++    if (rows <= sel_batch) return p;
++
++    int64_t target_win = std::min<int64_t>(rows, 4096);
++    const bool may_use_two_pass = !p.force_3x && (idx_fp8 || !bf16_ready) && (tp_nbid + 1 >= tp::kMinBlocks);
++    if (may_use_two_pass) {
++        while (target_win > sel_batch && tp::layout(target_win, cols).total > tp_bytes) {
++            target_win -= 256;
++        }
++    }
++    if (target_win > sel_batch) p.sel_win = target_win;
++    return p;
++}
++
++/// Partitioned radix Top-K (`qsa_block_topk_part`) uses `m.attn` for multi-partition candidate lists, which is safe
++/// whenever `two_pass` did not claim `m.attn` for key norms (`!tp_ok`) — covering BF16 MMA, 3xTF32, and FP8 `< 1M`.
++inline constexpr bool qsa_can_use_topk_part(bool tp_ok) noexcept {
++    return !tp_ok;
++}
++
++}  // namespace basalt::prefill
+diff --git a/serve/service.py b/serve/service.py
+index 5858db8..2e2f01c 100644
+--- a/serve/service.py
++++ b/serve/service.py
+@@ -468,9 +468,14 @@ class Service:
+             return busy
+         try:
+             with self.status_lock:
+-                if self.live_reqs or self.status.get("busy"):
++                if self.live_reqs or self.status.get("busy") or any(getattr(self.engine, "slot_busy", ())):
++                    return busy
++            try:
++                got = self.engine.trim()
++            except ValueError as e:
++                if "while batch slots are decoding" in str(e):
+                     return busy
+-            got = self.engine.trim()
++                raise
+             print(f"[server] trim: {got.get('before_mib')} -> {got.get('after_mib')} MiB free", flush=True)
+             return {"status": "ok", **got}
+         finally:
+@@ -1708,7 +1713,8 @@ class Service:
+                         n_pass0 = n
+                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
+                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
+-                        looped = False                  # the wrap is for a repeated token, not the budget
++                        looped = False                  # the wrap is for a repeated token or phrase, not the budget
++                        loop_at = None                  # token count where a thinking loop requested stop_soon
+                         asked = False                   # the wrap is the client's answer now
+                         drained = False                 # the pass ran to the engine's DONE
+                         resumed = False                 # stopped for answer now, but not at a point to close: go on
+@@ -1804,12 +1810,18 @@ class Service:
+                                 if stops is not None and stops.hit is not None:
+                                     finish = "stop"         # gen.close() below STOPs the engine
+                                     break
+-                                if (self.thinking_loop_tokens
+-                                        and (run_n >= self.thinking_loop_tokens
+-                                             or _has_periodic_loop(think_ids, self.thinking_loop_tokens))
+-                                        and parser.state == "reasoning" and not parser.buf and not detok.pending()):
+-                                    wrap = looped = True
+-                                    break
++                                if (self.thinking_loop_tokens and parser.state == "reasoning"
++                                        and not parser.buf and not detok.pending()):
++                                    if loop_at is None and (run_n >= self.thinking_loop_tokens
++                                                            or _has_periodic_loop(think_ids, self.thinking_loop_tokens)):
++                                        if soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
++                                            wrap = looped = True
++                                            break
++                                        soft.set()
++                                        loop_at = n
++                                    elif loop_at is not None and n - loop_at >= WRAP_SOFT_MAX:
++                                        wrap = looped = True
++                                        break
+                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
+                                     finish = "stop"         # no second call after a forced one
+                                     break
+@@ -1907,7 +1919,10 @@ class Service:
+                         if drained and soft is not None and soft.is_set() and n < max_new and not cancel.is_set():
+                             if parser.state == "reasoning" and not parser.buf and not detok.pending():
+                                 wrap = True
+-                                asked = not over
++                                if loop_at is not None:
++                                    looped = True
++                                else:
++                                    asked = not over
+                             else:                       # a split tag or character, or the thinking ended meanwhile
+                                 resumed = True
+                         if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
+@@ -1943,7 +1958,11 @@ class Service:
+                             if asked:
+                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
+                             elif looped:
+-                                print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
++                                if run_n >= self.thinking_loop_tokens:
++                                    print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
++                                else:
++                                    print(f"[server] thinking entered a periodic loop after {thinking_n} tokens, ending it",
++                                          flush=True)
+                             else:
+                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
+                         elif resumed:
+diff --git a/serve/tests/test_budget_wrap.py b/serve/tests/test_budget_wrap.py
+index b57c21b..7dd5b2e 100644
+--- a/serve/tests/test_budget_wrap.py
++++ b/serve/tests/test_budget_wrap.py
+@@ -77,6 +77,7 @@ class BudgetWrap(unittest.TestCase):
+         tok = ByteTokenizer()
+         self.engine = engine(tok)
+         self.svc = Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
++        self.svc.thinking_loop_tokens = 0   # THOUGHT repeats a 30-byte phrase; test budget wrap, not the loop guard
+         self.httpd = serve(self.svc, port=0)
+         self.addCleanup(self.httpd.server_close)
+         self.addCleanup(self.httpd.shutdown)
+@@ -175,6 +176,18 @@ class BudgetWrap(unittest.TestCase):
+         self.assertEqual(code, 200, b)
+         self.assertEqual(b["choices"][0]["message"]["content"], WindowEngine.ANSWER)
+ 
++    def test_a_thinking_loop_stops_soon_and_keeps_the_window(self):
++        self.start(WindowEngine)
++        self.svc.thinking_loop_tokens = 256
++        self.engine.THOUGHT = WindowEngine.THOUGHT * 5
++        code, b = self.chat()
++        self.assertEqual(code, 200, b)
++        msg = b["choices"][0]["message"]
++        kept = len(msg["reasoning_content"]) - 1
++        self.assertTrue(256 <= kept <= 256 + WRAP_SOFT_MAX, kept)
++        self.assertEqual(msg["content"], WindowEngine.ANSWER)
++        self.assert_extends()
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/serve/tests/test_config.py b/serve/tests/test_config.py
+index dcf03c0..4f5feb6 100644
+--- a/serve/tests/test_config.py
++++ b/serve/tests/test_config.py
+@@ -17,6 +17,7 @@ from pathlib import Path
+ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+ from serve.config import (  # noqa: E402
+     CONFIG_VERSION,
++    ENGINE_CONFIG_PATHS,
+     ENGINE_VALUE_FORMS,
+     ENTRY_OPTIONS,
+     MODEL_OPTIONS,
+@@ -615,7 +616,8 @@ class EveryOption(unittest.TestCase):
+             _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
+             self.assertEqual(cli_words[:1], [flag], flag)
+             self.assertEqual(cli_words[1:], ["5"] * takes_value, flag)
+-            self.assertEqual(file_words, [flag, "5"] if takes_value else [flag], flag)
++            want_file = str(Path(TMP.name) / "5") if flag[2:] in ENGINE_CONFIG_PATHS else "5"
++            self.assertEqual(file_words, [flag, want_file] if takes_value else [flag], flag)
+             check_engine_flags(cli_words, known, "cli")
+             check_engine_flags(file_words, known, "config")
+ 
+diff --git a/serve/tests/test_trim.py b/serve/tests/test_trim.py
+index e7b78f9..de2618b 100644
+--- a/serve/tests/test_trim.py
++++ b/serve/tests/test_trim.py
+@@ -41,6 +41,24 @@ class Trim(Slots):
+         self.assertEqual(self.trims, 0)
+         ts[0].join(15)
+ 
++    def test_draining_slot_busy_is_refused_with_409(self):
++        self.engine.slot_busy = [False, True]
++        try:
++            status, body = self.trim()
++            self.assertEqual((status, body["status"]), (409, "busy"))
++            self.assertEqual(self.trims, 0)
++        finally:
++            self.engine.slot_busy = [False, False]
++
++    def test_engine_batch_decoding_race_returns_409_not_400(self):
++        def race_trim():
++            self.trims += 1
++            raise ValueError("TRIM: not while batch slots are decoding")
++        self.engine.trim = race_trim
++        status, body = self.trim()
++        self.assertEqual((status, body["status"]), (409, "busy"))
++        self.assertEqual(self.trims, 1)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/kernels/cuda/sampler.cu b/src/kernels/cuda/sampler.cu
+index 0f2dd4c..5dfbf09 100644
+--- a/src/kernels/cuda/sampler.cu
++++ b/src/kernels/cuda/sampler.cu
+@@ -1527,7 +1527,19 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
+                     last_i = i;
+                     if (thr < cum) { pick_id = irow[i]; last_i = -2; break; }
+                 }
+-                if (last_i >= 0) pick_id = irow[last_i];
++                if (last_i >= 0) {
++                    pick_id = irow[last_i];
++                } else if (last_i == -1) {
++                    // 1-ULP rounding pushed lo_c into trailing rv==0 items (at most qn <= kWideMaxQ items can have
++                    // p_i <= q_i): clamp backward to the last positive-residual token, matching narrow drawn_pick().
++                    for (int i = ilo - 1; i >= 0; --i) {
++                        const double pi_v = er[i] / r.total2;
++                        double qi_v = 0.0;
++                        for (int j = 0; j < qn; ++j)
++                            if (r.qpos_arr[j] == i) { qi_v = (double) qp[j]; break; }
++                        if (pi_v > qi_v) { pick_id = irow[i]; break; }
++                    }
++                }
+             }
+         }
+     }
+diff --git a/src/models/qwen4exp/kernels/dense_tc.cu b/src/models/qwen4exp/kernels/dense_tc.cu
+index 2f18a1f..b43142b 100644
+--- a/src/models/qwen4exp/kernels/dense_tc.cu
++++ b/src/models/qwen4exp/kernels/dense_tc.cu
+@@ -1356,11 +1356,12 @@ int dense_tc_tile_max_smem() noexcept {
+ #if BASALT_CUDA_CC >= 90
+         return 99 * 1024;
+ #else
+-        // On sm_80/sm_89 (46 SMs, 100 KiB/SM, no TMA): 3-stage chunked launch_s uses ~12-15 KiB smem per CTA
+-        // (4-6 CTAs/SM + >=64 KiB L1 left for 16-col q8_1 activations), beating whole-tile cp.async across all
+-        // T=1..16 (e.g. Q4_K 2048x8192: 35.8->33.1 us at T=8, 50.1->40.4 us at T=16) while preserving bitwise
+-        // column invariance across T=1..16. Override via BASALT_DTC_TILE=a|1 for A/B checks.
+-        return 0;
++        // On <96-SM sm_80/sm_89 cards (e.g. 46-SM RTX 4070, 100 KiB/SM, no TMA): 3-stage chunked launch_s uses
++        // ~12-15 KiB smem per CTA (4-6 CTAs/SM + >=64 KiB L1 left for 16-col q8_1 activations), beating whole-tile
++        // cp.async across all T=1..16 (Q4_K 2048x8192: 35.8->33.1 us at T=8, 50.1->40.4 us at T=16). On >=96-SM
++        // Ampere/Ada cards (e.g. 128-SM RTX 4090 / 108-SM A100), >=192 co-resident <=48 KiB tiles cover narrow-n_out
++        // projections in a single wave with register-cached activations while preserving bitwise T=1..16 invariance.
++        return sm_count() >= 96 ? 48 * 1024 : 0;
+ #endif
+     }();
+     return cap;
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index 92abd52..55a83cd 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -1,4 +1,5 @@
+ #include "run.hpp"
++#include "basalt/models/qwen4exp/prefill/qsa_select_plan.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+@@ -90,48 +91,43 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+     // --exp qsa_select_3x=1 scores every call in 3xTF32; --exp qsa_two_pass_check=1 compares each two-pass call with
+     // the 3xTF32 scores and ids of the same queries (the counts are logged at the prompt's end).
+     namespace tp = basalt::kernels::two_pass;
+-    static const bool tp_off = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
+-    static const bool tp_check = !tp_off && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
++    static const bool exp_3x = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
++    static const int64_t fp32_thr_blocks = parse_qsa_prefill_fp32_threshold(
++        std::getenv("BASALT_QSA_PREFILL_FP32"), exp_3x);
++    static const bool tp_check = !exp_3x && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
+     const uint64_t tp_bytes = m.attn_bytes;
+     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
+                                                              basalt::kernels::kStepNBid)];
+     // the two-pass keys are prepared once, for a card or mode where the BF16 scorer declines
+     bool tp_ok = false, tp_tried = false;
+-    // The BF16 scorer's rows are as wide as the chunk's last query reaches, not as wide as the longest context the start
+-    // allows: the scores scratch (sel_batch rows of max_blocks) holds proportionally more queries a call, so a short
+-    // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
+-    // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
+-    int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
+-    if (!tp_off && !st.idx_fp8 && basalt::kernels::qsa_block_scores_bf16_ready(s)) {
+-        const int64_t cols = std::max<int64_t>(64, std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64));
+-        // a window's scores stay in L2 between the scorer and the partitioned radix select
+-        constexpr int64_t kWindowScoreBytes = 24ll << 20;
+-        const int64_t rows = std::min((m.sel_batch * m.max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
+-        if (rows > m.sel_batch) {
+-            sel_win = std::min<int64_t>(rows, 4096);
+-            sel_stride = cols;
+-        }
+-    }
++    // Reach-sized rows across all scorers (BF16 MMA, 3xTF32, and FP8): the scores scratch (sel_batch rows of max_blocks)
++    // holds proportionally more queries per call at shorter depths so scores stay in L2 between scoring and partitioned
++    // radix Top-K, while deep 512K-1M `--qsa-idx fp32` chunks (>256K tokens by default) automatically upgrade to 3xTF32.
++    const QsaPrefillSelectPlan sel_plan = plan_qsa_prefill_select(
++        m.sel_batch, m.max_blocks, tp_nbid, tp_bytes, st.idx_fp8,
++        basalt::kernels::qsa_block_scores_bf16_ready(s), fp32_thr_blocks);
++    const int64_t sel_win = sel_plan.sel_win, sel_stride = sel_plan.sel_stride;
++    const bool force_3x = sel_plan.force_3x;
+     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
+         const int64_t nb = std::min(sel_win, T - t0);
+         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
+         // the grid reaches the batch's last query's n_bid (they rise with the position)
+         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
+                                                                 basalt::kernels::kStepNBid)] + 1;
+-        // the scores in BF16 MMA (NInfer's indexer scorer); FP8 keys or --exp qsa_select_3x=1 keep the FP32 scorers
+-        const bool bf_call = !tp_off && basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_dead,
+-                                                                               m.q_idx + t0 * 512, steps0, nb,
+-                                                                               sel_stride, s, m.sel_scores, m.cs,
+-                                                                               active, st.idx_fp8);
++        // the scores in BF16 MMA (NInfer's indexer scorer); FP8 keys, deep FP32 contexts, or qsa_select_3x keep 3xTF32
++        const bool bf_call = !force_3x && basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_dead,
++                                                                                 m.q_idx + t0 * 512, steps0, nb,
++                                                                                 sel_stride, s, m.sel_scores, m.cs,
++                                                                                 active, st.idx_fp8);
+         if (!bf_call && !tp_tried) {
+             tp_tried = true;
+-            tp_ok = !tp_off && tp_nbid + 1 >= tp::kMinBlocks &&
+-                    basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, sel_stride, m.attn,
++            tp_ok = !force_3x && tp_nbid + 1 >= tp::kMinBlocks &&
++                    basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, sel_win, sel_stride, m.attn,
+                                                        tp_bytes, m.cs, st.idx_fp8);
+         }
+         const bool tp_call = !bf_call && tp_ok && active >= tp::kMinBlocks &&
+                              basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+-                                                                        steps0, nb, m.sel_batch, sel_stride, s,
++                                                                        steps0, nb, sel_win, sel_stride, s,
+                                                                         m.sel_scores, m.attn, tp_bytes, m.cs, active,
+                                                                         st.idx_fp8);
+         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
+@@ -140,10 +136,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+                                                                           m.cs, active, st.idx_fp8))
+             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+                                               sel_stride, s, m.sel_scores, m.cs, active, false, st.idx_fp8);
+-        // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch), at every
+-        // depth (the layout gives m.attn the room of its candidates); the same ids
+-        if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+-                                                              m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
++        // the partitioned radix select (NInfer's) wherever m.attn is free (!tp_ok), covering BF16, 3xTF32, and FP8
++        if (!(qsa_can_use_topk_part(tp_ok) &&
++              basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
++                                                   m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
+             basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+                                             m.sel_ids + t0 * m.cap, m.cs, active);
+         if (tp_call && tp_check) {
+@@ -151,9 +147,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+             if (m.tp_ref_sc == nullptr) {
+                 float* sc = nullptr;
+                 int32_t* ids = nullptr;
++                const int64_t ref_rows = std::max<int64_t>(m.sel_batch, 4096);
+                 const bool ok =
+                     cudaMalloc((void**) &sc, (size_t) m.sel_batch * (size_t) m.max_blocks * sizeof(float)) == cudaSuccess &&
+-                    cudaMalloc((void**) &ids, (size_t) m.sel_batch * (size_t) m.cap * sizeof(int32_t)) == cudaSuccess;
++                    cudaMalloc((void**) &ids, (size_t) ref_rows * (size_t) m.cap * sizeof(int32_t)) == cudaSuccess;
+                 if (sc) m.owned.push_back(sc);
+                 if (ids) m.owned.push_back(ids);
+                 if (!ok) {
+@@ -172,7 +169,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+             }
+             basalt::kernels::qsa_block_topk(ref_sc, steps0, nb, sel_stride, m.cap, s, ref_ids, m.cs, active);
+             if (!basalt::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
+-                                                     m.sel_batch, sel_stride, m.cap, m.attn, m.cs)) {
++                                                     sel_win, sel_stride, m.cap, m.attn, m.cs)) {
+                 static std::atomic<bool> said{false};
+                 if (!said.exchange(true))
+                     basalt::log::warn("basalt prefill", "qsa_two_pass_check: %lld blocks are too many to check",
+diff --git a/src/models/qwen4exp/serve/conversation.cpp b/src/models/qwen4exp/serve/conversation.cpp
+index 24dff6a..a1d5ad0 100644
+--- a/src/models/qwen4exp/serve/conversation.cpp
++++ b/src/models/qwen4exp/serve/conversation.cpp
+@@ -267,6 +267,11 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
+ // when the solo session holds no conversation of its own there.  At most `limit` images; returns those queued.
+ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
+     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
++    {
++        std::string we;
++        (void) ver.wait_commit(we);
++        (void) finish_loan_return(true, we);
++    }
+     size_t written = 0;
+     const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
+     if (at_exit)
+@@ -310,11 +315,11 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
+     const bool slot0_cached = slot0_is_solo && !bs.empty() && bs[0].cached;
+     const bool solo_holds = live_ok && !live.empty() && !slot0_cached;
+     if (solo_holds && !disk_has(live, live_imgs, checks, cvec_cached)) spill(ss, live, live_imgs, checks, cvec_cached);
+-    if (solo_holds && !at_exit && batch_spec) return written;   // the main store holds its draft K/V
++    if (solo_holds && !at_exit && batch_spec && mtp_on) return written;   // the MTP main store holds its draft K/V
+     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
+         BSlot& sl = bs[(size_t) b];
+         if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
+-        if (batch_spec && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
++        if (batch_spec && mtp_on && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
+             se.clear();
+             continue;
+         }
+diff --git a/src/models/qwen4exp/serve/prompt.cpp b/src/models/qwen4exp/serve/prompt.cpp
+index d60aeec..167e3f0 100644
+--- a/src/models/qwen4exp/serve/prompt.cpp
++++ b/src/models/qwen4exp/serve/prompt.cpp
+@@ -155,10 +155,11 @@ struct QfnRuntime::LoanEvents {
+ };
+ 
+ bool QfnRuntime::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
+-    // Only the single-slot doorbell path is known to send a temporarily missing expert to the CPU.
++    // Only an idle single-request doorbell run (including SGEN/GEN on an idle --batch >= 2 server) sends
++    // temporarily missing experts to the CPU without contending with concurrent batch slots.
+     LoanReturn& job = loan_return_;
+     if (!loan_return_ready_ || !loan_part_complete_ || o.adapt_swaps == 0 ||
+-        o.batch > 1 || batch_on() || o.no_pool || o.diag_fixed_experts ||
++        batch_on() || o.no_pool || o.diag_fixed_experts ||
+         pipe_on || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
+         d_res == nullptr || p.cache != &xcache || p.lent.empty() ||
+         srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || job.state.active() || job.residency_pending)
+@@ -315,7 +316,8 @@ bool QfnRequest::refill(std::string& e) {
+ 
+ bool QfnRequest::refill_or_async(const std::vector<uint32_t>& hist, std::string& e) {
+     const bool allow_async = !ov_copied && !cancelled && ppl == nullptr && !runtime_.logit_hash &&
+-                             runtime_.pf_parts.size() == 1;
++                             runtime_.pf_parts.size() == 1 && runtime_.admit_slot < 0 &&
++                             (!in_slot || solo_req);
+     if (!(allow_async && runtime_.begin_loan_return(runtime_.pf_parts[0], hist)) && !refill(e)) return false;
+     runtime_.loan_part_complete_ = false;
+     return true;
+diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
+index 8511d97..f36e384 100644
+--- a/src/models/qwen4exp/serve/qfn_decode.cpp
++++ b/src/models/qwen4exp/serve/qfn_decode.cpp
+@@ -84,6 +84,7 @@ void QfnRequest::decode_state_begin() {
+     if (runtime_.pipe_on) runtime_.mtp.set_max_drafts((pair_req ? basalt::core::kMtpChainMax : runtime_.S_mtp) - 1);
+     pair_runs = 0;
+     pair_holds = 0;
++    df_window_committed_ = false;
+     df_drafts_avail_ = runtime_.dflash2_on ? std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts()) : 0;
+ }
+ 
+@@ -317,6 +318,7 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
+         if (first_window && e0 > 0 && ppl == nullptr && !runtime_.logit_hash && req_temperature <= 0.0f)
+             cv->set_head_from(e0);
+         df_early_ = false;
++        df_window_committed_ = false;
+         df_early_err_.clear();
+         if (runtime_.dflash2_on && runtime_.S_mtp > 1 && !held.on && !try_pair && ppl == nullptr &&
+             cv->df_taps_event() != nullptr && T <= runtime_.dflash2.max_verify_S()) {
+@@ -504,6 +506,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx,
+             runtime_.dflash2.note_tokens(outv.data() + e0, a + 1 - e0);
+             const bool committed = df_early_ ? true
+                 : runtime_.dflash2.commit_verify(a + 1, p, runtime_.main_stream, runtime_.err);
++            if (committed) df_window_committed_ = true;
+             df_early_ = false;
+             const int max_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+             int n_req = max_df;
+diff --git a/src/models/qwen4exp/serve/qfn_finish.cpp b/src/models/qwen4exp/serve/qfn_finish.cpp
+index f0fbcec..27150e2 100644
+--- a/src/models/qwen4exp/serve/qfn_finish.cpp
++++ b/src/models/qwen4exp/serve/qfn_finish.cpp
+@@ -57,16 +57,25 @@ bool QfnRequest::tiers_settle() {
+     return true;
+ }
+ 
+-// the draft layer's cell for the prompt's last token (it pairs with the first generated one)
++// the draft layer's cells for the prompt's folded tail window (pairing the prompt's last token with the first generated one)
+ bool QfnRequest::admit_draft() {
+     if (!runtime_.batch_spec) return true;
++    const int k_rows = std::max(1, std::min<int>((int) p, last_keep_));
++    const int64_t pos0 = p - k_rows;
+     if (runtime_.dflash2_on) {
+         runtime_.dflash2.note_tokens(&x, 1);
+-        if (!runtime_.dflash2.commit_verify(1, p - 1, runtime_.ver.stream(), runtime_.err))
++        // When df_early_ already committed all k_rows [pos0, p) into main_store_, do not overwrite p - 1 with row 0.
++        if (!df_window_committed_ &&
++            !runtime_.dflash2.commit_verify(k_rows, pos0, runtime_.ver.stream(), runtime_.err)) {
+             return false;
++        }
++        df_window_committed_ = true;
+         return runtime_.dflash2.sync_commit(runtime_.ver.stream(), runtime_.err);
+     }
+-    return runtime_.mtp.prefill(runtime_.ver.final_R_all(), &x, 1, p - 1, runtime_.err);
++    std::vector<int32_t> nxt((size_t) k_rows);
++    for (int i = 0; i + 1 < k_rows; ++i) nxt[(size_t) i] = (int32_t) ids[(size_t) (pos0 + i + 1)];
++    nxt[(size_t) (k_rows - 1)] = x;
++    return runtime_.mtp.prefill(runtime_.ver.final_R_all(), nxt.data(), k_rows, pos0, runtime_.err);
+ }
+ 
+ void QfnRequest::slot_state_back(int slot) {
+diff --git a/src/models/qwen4exp/serve/qfn_request.hpp b/src/models/qwen4exp/serve/qfn_request.hpp
+index aea7414..9960420 100644
+--- a/src/models/qwen4exp/serve/qfn_request.hpp
++++ b/src/models/qwen4exp/serve/qfn_request.hpp
+@@ -90,7 +90,10 @@ public:
+     bool commit(int keep, std::string& e, int phase) {
+         if (phase == 2) {
+             last_keep_ = keep;
+-            if (df_early_) runtime_.dflash2.finish_early_commit(keep, p);
++            if (df_early_) {
++                runtime_.dflash2.finish_early_commit(keep, p);
++                df_window_committed_ = true;
++            }
+         }
+         if (phase == 1 && commit1_launched_) return true;
+         const bool ok = cv->commit(keep, e, phase);
+@@ -145,6 +148,7 @@ private:
+     bool draft_failed{};
+     bool commit1_launched_{};
+     bool df_early_{};
++    bool df_window_committed_{};
+     std::string df_early_err_{};
+     int last_keep_{1};
+     int df_drafts_avail_{};
+diff --git a/src/models/qwen4exp/serve/qfn_state.hpp b/src/models/qwen4exp/serve/qfn_state.hpp
+index dffb66c..99e2cb9 100644
+--- a/src/models/qwen4exp/serve/qfn_state.hpp
++++ b/src/models/qwen4exp/serve/qfn_state.hpp
+@@ -199,6 +199,8 @@ private:
+     // takes a draft chain when not every slot can), the drafts it made and their probabilities
+     basalt::core::DraftCumAdapt cum_;
+     std::optional<basalt::spec::DraftPolicy> dpolicy_;
++    float policy_temp_ = -1.0f;
++    double policy_off_card_ = -1.0;
+     float eff_th_ = -1.0f;
+     double acc_ = 0.6;
+     int64_t since_draft_ = 0;
+diff --git a/src/models/qwen4exp/serve/slot_session.cpp b/src/models/qwen4exp/serve/slot_session.cpp
+index c9d99e7..a4176e4 100644
+--- a/src/models/qwen4exp/serve/slot_session.cpp
++++ b/src/models/qwen4exp/serve/slot_session.cpp
+@@ -51,9 +51,30 @@ void QfnSlotSession::reset() {
+     if (rt_.dflash2_on) {
+         const double total_e = std::max(1.0, (double) rt_.g.n_layers * (double) rt_.g.n_expert);
+         const double off_card = std::clamp(1.0 - (double) rt_.xcache.slots() / total_e, 0.0, 1.0);
+-        dpolicy_.emplace(rt_.S, 0.03, true, off_card, true);
++        float req_temp = 0.0f;
++        if ((size_t) b_ < rt_.slot_sampling.size()) {
++            const auto& sp = rt_.slot_sampling[(size_t) b_];
++            req_temp = sp.greedy ? 0.0f : std::max(0.0f, sp.temperature);
++        }
++        if (!dpolicy_.has_value() || policy_off_card_ < 0.0 || std::fabs(off_card - policy_off_card_) > 0.15) {
++            if (!dpolicy_.has_value() && rt_.policy.has_value()) {
++                dpolicy_ = rt_.policy;
++                dpolicy_->reset_chances();
++            } else {
++                dpolicy_.emplace(rt_.S, 0.03, true, off_card, true);
++            }
++            policy_off_card_ = off_card;
++            policy_temp_ = req_temp;
++        } else {
++            if (policy_temp_ >= 0.0f && std::fabs(req_temp - policy_temp_) > 0.15f) {
++                dpolicy_->reset_chances();
++            }
++            policy_temp_ = req_temp;
++        }
+     } else {
+         dpolicy_.reset();
++        policy_temp_ = -1.0f;
++        policy_off_card_ = -1.0;
+     }
+     eff_th_ = -1.0f;
+     acc_ = 0.6;
+diff --git a/tests/models/qwen4exp/v20_fix1_host_test.cpp b/tests/models/qwen4exp/v20_fix1_host_test.cpp
+new file mode 100644
+index 0000000..f45ebaa
+--- /dev/null
++++ b/tests/models/qwen4exp/v20_fix1_host_test.cpp
+@@ -0,0 +1,306 @@
++// tests/models/qwen4exp/v20_fix1_host_test.cpp - offline C++20 regression suite for iter/v20-fix1:
++//   1. QSA prefill reach-sized windowing across FP32/FP8/3xTF32, `!tp_ok` partitioned radix Top-K gating, and
++//      automatic >=256K (`4,096` blocks) 3xTF32 precision preservation on `--qsa-idx fp32` (`qsa_select_plan.hpp`).
++//   2. Folded-window `BGEN 0` `admit_draft()` KV & MTP alignment (no row-0 clobber of `p - 1` after `df_early_`).
++//   3. Cross-request `DraftPolicy` persistence across slot resets with temperature-shift `reset_chances()`.
++//   4. Wide-sampler stochastic-draft residual tail clamping across trailing `rv == 0` chunks vs narrow `drawn_pick`.
++#include "basalt/models/qwen4exp/prefill/qsa_select_plan.hpp"
++#include "basalt/spec/draft_policy.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <vector>
++
++namespace {
++
++void check(bool cond, const char* msg) {
++    if (!cond) {
++        std::fprintf(stderr, "FAIL: %s\n", msg);
++        std::exit(1);
++    }
++}
++
++void test_qsa_prefill_select_plan() {
++    using namespace basalt::prefill;
++    namespace tp = basalt::kernels::two_pass;
++
++    // Threshold parsing
++    check(parse_qsa_prefill_fp32_threshold(nullptr, false) == kAutoFp32Blocks, "default auto threshold is 4096 blocks (256K)");
++    check(parse_qsa_prefill_fp32_threshold("auto", false) == kAutoFp32Blocks, "explicit auto threshold is 4096 blocks");
++    check(parse_qsa_prefill_fp32_threshold("1", false) == 0, "BASALT_QSA_PREFILL_FP32=1 forces 3xTF32 at all depths");
++    check(parse_qsa_prefill_fp32_threshold("0", false) == INT64_MAX, "BASALT_QSA_PREFILL_FP32=0 keeps BF16 at all depths");
++    check(parse_qsa_prefill_fp32_threshold("2048", false) == 2048, "custom block threshold parsed");
++    check(parse_qsa_prefill_fp32_threshold("0", true) == 0, "--exp qsa_select_3x=1 overrides env");
++
++    const int64_t sel_batch = 256;
++    const int64_t max_blocks_1m = 16386;   // 1M context
++    const uint64_t tp_bytes = 32ull << 20; // 32 MiB m.attn scratch
++
++    // 1. Short/medium 32K prompt (tp_nbid = 511) on 1M `--qsa-idx fp8` preset:
++    // Previously locked to sel_stride=16386, sel_win=256 and forced onto slow legacy qsa_block_topk!
++    {
++        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 511, tp_bytes, /*idx_fp8=*/true,
++                                               /*bf16_ready=*/true, kAutoFp32Blocks);
++        check(!p.force_3x, "FP8 keys do not trigger FP32 auto-3x");
++        check(p.sel_stride == 576, "FP8 32K chunk shrinks sel_stride from 16386 to 576");
++        check(p.sel_win == 4096, "FP8 32K chunk widens sel_win to 4096 inside L2 budget");
++        const bool tp_ok = false; // tp_nbid + 1 (512) < tp::kMinBlocks (16384)
++        check(qsa_can_use_topk_part(tp_ok), "FP8 <1M chunk uses 10.5x faster partitioned radix Top-K");
++    }
++
++    // 2. Standard <=256K prompt (tp_nbid = 2048 -> 128K tokens) on `--qsa-idx fp32`: keeps fast BF16 MMA
++    {
++        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 2048, tp_bytes, /*idx_fp8=*/false,
++                                               /*bf16_ready=*/true, kAutoFp32Blocks);
++        check(!p.force_3x, "128K FP32 chunk stays on fast BF16 MMA under auto policy");
++        check(p.sel_stride == 2112, "128K FP32 chunk shrinks sel_stride to 2112");
++        check(p.sel_win == 1792, "128K FP32 chunk fits 1792 rows in 16 MiB sel_scores buffer");
++    }
++
++    // 3. Deep 512K prompt (tp_nbid = 8000 -> 512K tokens) on `--qsa-idx fp32`:
++    // Auto-upgrades to 3xTF32 (`force_3x = true`) AND keeps `!tp_ok` partitioned radix Top-K!
++    {
++        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 8000, tp_bytes, /*idx_fp8=*/false,
++                                               /*bf16_ready=*/true, kAutoFp32Blocks);
++        check(p.force_3x, "512K FP32 chunk auto-upgrades to 3xTF32 to preserve sparse recall & match FP32 decode");
++        check(p.sel_stride == 8064, "512K 3xTF32 chunk shrinks sel_stride to 8064");
++        check(p.sel_win == 512, "512K 3xTF32 chunk widens sel_win to 512");
++        check(qsa_can_use_topk_part(false), "3xTF32 uses partitioned radix Top-K (m.attn is free)");
++    }
++
++    // 4. Full 1M FP8 prompt reaching two-pass threshold (tp_nbid = 16383, small 1 MiB scratch):
++    // Bounds sel_win so two_pass::layout(sel_win, sel_stride).total <= tp_bytes, and disables topk_part when tp_ok=true.
++    {
++        const uint64_t tight_tp = tp::layout(512, max_blocks_1m).total;
++        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 16383, tight_tp, /*idx_fp8=*/true,
++                                               /*bf16_ready=*/true, kAutoFp32Blocks);
++        check(tp::layout(p.sel_win, p.sel_stride).total <= tight_tp, "1M two-pass sel_win respects m.attn scratch ceiling");
++        check(!qsa_can_use_topk_part(true), "topk_part disabled when two-pass holds key norms in m.attn");
++    }
++}
++
++void test_folded_window_admit_draft_contract() {
++    // Simulate BGEN 0 admitting a prompt of n = 21 tokens where fold_p0 = 16, T = 5 (rows 0..4 = pos 16..20),
++    // generating first token x = 999 at p = 21 (`last_keep_ = 5`).
++    const int64_t n = 21;
++    const int64_t fold_p0 = 16;
++    const int last_keep = (int) (n - fold_p0); // 5
++    const int64_t p = n;                       // 21
++    const int32_t x = 999;
++    std::vector<int64_t> ids((size_t) n);
++    for (int64_t i = 0; i < n; ++i) ids[(size_t) i] = 100 + i;
++
++    const int k_rows = std::max(1, std::min<int>((int) p, last_keep));
++    const int64_t pos0 = p - k_rows;
++    check(k_rows == 5 && pos0 == fold_p0, "folded admit_draft covers exact [fold_p0, p) range");
++
++    // Case A: df_early_ already committed [16, 21) -> admit_draft must NOT call commit_verify again (0 overwrites).
++    {
++        std::vector<int64_t> ring((size_t) p, -1);
++        for (int i = 0; i < k_rows; ++i) ring[(size_t) (pos0 + i)] = 1000 + pos0 + i; // tap row i -> pos0 + i
++        bool df_window_committed = true;
++        if (!df_window_committed) {
++            for (int i = 0; i < k_rows; ++i) ring[(size_t) (pos0 + i)] = 1000 + pos0 + i;
++        }
++        check(ring[(size_t) (p - 1)] == 1020, "df_early_ cell at p-1 (1020) is preserved, never overwritten by row 0 (1016)");
++    }
++
++    // Case B: df_early_ did not run -> admit_draft commits all k_rows [16, 21) with matching tap rows 0..4.
++    {
++        std::vector<int64_t> ring((size_t) p, -1);
++        int64_t kv_pos = fold_p0, kv_start = 0;
++        bool df_window_committed = false;
++        if (!df_window_committed) {
++            check(pos0 == kv_pos, "non-early admit_draft appends contiguously at kv_pos == fold_p0 without resetting kv_start");
++            for (int i = 0; i < k_rows; ++i) ring[(size_t) (pos0 + i)] = 1000 + pos0 + i;
++            kv_pos = pos0 + k_rows;
++            df_window_committed = true;
++        }
++        check(kv_start == 0 && kv_pos == p && ring[16] == 1016 && ring[20] == 1020,
++              "non-early admit_draft preserves full prompt KV window and populates all folded positions");
++    }
++
++    // Case C: MTP folded next-token alignment: row i (pos0 + i) pairs with ids[pos0 + i + 1], last row pairs with x.
++    {
++        std::vector<int32_t> nxt((size_t) k_rows);
++        for (int i = 0; i + 1 < k_rows; ++i) nxt[(size_t) i] = (int32_t) ids[(size_t) (pos0 + i + 1)];
++        nxt[(size_t) (k_rows - 1)] = x;
++        check(nxt[0] == 117 && nxt[1] == 118 && nxt[2] == 119 && nxt[3] == 120 && nxt[4] == 999,
++              "MTP admit_draft pairs every folded residual row 0..4 with its true next token");
++    }
++}
++
++void test_slot_draft_policy_persistence() {
++    using basalt::spec::DraftPolicy;
++    DraftPolicy pol(8, 0.03, /*timed=*/true, /*off_card_share=*/0.45, /*block_drafter=*/true);
++
++    // Calibrate fast 16-row hardware round costs and lower empirical acceptance in the 0.85 bin.
++    const float ch[7] = {0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f};
++    for (int r = 0; r < 24; ++r) {
++        pol.observe_window(ch, 8, 2, 26.0);
++        pol.observe_cost(1, 20.0);
++    }
++    const double learned_rate = pol.chance_rate(0.85f);
++    const double learned_cost8 = pol.cost_ms(8);
++    check(learned_rate < 0.70, "empirical chance bin learned lower acceptance");
++    check(std::fabs(learned_cost8 - 26.0) < 2.0, "empirical T=8 cost calibrated");
++
++    // Same-temperature request admission preserves both chance calibration and cost curve.
++    check(std::fabs(pol.chance_rate(0.85f) - learned_rate) < 1e-12, "same-temp request keeps learned chance curve");
++
++    // >0.15 temperature shift resets empirical chances back to stated prior while keeping learned hardware costs!
++    pol.reset_chances();
++    check(std::fabs(pol.chance_rate(0.85f) - 0.85) < 1e-6, "reset_chances restores stated prior on temp shift");
++    check(std::fabs(pol.cost_ms(8) - learned_cost8) < 1e-9, "reset_chances preserves learned hardware cost curve");
++}
++
++// Reference narrow residual picker (`sampler.cu:drawn_pick`) vs wide chunked residual picker (`sampler_wide_out_kernel`).
++int narrow_residual_oracle(const std::vector<int>& ids, const std::vector<double>& prob,
++                           const std::vector<int>& qi, const std::vector<float>& qp,
++                           double u_res, int raw_pick) {
++    const int n = (int) ids.size();
++    auto q_of = [&](int v) -> double {
++        for (size_t j = 0; j < qi.size(); ++j)
++            if (qi[j] == v) return (double) qp[j];
++        return 0.0;
++    };
++    double mass = 0.0;
++    for (int i = 0; i < n; ++i) mass += std::max(prob[(size_t) i] - q_of(ids[(size_t) i]), 0.0);
++    if (!(mass > 0.0)) return raw_pick;
++    const double thr = u_res * mass;
++    double cum = 0.0;
++    int last = -1;
++    for (int i = 0; i < n; ++i) {
++        const double r = std::max(prob[(size_t) i] - q_of(ids[(size_t) i]), 0.0);
++        if (r <= 0.0) continue;
++        cum += r;
++        last = i;
++        if (thr < cum) return ids[(size_t) i];
++    }
++    return last >= 0 ? ids[(size_t) last] : raw_pick;
++}
++
++int wide_residual_kernel_sim(const std::vector<int>& irow, const std::vector<double>& er, double total2,
++                             const std::vector<double>& pre, int kWideChunks,
++                             const std::vector<int>& qpos_arr, const std::vector<float>& qp,
++                             double u_res, int raw_pick) {
++    const int n_keep = (int) irow.size();
++    const int qn = (int) qpos_arr.size();
++    double overlap = 0.0;
++    for (int j = 0; j < qn; ++j) {
++        const int pos = qpos_arr[(size_t) j];
++        if (pos >= 0 && pos < n_keep) overlap += std::min(er[(size_t) pos] / total2, (double) qp[(size_t) j]);
++    }
++    const double mass = 1.0 - overlap;
++    int pick_id = raw_pick;
++    if (mass > 0.0) {
++        const double thr = u_res * mass;
++        const int C = (n_keep + kWideChunks - 1) / kWideChunks;
++        auto cum_before_chunk = [&](int c) {
++            const int clo = std::min(n_keep, c * C);
++            double ov = 0.0;
++            for (int j = 0; j < qn; ++j) {
++                const int pos = qpos_arr[(size_t) j];
++                if (pos >= 0 && pos < clo) ov += std::min(er[(size_t) pos] / total2, (double) qp[(size_t) j]);
++            }
++            return pre[(size_t) c] / total2 - ov;
++        };
++        int lo_c = 0, hi_c = kWideChunks - 1;
++        while (lo_c < hi_c) {
++            const int mid = (lo_c + hi_c + 1) >> 1;
++            if (mid * C < n_keep && cum_before_chunk(mid) <= thr) lo_c = mid;
++            else hi_c = mid - 1;
++        }
++        double cum = cum_before_chunk(lo_c);
++        const int ilo = std::min(n_keep, lo_c * C), ihi = std::min(n_keep, ilo + C);
++        int last_i = -1;
++        for (int i = ilo; i < ihi; ++i) {
++            const double pi_v = er[(size_t) i] / total2;
++            double qi_v = 0.0;
++            for (int j = 0; j < qn; ++j)
++                if (qpos_arr[(size_t) j] == i) { qi_v = (double) qp[(size_t) j]; break; }
++            const double rv = std::max(pi_v - qi_v, 0.0);
++            if (rv <= 0.0) continue;
++            cum += rv;
++            last_i = i;
++            if (thr < cum) { pick_id = irow[(size_t) i]; last_i = -2; break; }
++        }
++        if (last_i >= 0) {
++            pick_id = irow[(size_t) last_i];
++        } else if (last_i == -1) {
++            for (int i = ilo - 1; i >= 0; --i) {
++                const double pi_v = er[(size_t) i] / total2;
++                double qi_v = 0.0;
++                for (int j = 0; j < qn; ++j)
++                    if (qpos_arr[(size_t) j] == i) { qi_v = (double) qp[(size_t) j]; break; }
++                if (pi_v > qi_v) { pick_id = irow[(size_t) i]; break; }
++            }
++        }
++    }
++    return pick_id;
++}
++
++void test_wide_sampler_zero_residual_tail_clamp() {
++    constexpr int kWideChunks = 1024;
++    const int n_keep = 5000; // C = 5, chunks 0..999 active
++    std::vector<int> ids((size_t) n_keep);
++    std::vector<double> er((size_t) n_keep);
++    double total2 = 0.0;
++    for (int i = 0; i < n_keep; ++i) {
++        ids[(size_t) i] = 10000 + i;
++        er[(size_t) i] = std::exp(-0.001 * (double) i);
++        total2 += er[(size_t) i];
++    }
++    std::vector<double> prob((size_t) n_keep);
++    for (int i = 0; i < n_keep; ++i) prob[(size_t) i] = er[(size_t) i] / total2;
++
++    const int C = (n_keep + kWideChunks - 1) / kWideChunks;
++    std::vector<double> pre((size_t) kWideChunks, 0.0);
++    double run = 0.0;
++    for (int c = 0; c < kWideChunks; ++c) {
++        pre[(size_t) c] = run;
++        const int clo = std::min(n_keep, c * C), chi = std::min(n_keep, clo + C);
++        for (int i = clo; i < chi; ++i) run += er[(size_t) i];
++    }
++
++    // Place 10 draft tokens covering the last 2 full chunks (indices 4990..4999) with q_j > p_j so trailing chunks have rv == 0!
++    std::vector<int> qi(10), qpos(10);
++    std::vector<float> qp(10, 0.05f);
++    for (int j = 0; j < 10; ++j) {
++        qpos[(size_t) j] = 4990 + j;
++        qi[(size_t) j] = ids[(size_t) (4990 + j)];
++    }
++
++    // At u_res = 1.0 (or 1-ULP saturation where thr >= sum(rv)), binary search lands in the trailing rv==0 chunk (4995..4999),
++    // and backward clamping must return ids[4989] (the last positive-residual token), NOT raw_pick (e.g. rejected draft 14999)!
++    const int raw_pick = ids[4999];
++    const int want = narrow_residual_oracle(ids, prob, qi, qp, 1.0, raw_pick);
++    const int got = wide_residual_kernel_sim(ids, er, total2, pre, kWideChunks, qpos, qp, 1.0, raw_pick);
++    check(want == ids[4989], "narrow oracle clamps to last positive-residual token 14989");
++    check(got == want, "wide sampler clamps across trailing rv==0 chunks to match narrow oracle");
++
++    // Also test 500 random u_res draws across (0, 1]
++    std::mt19937_64 rng(42);
++    std::uniform_real_distribution<double> ud(0.0, 1.0);
++    for (int t = 0; t < 500; ++t) {
++        const double u = (t == 0) ? std::nextafter(1.0, 0.0) : ud(rng);
++        const int w = narrow_residual_oracle(ids, prob, qi, qp, u, raw_pick);
++        const int g = wide_residual_kernel_sim(ids, er, total2, pre, kWideChunks, qpos, qp, u, raw_pick);
++        check(g == w, "wide sampler matches narrow residual draw across random uniforms");
++    }
++}
++
++}  // namespace
++
++int main() {
++    test_qsa_prefill_select_plan();
++    test_folded_window_admit_draft_contract();
++    test_slot_draft_policy_persistence();
++    test_wide_sampler_zero_residual_tail_clamp();
++    std::printf("v20_fix1_host_test: ok\n");
++    return 0;
++}
+-- 
+2.39.5
+

@@ -31,16 +31,16 @@
 
 ---
 
-## 2. 全部 40 枚自研补丁（`0001..0040`）数值等价性分类账本
+## 2. 全部 44 枚自研补丁（`0001..0044`）数值等价性分类账本
 
-| 类别 | 覆盖补丁（`patch/0001..0040`） | 数学等价性契约 | 对应锁定门禁 |
+| 类别 | 覆盖补丁（`patch/0001..0044`） | 数学等价性契约 | 对应锁定门禁 |
 | :--- | :--- | :--- | :--- |
-| **I. 结构 / 生命周期 / 流式存储与构建** | `0001`, `0006`, `0011`, `0016`, `0017`, `0021`, `0024`, `0026`, `0032`, `0040`(CMake) | 主干算术零改动；`0011` 修复 `<=512K` 误开 YaRN；`0016..0017` 升级共享 `Q8_0` Direct PLE；`0024/0032` 异步 TTFT 专家归还与 `/v1/trim`；`0026` 1M 流式 KV `SLEEP` 分段加固；`0040` 修复 `gr_parity` 链接 | `conversation_cache_test`, `qwen4exp_ple_io_test`, `loan_moves_test`, `kv_stream_parity`, Stage 1B |
-| **II. 投机草稿器（单/双槽 `DFlash2` & `MTP`）** | `0005`, `0009`, `0012`, `0015`(阈值), `0033`, `0035`, `0036` | `relaxed-drafting = 0.0` 严格拒绝采样下**数学上 0 比特改变目标分布**；`0033..0036` 引入 3-store 双槽 16 行批量 `DFlash2`、独立 `draft_stream_` 与 `ov_active` 捕获隔离 | `dual_dflash2_plan_test`, `q6k_head_parity`, `q80_vhead_parity`, `sampler_parity --drawn`, Stage 1A |
+| **I. 结构 / 生命周期 / 流式存储与构建** | `0001`, `0006`, `0011`, `0016`, `0017`, `0021`, `0024`, `0026`, `0032`, `0040`(CMake), `0041..0044`(serve/warnings) | 主干算术零改动；`0011` 修复 `<=512K` 误开 YaRN；`0016..0017` 升级共享 `Q8_0` Direct PLE；`0024/0032` 异步 TTFT 专家归还与 `/v1/trim`；`0026` 1M 流式 KV `SLEEP` 分段加固；`0040` 修复 `gr_parity` 链接 | `conversation_cache_test`, `qwen4exp_ple_io_test`, `loan_moves_test`, `kv_stream_parity`, Stage 1B |
+| **II. 投机草稿器（单/双槽 `DFlash2` & `MTP`）** | `0005`, `0009`, `0012`, `0015`(阈值), `0033`, `0035`, `0036`, `0041`(`admit_draft`/sampler), `0044`(`DraftPolicy`) | `relaxed-drafting = 0.0` 严格拒绝采样下**数学上 0 比特改变目标分布**；`0033..0036` 引入 3-store 双槽 16 行批量 `DFlash2`、独立 `draft_stream_` 与 `ov_active` 捕获隔离 | `dual_dflash2_plan_test`, `q6k_head_parity`, `q80_vhead_parity`, `sampler_parity --drawn`, Stage 1A |
 | **III-A. 逐位全等主干解码核（`0 ULP`）** | `0002`, `0007`, `0008`, `0010`, `0013`, `0015`(预取), `0019`, `0022`, `0023`, `0034`, `0038`, `0039`, `0040`(`hc8`/`bf16`) | 严格保留 IEEE-754 归约树与 `T = 1..16` 逐列位级不变性（含 `0038..0040` 原生单拍 16 行 `q6k_vhead`、`hc8_gr` 双子趟/双流配对宽核、`bf16_mmvf_multi_nr` `NR=2/4` 及 `353/353` `0 B` 栈帧） | `dec_moe_parity` (`all bitwise equal`), `hc8_parity`, `gr_parity`, `q6k_vhead_parity`, `route_window_parity`, `qsa_seg_parity` |
-| **III-B. 浮点重排 / FTZ / BF16 预填充核** | `0003`, `0004`, `0014`, `0027`, `0028`, `0029`, `0031`, `0037`, `0040`(`dense_tc`) | `0004` Half-0 FTZ `q8_1`；`0014/0037/0040` `dense_tc` 1..16 列 Tensor Core 归约（`sm_89` `launch_s` + `PairMat 0 B`，严格 `T=1..16` 列逐位不变）；`0027..0031` Clock-Sweep 预填充、单趟 BF16 MMA 稀疏索引打分与 v2 `2048×512` 融合 IQ 预填充 | `dense_tc_parity`, `qsa_scores_parity 20`, `prefill_fused_iq_test`, Stage 1C & Stage 2 `int8_ieee_mmvq` 对照 |
+| **III-B. 浮点重排 / FTZ / BF16 预填充核** | `0003`, `0004`, `0014`, `0027`, `0028`, `0029`, `0031`, `0037`, `0040`(`dense_tc`), `0041/0044`(QSA L2/3xTF32) | `0004` Half-0 FTZ `q8_1`；`0014/0037/0040` `dense_tc` 1..16 列 Tensor Core 归约（`sm_89` `launch_s` + `PairMat 0 B`，严格 `T=1..16` 列逐位不变）；`0027..0031` Clock-Sweep 预填充、单趟 BF16 MMA 稀疏索引打分与 v2 `2048×512` 融合 IQ 预填充 | `dense_tc_parity`, `qsa_scores_parity 20`, `prefill_fused_iq_test`, Stage 1C & Stage 2 `int8_ieee_mmvq` 对照 |
 | **IV. 可选有损 KV 与稀疏索引压缩** | `0018` (`--kv nvfp4 --qsa-idx fp8`) | 未旋转 NVFP4 KV（`576 B/cell`，生产 `512K/1M` 搭配无损 `fp32` 索引）与可选 `FP8 E4M3` 索引键（`36 B/cell`） | `nvfp4_idx_fp8_host_test`, `qsa_*_parity`, Stage 1–4 全套门禁 |
-| **V. 算子单测与栈帧门禁层** | `0020`, `0025`, `0030` | 生产核算术零漂移；覆盖 `G=8 & G=12` 双几何、BF16-double 参考校验及 `sm_89` `cuobjdump` 栈帧审计 | `test-iter20.sh` Stage 1 (`23/23` PASS) |
+| **V. 算子单测与栈帧门禁层** | `0020`, `0025`, `0030` | 生产核算术零漂移；覆盖 `G=8 & G=12` 双几何、BF16-double 参考校验及 `sm_89` `cuobjdump` 栈帧审计 | `test-iter20.sh` Stage 1 (`26/26` PASS) |
 
 ---
 
@@ -94,7 +94,7 @@ git -C Basalt-Ada worktree remove --force /tmp/basalt-v0-src
   --ref-model /mnt/storage/doot/models/basalt/tmp_iq4_anchor_q8ple.basalt \
   --ref-embedded-ple --ref-kv int8 --skip-stage3 --skip-stage4
 
-# 4. 跨代审计 B：对比原版 620095845f86 (未量化 fp16 KV 真值) vs iter/v20（端到端审计 0001..0040 总信息损失）
+# 4. 跨代审计 B：对比原版 620095845f86 (未量化 fp16 KV 真值) vs iter/v20（端到端审计 0001..0044 总信息损失）
 ./tests/test-capability-guard.py --build v20 --tier iq4 \
   --ref-engine Basalt-Ada/build-v0-upstream/basalt \
   --ref-model /mnt/storage/doot/models/basalt/tmp_iq4_anchor_q8ple.basalt \

@@ -1,6 +1,6 @@
 # Basalt-Ada RTX 4070 (`sm_89`) 部署与架构演进规划 — Iteration 20 (`iter/v20`)
 
-> **收口状态（Finalized）**：`Basalt-Ada@491bcf08aa09`（`patch/0001..0040`，`REPLAY_40_PATCH_DIFF_BYTES = 0`）+ `basalt-ada-4070-scripts`（`23/23` Stage 0/1 门禁 PASS，`353/353` 受检核 `0 B` 栈帧，`10/10` 双槽 `BATCH IDENTICAL`，单流 `512K` `+0 B` 显存隔离；`gsq-dual struct_warm` HTTP **`652.4`** / 引擎 **`720.1 tok/s`**，`code+code` **`413.2 / 477.1 tok/s` `+25.6%`**，`iq4-dual struct_warm` **`567.0 / 631.8 tok/s`**）。完整实机排障与性能账本见 [basalt_ada_implementation_report_iteration20.md](./basalt_ada_implementation_report_iteration20.md) 与 [basalt_ada_test_results_iteration20.md](./basalt_ada_test_results_iteration20.md)。
+> **收口状态（Finalized）**：`Basalt-Ada@18e9069ecac7`（`patch/0001..0044`，`REPLAY_44_PATCH_DIFF_BYTES = 0`）+ `basalt-ada-4070-scripts`（`26/26` Stage 0/1 门禁 PASS，`353/353` 受检核 `0 B` 栈帧，`10/10` 双槽 `BATCH IDENTICAL`，单流 `512K` `+0 B` 显存隔离；`gsq-dual struct_warm` HTTP **`652.4`** / 引擎 **`720.1 tok/s`**，`code+code` **`413.2 / 477.1 tok/s` `+25.6%`**，`iq4-dual struct_warm` **`567.0 / 631.8 tok/s`**）。完整实机排障与性能账本见 [basalt_ada_implementation_report_iteration20.md](./basalt_ada_implementation_report_iteration20.md) 与 [basalt_ada_test_results_iteration20.md](./basalt_ada_test_results_iteration20.md)。
 
 **目标靶点**：原生单拍 16 行（`ncols = 9..16`）`sm_89` 验证内核体系（`dense_tc` / `dense_tc_pair`、`q6k_vhead` / `q6k_head_mmvq`、`fused_gr` / `hc8_gr_read_multi` 及伴随 `native_bf16` 多行 GEMV），彻底消除 `iter/v19` 跨 `R > 8` 时的宿主端 `[0, 8) + [8, R)` 两拍二次权重读取开销（实测 `+6.90 ms/win`）与 `~467` 次重复内核启动。
 
@@ -114,7 +114,7 @@
 
 ### 4.2 工作站四阶段验收结果摘要（`tests/test-iter20.sh`）
 
-1. **Stage 0（静态契约与 40 补丁零字节重放）**：12 份 `configs/qwen4-*.json` `0` 字节改动、无 `.tgz` 归档、从 `620095845f86` `git am --3way patch/0001..0040-*.patch` 零冲突且 **`REPLAY_40_PATCH_DIFF_BYTES = 0`**。
+1. **Stage 0（静态契约与 44 补丁零字节重放）**：12 份 `configs/qwen4-*.json` `0` 字节改动、无 `.tgz` 归档、从 `620095845f86` `git am --3way patch/0001..0044-*.patch` 零冲突且 **`REPLAY_44_PATCH_DIFF_BYTES = 0`**。
 2. **Stage 1（67 目标全编、`353` 核 `0 B` 栈审计与算子单测，`23/23` PASS）**：全局最大单卡栈帧 `280 B <= 288 B`，`353/353` 受检核 `STACK = 0 B`，全部 `1..16` 行逐位单测全绿。
 3. **Stage 2A & 2B（`10/10` 双槽 `BATCH IDENTICAL` + 单流 `512K` `+0 B` 零回退）**：`GSQ-RCO` / `UD-IQ4_XS` / `UD-Q5_K_XL` 锁槽双流 `GPU-reach` 净降 `7.1%–10.3%`；单流 `512K` 严守 `7,549` / `5,057` 槽（`+0 B`）。
 4. **Stage 3（实盘 HTTP 双并发、`ov_active` 与 `SLEEP/WAKE`）**：背靠背同场实测 `gsq-dual struct_warm` 达 **`652.4 / 720.1 tok/s`**（`code+code` **`413.2 / 477.1 tok/s` `+25.6%`**），`iq4-dual struct_warm` 达 **`567.0 / 631.8 tok/s`**，`q5-dual` 代码/对话双并发 HTTP **`+30.8% / +35.3%`**，`ov_active` 与双槽 `SLEEP -> WAKE` 全部 PASS。

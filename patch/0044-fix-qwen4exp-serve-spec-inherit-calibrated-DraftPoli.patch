@@ -1,0 +1,441 @@
+From 18e9069ecac79c80381513267da5c5f4348e5eaa Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 00:09:37 +0000
+Subject: [PATCH] fix(qwen4exp,serve,spec): inherit calibrated DraftPolicy
+ costs, cap 1M sel_win in L2, and harden spill/loop guards
+
+- Expose DraftPolicy::has_cost_samples() and inherit_costs() so QfnSlotSession::reset() inherits online-calibrated round costs from rt_.policy once measured (instead of locking onto 0-sample cold startup state during init_batch()) without clobbering batch-learned chance bins, and refresh rt_.policy when /v1/vram shifts off_card > 0.15.
+- Allow plan_qsa_prefill_select() to shrink widened sel_batch (e.g. 2048 at T=2048) down to 256 rows at 512K-1M contexts so per-window scores stay within 24 MiB L2 and two-pass scratch stays within m.attn_bytes.
+- Abort spill_to_disk() if ver.wait_commit() or finish_loan_return() reports a stream sync failure, add typed EngineBusy(ValueError) for batch-decoding control refusals, snapshot single-token loop count across soft-stop drains, and guard folded prompt windows against dflash2.max_verify_S().
+---
+ .../qwen4exp/prefill/qsa_select_plan.hpp      | 14 ++++----
+ include/basalt/spec/draft_policy.hpp          |  5 +++
+ serve/engine/errors.py                        |  4 +++
+ serve/engine/process.py                       |  7 ++--
+ serve/service.py                              | 15 +++++++--
+ serve/tests/test_budget_wrap.py               | 15 +++++++++
+ serve/tests/test_trim.py                      | 10 ++++++
+ src/models/qwen4exp/serve/conversation.cpp    |  7 ++--
+ src/models/qwen4exp/serve/qfn_decode.cpp      |  7 +++-
+ src/models/qwen4exp/serve/qfn_prompt.cpp      |  6 +++-
+ src/models/qwen4exp/serve/qfn_state.hpp       |  1 +
+ src/models/qwen4exp/serve/slot_session.cpp    | 14 ++++----
+ src/models/qwen4exp/serve/tier_profile.cpp    |  2 ++
+ src/models/qwen4exp/serve/verify.cpp          |  2 ++
+ src/spec/draft_policy.cpp                     |  9 +++++
+ tests/models/qwen4exp/v20_fix1_host_test.cpp  | 33 +++++++++++++++++++
+ 16 files changed, 129 insertions(+), 22 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp b/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
+index 7c07399..2fe9819 100644
+--- a/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
++++ b/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
+@@ -60,19 +60,19 @@ inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t m
+     const int64_t cols = std::max<int64_t>(64, std::min<int64_t>(max_blocks, (tp_nbid + 2 + 63) / 64 * 64));
+     p.sel_stride = cols;
+ 
+-    // Keep one sub-batch's FP32 scores within 24 MiB so Ada's 36 MiB L2 holds them between scoring and Top-K select.
++    // Keep one sub-batch's FP32 scores within 24 MiB so Ada's 36 MiB L2 holds them between scoring and Top-K select,
++    // even when `layout.cpp` widens `sel_batch` (e.g. 2048 at T=2048) inside the shared MoE scratch region at 512K-1M.
+     constexpr int64_t kWindowScoreBytes = 24ll << 20;
+-    const int64_t rows = std::min((sel_batch * max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
+-    if (rows <= sel_batch) return p;
+-
+-    int64_t target_win = std::min<int64_t>(rows, 4096);
++    const int64_t max_rows = std::min((sel_batch * max_blocks) / cols, kWindowScoreBytes / (cols * 4));
++    const int64_t min_win = std::min<int64_t>(256, p.sel_win);
++    int64_t target_win = std::clamp<int64_t>((max_rows / 256) * 256, min_win, 4096);
+     const bool may_use_two_pass = !p.force_3x && (idx_fp8 || !bf16_ready) && (tp_nbid + 1 >= tp::kMinBlocks);
+     if (may_use_two_pass) {
+-        while (target_win > sel_batch && tp::layout(target_win, cols).total > tp_bytes) {
++        while (target_win > min_win && tp::layout(target_win, cols).total > tp_bytes) {
+             target_win -= 256;
+         }
+     }
+-    if (target_win > sel_batch) p.sel_win = target_win;
++    p.sel_win = target_win;
+     return p;
+ }
+ 
+diff --git a/include/basalt/spec/draft_policy.hpp b/include/basalt/spec/draft_policy.hpp
+index a69dc82..69147ec 100644
+--- a/include/basalt/spec/draft_policy.hpp
++++ b/include/basalt/spec/draft_policy.hpp
+@@ -65,6 +65,11 @@ public:
+     void observe_chances(const float* chance, int t, int accepted);
+     /// Reset empirical chance-to-acceptance bins when sampling temperature shifts across requests, keeping learned round costs.
+     void reset_chances();
++    /// Whether online round-time calibration has recorded at least one timed verify round.
++    bool has_cost_samples() const noexcept { return round_ > 0; }
++    /// Copy measured round-time calibration (`scale_`, `base_`, `base_n_`, `seen_`, `round_`) from `src` without overwriting
++    /// this policy's own empirical chance-to-acceptance bins.
++    void inherit_costs(const DraftPolicy& src) noexcept;
+     /// Only the round's time for window size `t` (e.g. a grammar-modified window whose drafts were not all the drafter's).
+     void observe_cost(int t, double round_ms);
+ 
+diff --git a/serve/engine/errors.py b/serve/engine/errors.py
+index 48c961d..19bc833 100644
+--- a/serve/engine/errors.py
++++ b/serve/engine/errors.py
+@@ -41,6 +41,10 @@ class ModelBusy(RuntimeError):
+     """A model control was refused because requests are active or queued."""
+ 
+ 
++class EngineBusy(ValueError):
++    """The engine refused a control command (TRIM, VRAM) because batch slots are actively decoding."""
++
++
+ class EngineSilent(EngineDied):
+     """The engine was silent too long (or ignored a STOP) and the server ended it; the next request restarts it."""
+ 
+diff --git a/serve/engine/process.py b/serve/engine/process.py
+index 0329eb8..de515f6 100644
+--- a/serve/engine/process.py
++++ b/serve/engine/process.py
+@@ -54,7 +54,7 @@ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logpro
+ from serve.engine import lifeline, suspend
+ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
+ from serve.engine.flags import flag_value
+-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
++from serve.engine.errors import EngineBusy, EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
+ from serve.engine.slots import AdmissionQueue
+ from serve.prompt import REPLY_KEY, PromptText, room_error
+ from serve.util import vram
+@@ -819,7 +819,10 @@ class ProcessEngine:
+                 raise EngineDied("the engine ended")
+             line = line.strip()
+             if line.startswith("ERR"):
+-                raise ValueError(line[4:].strip() or f"the engine refused the {what} command")
++                msg = line[4:].strip() or f"the engine refused the {what} command"
++                if "while batch slots are decoding" in msg:
++                    raise EngineBusy(msg)
++                raise ValueError(msg)
+             if line.startswith(reply):
+                 out = {}
+                 for kv in line.split()[1:]:
+diff --git a/serve/service.py b/serve/service.py
+index 2e2f01c..b6227a6 100644
+--- a/serve/service.py
++++ b/serve/service.py
+@@ -11,7 +11,7 @@ import time
+ from pathlib import Path
+ from typing import Iterator
+ 
+-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
++from serve.engine.errors import EngineBusy, EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
+ from serve.engine.console import engine_facts, hardware_view
+ from serve.engine.mock import Engine
+ from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
+@@ -472,6 +472,8 @@ class Service:
+                     return busy
+             try:
+                 got = self.engine.trim()
++            except EngineBusy:
++                return busy
+             except ValueError as e:
+                 if "while batch slots are decoding" in str(e):
+                     return busy
+@@ -1715,6 +1717,7 @@ class Service:
+                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
+                         looped = False                  # the wrap is for a repeated token or phrase, not the budget
+                         loop_at = None                  # token count where a thinking loop requested stop_soon
++                        loop_single_n = 0               # repeated single-token count captured at loop detection
+                         asked = False                   # the wrap is the client's answer now
+                         drained = False                 # the pass ran to the engine's DONE
+                         resumed = False                 # stopped for answer now, but not at a point to close: go on
+@@ -1814,12 +1817,15 @@ class Service:
+                                         and not parser.buf and not detok.pending()):
+                                     if loop_at is None and (run_n >= self.thinking_loop_tokens
+                                                             or _has_periodic_loop(think_ids, self.thinking_loop_tokens)):
++                                        loop_single_n = run_n if run_n >= self.thinking_loop_tokens else 0
+                                         if soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
+                                             wrap = looped = True
+                                             break
+                                         soft.set()
+                                         loop_at = n
+                                     elif loop_at is not None and n - loop_at >= WRAP_SOFT_MAX:
++                                        if run_n >= self.thinking_loop_tokens:
++                                            loop_single_n = max(loop_single_n, run_n)
+                                         wrap = looped = True
+                                         break
+                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
+@@ -1920,6 +1926,8 @@ class Service:
+                             if parser.state == "reasoning" and not parser.buf and not detok.pending():
+                                 wrap = True
+                                 if loop_at is not None:
++                                    if run_n >= self.thinking_loop_tokens:
++                                        loop_single_n = max(loop_single_n, run_n)
+                                     looped = True
+                                 else:
+                                     asked = not over
+@@ -1958,8 +1966,9 @@ class Service:
+                             if asked:
+                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
+                             elif looped:
+-                                if run_n >= self.thinking_loop_tokens:
+-                                    print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
++                                single_n = max(loop_single_n, run_n if run_n >= self.thinking_loop_tokens else 0)
++                                if single_n >= self.thinking_loop_tokens:
++                                    print(f"[server] thinking repeated one token {single_n} times, ending it", flush=True)
+                                 else:
+                                     print(f"[server] thinking entered a periodic loop after {thinking_n} tokens, ending it",
+                                           flush=True)
+diff --git a/serve/tests/test_budget_wrap.py b/serve/tests/test_budget_wrap.py
+index 7dd5b2e..a174d39 100644
+--- a/serve/tests/test_budget_wrap.py
++++ b/serve/tests/test_budget_wrap.py
+@@ -1,6 +1,8 @@
+ """A thinking budget on the text path: the pass that reaches it ends on the budget's token, so the next pass extends what
+ the engine holds (the engine decodes whole windows and cannot take back a token it has written)."""
++import contextlib
+ import http.client
++import io
+ import json
+ import threading
+ import unittest
+@@ -188,6 +190,19 @@ class BudgetWrap(unittest.TestCase):
+         self.assertEqual(msg["content"], WindowEngine.ANSWER)
+         self.assert_extends()
+ 
++    def test_single_token_loop_with_drain_tail_jump_logs_single_token_repeat(self):
++        self.start(WindowEngine)
++        self.svc.thinking_loop_tokens = 256
++        # 256 % 7 == 4: token 256 ('a') triggers soft.set() mid-window, then tokens 257..259 ('b','c','d') drain and reset run_n
++        self.engine.THOUGHT = ("a" * 256) + "bcdefghijklmn"
++        buf = io.StringIO()
++        with contextlib.redirect_stdout(buf):
++            code, b = self.chat()
++        self.assertEqual(code, 200, b)
++        out = buf.getvalue()
++        self.assertIn("thinking repeated one token 256 times, ending it", out)
++        self.assertNotIn("periodic loop", out)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/serve/tests/test_trim.py b/serve/tests/test_trim.py
+index de2618b..681118c 100644
+--- a/serve/tests/test_trim.py
++++ b/serve/tests/test_trim.py
+@@ -4,6 +4,7 @@ import http.client
+ import json
+ import unittest
+ 
++from serve.engine.errors import EngineBusy
+ from serve.tests.test_concurrency import Slots
+ 
+ 
+@@ -59,6 +60,15 @@ class Trim(Slots):
+         self.assertEqual((status, body["status"]), (409, "busy"))
+         self.assertEqual(self.trims, 1)
+ 
++    def test_typed_engine_busy_returns_409(self):
++        def busy_trim():
++            self.trims += 1
++            raise EngineBusy("TRIM: not while batch slots are decoding")
++        self.engine.trim = busy_trim
++        status, body = self.trim()
++        self.assertEqual((status, body["status"]), (409, "busy"))
++        self.assertEqual(self.trims, 1)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/models/qwen4exp/serve/conversation.cpp b/src/models/qwen4exp/serve/conversation.cpp
+index b66b153..c530bc9 100644
+--- a/src/models/qwen4exp/serve/conversation.cpp
++++ b/src/models/qwen4exp/serve/conversation.cpp
+@@ -269,8 +269,11 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
+     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
+     {
+         std::string we;
+-        (void) ver.wait_commit(we);
+-        (void) finish_loan_return(true, we);
++        if (!ver.wait_commit(we) || !finish_loan_return(true, we)) {
++            basalt::log::warn("basalt serve", "conversation cache: skipped disk spill after stream sync failure (%s)",
++                              we.c_str());
++            return 0;
++        }
+     }
+     size_t written = 0;
+     const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
+diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
+index f36e384..ba3f8b2 100644
+--- a/src/models/qwen4exp/serve/qfn_decode.cpp
++++ b/src/models/qwen4exp/serve/qfn_decode.cpp
+@@ -55,7 +55,12 @@ void QfnRequest::seed_tiers() {
+ 
+ void QfnRequest::decode_state_begin() {
+     if (runtime_.dflash2_on && runtime_.policy.has_value()) {
+-        if (runtime_.policy_temp >= 0.0f && std::fabs(req_temperature - runtime_.policy_temp) > 0.15f) {
++        const double total_e = std::max(1.0, (double) runtime_.g.n_layers * (double) runtime_.g.n_expert);
++        const double off_card = std::clamp(1.0 - (double) runtime_.xcache.slots() / total_e, 0.0, 1.0);
++        if (runtime_.policy_off_card < 0.0 || std::fabs(off_card - runtime_.policy_off_card) > 0.15) {
++            runtime_.policy.emplace(runtime_.S, 0.03, true, off_card, true);
++            runtime_.policy_off_card = off_card;
++        } else if (runtime_.policy_temp >= 0.0f && std::fabs(req_temperature - runtime_.policy_temp) > 0.15f) {
+             runtime_.policy->reset_chances();
+         }
+         runtime_.policy_temp = req_temperature;
+diff --git a/src/models/qwen4exp/serve/qfn_prompt.cpp b/src/models/qwen4exp/serve/qfn_prompt.cpp
+index f6f3650..912d52f 100644
+--- a/src/models/qwen4exp/serve/qfn_prompt.cpp
++++ b/src/models/qwen4exp/serve/qfn_prompt.cpp
+@@ -93,7 +93,11 @@ Flow QfnRequest::read_to(int64_t to) {
+     int64_t rto = to;
+     if (win && to == n - 1 && !part_checkpoint(to) && ppl == nullptr && gguard == nullptr) {
+         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
+-        if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
++        if ((!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) &&
++            (!runtime_.dflash2_on || n - p0 <= runtime_.dflash2.max_verify_S())) {
++            rto = p0;
++            fold_p0 = p0;
++        }
+     }
+     if (win && !refill_or_async({}, runtime_.err)) {
+         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
+diff --git a/src/models/qwen4exp/serve/qfn_state.hpp b/src/models/qwen4exp/serve/qfn_state.hpp
+index 99e2cb9..abb7974 100644
+--- a/src/models/qwen4exp/serve/qfn_state.hpp
++++ b/src/models/qwen4exp/serve/qfn_state.hpp
+@@ -407,6 +407,7 @@ private:
+     std::optional<basalt::spec::SuffixDrafter> sfx;
+     std::optional<basalt::spec::DraftPolicy> policy;
+     float policy_temp = -1.0f;
++    double policy_off_card = -1.0;
+     bool mrope_identity{};
+     std::vector<float> img_rows{};
+     std::vector<const float*> row_ptr{};
+diff --git a/src/models/qwen4exp/serve/slot_session.cpp b/src/models/qwen4exp/serve/slot_session.cpp
+index a4176e4..43e3f8d 100644
+--- a/src/models/qwen4exp/serve/slot_session.cpp
++++ b/src/models/qwen4exp/serve/slot_session.cpp
+@@ -56,16 +56,18 @@ void QfnSlotSession::reset() {
+             const auto& sp = rt_.slot_sampling[(size_t) b_];
+             req_temp = sp.greedy ? 0.0f : std::max(0.0f, sp.temperature);
+         }
++        const bool can_inherit_rt_costs = rt_.policy.has_value() && rt_.policy->has_cost_samples() &&
++                                          rt_.policy_off_card >= 0.0 &&
++                                          std::fabs(off_card - rt_.policy_off_card) <= 0.15;
+         if (!dpolicy_.has_value() || policy_off_card_ < 0.0 || std::fabs(off_card - policy_off_card_) > 0.15) {
+-            if (!dpolicy_.has_value() && rt_.policy.has_value()) {
+-                dpolicy_ = rt_.policy;
+-                dpolicy_->reset_chances();
+-            } else {
+-                dpolicy_.emplace(rt_.S, 0.03, true, off_card, true);
+-            }
++            dpolicy_.emplace(rt_.S, 0.03, true, off_card, true);
++            if (can_inherit_rt_costs) dpolicy_->inherit_costs(*rt_.policy);
+             policy_off_card_ = off_card;
+             policy_temp_ = req_temp;
+         } else {
++            if (!dpolicy_->has_cost_samples() && can_inherit_rt_costs) {
++                dpolicy_->inherit_costs(*rt_.policy);
++            }
+             if (policy_temp_ >= 0.0f && std::fabs(req_temp - policy_temp_) > 0.15f) {
+                 dpolicy_->reset_chances();
+             }
+diff --git a/src/models/qwen4exp/serve/tier_profile.cpp b/src/models/qwen4exp/serve/tier_profile.cpp
+index 7b34eab..f2b6f50 100644
+--- a/src/models/qwen4exp/serve/tier_profile.cpp
++++ b/src/models/qwen4exp/serve/tier_profile.cpp
+@@ -264,8 +264,10 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
+         const double total_e = std::max(1.0, (double) g.n_layers * (double) g.n_expert);
+         const double off_card = std::clamp(1.0 - (double) xcache.slots() / total_e, 0.0, 1.0);
+         (*policy) = basalt::spec::DraftPolicy(S, 0.03, true, off_card, true);
++        policy_off_card = off_card;
+     } else {
+         (*policy) = basalt::spec::DraftPolicy(S, 0.03, false);
++        policy_off_card = -1.0;
+     }
+     policy_temp = -1.0f;
+     (*bpolicy) = dflash2_on ? (*policy) : basalt::spec::DraftPolicy(S, 0.03, false);
+diff --git a/src/models/qwen4exp/serve/verify.cpp b/src/models/qwen4exp/serve/verify.cpp
+index 236dbdb..e03523a 100644
+--- a/src/models/qwen4exp/serve/verify.cpp
++++ b/src/models/qwen4exp/serve/verify.cpp
+@@ -253,8 +253,10 @@ int QfnRuntime::capture_windows() {
+         const double total_e = std::max(1.0, (double) g.n_layers * (double) g.n_expert);
+         const double off_card = std::clamp(1.0 - (double) xcache.slots() / total_e, 0.0, 1.0);
+         policy.emplace(S, 0.03, true, off_card, true);   // timed online-calibrated DFlash2 block-drafter policy
++        policy_off_card = off_card;
+     } else {
+         policy.emplace(S, 0.03, false);   // MTP or lookup window, learned over the whole process
++        policy_off_card = -1.0;
+     }
+     // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images and videos.  The
+     // file is one or more basalt-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
+diff --git a/src/spec/draft_policy.cpp b/src/spec/draft_policy.cpp
+index 09197ba..dcbc11b 100644
+--- a/src/spec/draft_policy.cpp
++++ b/src/spec/draft_policy.cpp
+@@ -60,6 +60,15 @@ void DraftPolicy::reset_chances() {
+     c_n_.fill(0.0);
+ }
+ 
++void DraftPolicy::inherit_costs(const DraftPolicy& src) noexcept {
++    if (!src.has_cost_samples()) return;
++    scale_ = src.scale_;
++    base_ = src.base_;
++    base_n_ = src.base_n_;
++    seen_ = src.seen_;
++    round_ = src.round_;
++}
++
+ int DraftPolicy::bucket(int match) {
+     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
+ }
+diff --git a/tests/models/qwen4exp/v20_fix1_host_test.cpp b/tests/models/qwen4exp/v20_fix1_host_test.cpp
+index f45ebaa..7bf2390 100644
+--- a/tests/models/qwen4exp/v20_fix1_host_test.cpp
++++ b/tests/models/qwen4exp/v20_fix1_host_test.cpp
+@@ -81,6 +81,23 @@ void test_qsa_prefill_select_plan() {
+         check(tp::layout(p.sel_win, p.sel_stride).total <= tight_tp, "1M two-pass sel_win respects m.attn scratch ceiling");
+         check(!qsa_can_use_topk_part(true), "topk_part disabled when two-pass holds key norms in m.attn");
+     }
++
++    // 5. Widened sel_batch = 2048 (layout.cpp at T = 2048 inside shared MoE region) at 1M context (tp_nbid = 16383):
++    // Must shrink sel_win down to 256 (<= 24 MiB L2 score window) and respect two-pass tp_bytes instead of returning 2048 (134 MiB)!
++    {
++        const uint64_t tight_tp_256 = tp::layout(256, max_blocks_1m).total;
++        const auto p_fp8 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tight_tp_256, /*idx_fp8=*/true,
++                                                   /*bf16_ready=*/true, kAutoFp32Blocks);
++        check(p_fp8.sel_win == 256, "widened sel_batch=2048 shrinks sel_win to 256 at 1M depth inside 24 MiB L2 budget");
++        check((uint64_t) p_fp8.sel_win * (uint64_t) p_fp8.sel_stride * sizeof(float) <= (24ull << 20),
++              "1M score window stays within 24 MiB L2 budget");
++        check(tp::layout(p_fp8.sel_win, p_fp8.sel_stride).total <= tight_tp_256,
++              "widened sel_batch=2048 shrinks two-pass scratch below m.attn ceiling");
++
++        const auto p_fp32 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tp_bytes, /*idx_fp8=*/false,
++                                                    /*bf16_ready=*/true, kAutoFp32Blocks);
++        check(p_fp32.force_3x && p_fp32.sel_win == 256, "1M FP32 3xTF32 also shrinks widened sel_batch=2048 down to 256");
++    }
+ }
+ 
+ void test_folded_window_admit_draft_contract() {
+@@ -156,6 +173,22 @@ void test_slot_draft_policy_persistence() {
+     pol.reset_chances();
+     check(std::fabs(pol.chance_rate(0.85f) - 0.85) < 1e-6, "reset_chances restores stated prior on temp shift");
+     check(std::fabs(pol.cost_ms(8) - learned_cost8) < 1e-9, "reset_chances preserves learned hardware cost curve");
++
++    // Cold startup init_batch() check: a slot dpolicy created before rt.policy has cost samples must later inherit
++    // calibrated costs from rt.policy without losing its own batch-observed chance bins.
++    DraftPolicy rt_cold(8, 0.03, /*timed=*/true, /*off_card_share=*/0.45, /*block_drafter=*/true);
++    DraftPolicy slot_pol(8, 0.03, /*timed=*/true, /*off_card_share=*/0.45, /*block_drafter=*/true);
++    check(!rt_cold.has_cost_samples() && !slot_pol.has_cost_samples(), "startup policies begin with 0 cost samples");
++    for (int r = 0; r < 24; ++r) slot_pol.observe_chances(ch, 8, 1); // batch-only rounds learn chance bins, 0 cost samples
++    const double batch_chance = slot_pol.chance_rate(0.85f);
++    check(batch_chance < 0.70 && !slot_pol.has_cost_samples(), "batch rounds calibrate chance bins without cost samples");
++
++    check(pol.has_cost_samples(), "solo-calibrated policy reports has_cost_samples() == true");
++    slot_pol.inherit_costs(pol);
++    check(slot_pol.has_cost_samples(), "slot policy marks cost samples present after inherit_costs");
++    check(std::fabs(slot_pol.cost_ms(8) - learned_cost8) < 1e-9, "slot policy inherits solo-calibrated hardware costs");
++    check(std::fabs(slot_pol.chance_rate(0.85f) - batch_chance) < 1e-12,
++          "inherit_costs preserves slot's own empirical batch chance calibration");
+ }
+ 
+ // Reference narrow residual picker (`sampler.cu:drawn_pick`) vs wide chunked residual picker (`sampler_wide_out_kernel`).
+-- 
+2.39.5
+

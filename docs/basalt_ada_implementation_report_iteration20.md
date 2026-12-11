@@ -189,3 +189,22 @@
 4. **实盘双并发收益与生命周期红线**：背靠背同场实测 `gsq-dual` `struct_warm` 达 HTTP **`652.4` / 引擎 `720.1 tok/s`（`+9.5% / +12.1%`，`GPU-reach -2.53 ms`）**、`code+code` 达 **`413.2` / `477.1 tok/s`（`+25.6% / +22.0%`）**；`iq4-dual` `struct_warm` 达 HTTP **`567.0` / 引擎 `631.8 tok/s`（`+11.9% / +13.1%`，`GPU-reach -2.50 ms`）**；`q5-dual` 常规双并发 HTTP **`+26% ~ +35%`**；`ov_active`、`/v1/vram` 400 互斥、`/v1/trim` 及双槽 `SLEEP (5159 MiB) -> WAKE -> 2-slot decode` 100% PASS。
 5. **`iter/v21` 最高 ROI 演进方向**：
    - 本轮 `--profile` 明确标出下一个最大单点瓶颈已是 **`VRAM hits`（`8.39 ms/window` = `GSQ-RCO` 15 行总 GPU 时间的 40%！）**。在 `iter/v21` 中，针对 `native_expert_grouped`（`IQ2_XXS / IQ3_XXS / IQ3_S / IQ4_XS / Q4_K`）探索 **16 行批量多令牌共享专家权重读取（Multi-Token Grouped Expert MMA / 跨令牌去重合并发射）**——当同层 15 行命中同一热点专家 3–6 次时，将当前逐项/低复用读取合并为单次权重复用，预计可再削减 **`2.5–3.5 ms/window`**，将 `gsq-dual struct+struct` 从 `720 tok/s` 推向 **`850–900+ tok/s`**。
+
+
+---
+
+## 3. 代码审查收口补丁（`patch/0041..0044`，`Basalt-Ada@18e9069ecac7`）
+
+在 `patch/0040` 完成微架构调优后，针对 `iter/v20` 最近提交开展全量功能、性能与精度审查并顺延归档 `patch/0041..0044`（从 `kurryn/main@620095845f86` 顺序应用 `patch/0001..0044-*.patch` 零冲突且 **`REPLAY_44_PATCH_DIFF_BYTES = 0`**，全套 **`26/26`** Stage 0/1 门禁与三档模型包全量四阶段实测通过）：
+
+1. **`0041` (`ca2f2da0eff6`) & `0042` (`f3686c51c5f9`) — 服务功能、折叠窗口草稿对齐、QSA 深上下文与宽采样器修复**：
+   - 修复折叠提示尾窗 `BGEN 0` 中 `QfnRequest::admit_draft()` 仅提交单行导致 `df_early_` 下第 0 行覆写 `p - 1`、非 `df_early_` 清空前缀窗口及 MTP 多行残差错配的缺陷；
+   - 修复 `POST /v1/trim` 在双槽 `DFlash2`（`batch_spec && !mtp_on`）下漏刷 `.bcs` 会话快照与 `ConversationStore` 后台写线程竞态，在 `Runtime::trim` 返回前同步 `flush_conversations()`；
+   - 允许 `--parallel >= 2` 服务在单请求空闲运行期（`!batch_on()`）启用异步 TTFT 专家借调归还；
+   - 为全评分器（BF16 MMA / 3xTF32 / FP8）解锁按实际可达深度缩放的 QSA 预填充查询窗口与 `!tp_ok` 分区基数 Top-K（`qsa_block_topk_part`），并在 `--qsa-idx fp32` 深度 `>= 256K`（`4,096` 块，可通过 `BASALT_QSA_PREFILL_FP32` 覆盖）时自动升级至 3xTF32 保护长尾召回；
+   - 修复宽词表投机拒绝残差采样（`sampler_wide_out_kernel`）在末尾分块全零残差时的回退夹紧，与窄路径 `drawn_pick()` 严格一致。
+2. **`0043` (`4467e8c5e38c`) — 零告警构建清理**：消除 `NVCC 13.2`、`ptxas`（`route_warps` launch bounds）与 `GCC 15.3` `-Wall -Wextra` 全部编译警告，保持 `sm_89` `0 B` 栈帧不变量。
+3. **`0044` (`18e9069ecac7`) — `DraftPolicy` 成本曲线继承、1M QSA L2 窗口下探与防御加固**：
+   - 新增 `DraftPolicy::has_cost_samples()` 与 `inherit_costs()`，消除 `init_batch()` 启动期 0 样本冷 `rt_.policy` 抢占，并在 `/v1/vram` 弹性调整导致 `off_card` 漂移 `> 0.15` 时自动刷新；
+   - 允许 `plan_qsa_prefill_select()` 在 `layout.cpp` 放大 `sel_batch`（如 `T=2048` 时 `2048`）遇上 512K–1M 深上下文时向下收缩至 `256` 行，严格锁在 `24 MiB` L2 分数窗口与 `two_pass` `m.attn_bytes` 上限内；
+   - `spill_to_disk()` 拦截流同步异常、`ProcessEngine` 引入类型化 `EngineBusy(ValueError)`、快照单 token 思考循环计数防止 `soft.set()` 排空期跳变误报，并同步加固外层 `run-qwen4.sh` 退出码/信号转发与 `test-iter20.sh` `tmpfs` `.bcs` 回收。

@@ -1,0 +1,99 @@
+From f3686c57f52c4e2b9b754147342e27c13f1e3a48 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 22:36:56 +0000
+Subject: [PATCH] fix(serve): flush ConversationStore writer before trim_ram on
+ /v1/trim
+
+- Flush queued ConversationStore disk jobs synchronously in Runtime::trim before calling trim_ram() and emitting TRIM, ensuring spilled .bcs files are atomically renamed on disk when POST /v1/trim returns HTTP 200 and allowing trim_ram() to reclaim multi-hundred-MiB SavedConversation buffers from the OS heap.
+- Flush between multi-slot snapshot captures when limit > 1 in QfnRuntime::spill_to_disk and SessionRuntime::spill_to_disk to cap peak host RAM to one snapshot at a time while keeping single-slot idle background spills asynchronous.
+- Add dual-slot >=8192-token synchronous flush regression coverage in conversation_store_test.
+---
+ src/models/qwen4exp/serve/conversation.cpp |  2 +-
+ src/program/serve/runtime.cpp              |  1 +
+ src/program/serve/session_engine.cpp       |  2 +-
+ tests/core/conversation_store_test.cpp     | 31 ++++++++++++++++++++++
+ 4 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/src/models/qwen4exp/serve/conversation.cpp b/src/models/qwen4exp/serve/conversation.cpp
+index a1d5ad0..b66b153 100644
+--- a/src/models/qwen4exp/serve/conversation.cpp
++++ b/src/models/qwen4exp/serve/conversation.cpp
+@@ -289,7 +289,7 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
+             basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
+             return;
+         }
+-        if (at_exit) disk.flush();   // one image in RAM at a time
++        if (at_exit || limit > 1) disk.flush();   // one image in RAM at a time
+         if (!admit_parking(bytes, floor, "disk write", ids.size(), bytes)) return;
+         try {
+             const auto t0 = Clock::now();
+diff --git a/src/program/serve/runtime.cpp b/src/program/serve/runtime.cpp
+index a461544..b3327dd 100644
+--- a/src/program/serve/runtime.cpp
++++ b/src/program/serve/runtime.cpp
+@@ -62,6 +62,7 @@ std::pair<long long, long long> Runtime::trim(bool deep, const char* why) {
+     }
+     // between requests the live conversation also goes to the disk tier, so a restart resumes it from there
+     if (deep && disk.enabled()) live = spill_to_disk(false, SIZE_MAX);
++    if (disk.enabled()) disk.flush();
+     const long long got = trim_ram();
+     const long long after = (long long) (basalt::platform::available_memory() >> 20);
+     basalt::log::info("basalt serve", "trim (%s): %zu parked conversations (%zu MiB) left RAM, %zu to disk, %zu live "
+diff --git a/src/program/serve/session_engine.cpp b/src/program/serve/session_engine.cpp
+index 38b83d0..9a5ecda 100644
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -204,7 +204,7 @@ public:
+             }
+         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
+         const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
+-            if (at_exit) disk.flush();   // one image in RAM at a time
++            if (at_exit || limit > 1) disk.flush();   // one image in RAM at a time
+             const int64_t positions = (int64_t) ids.size();
+             if (!disk.fits(session().running_bytes() + session().cells_bytes(positions))) return;   // no copy the writer drops
+             const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
+diff --git a/tests/core/conversation_store_test.cpp b/tests/core/conversation_store_test.cpp
+index 1ff4a40..46a50ad 100644
+--- a/tests/core/conversation_store_test.cpp
++++ b/tests/core/conversation_store_test.cpp
+@@ -783,6 +783,37 @@ int main() {
+         }
+         remove_dir(dir5);
+     }
++    {
++        // Synchronous flush contract used by Runtime::trim (POST /v1/trim): queuing two >=8192-token dual-slot
++        // conversations and calling flush() must materialize both top-level <id>-<key>.bcs conversation files on disk
++        // immediately before flush() returns (no remaining queued bytes or unrenamed .tmp files).
++        const std::string dir6 = dir + "-dual-trim";
++        std::string err;
++        ConversationStore st;
++        st.set_row_cells(4);
++        CHECK(st.open(dir6, id, 1ull << 30, err));
++        std::vector<int32_t> s0(8400), s1(8600);
++        for (size_t i = 0; i < s0.size(); ++i) s0[i] = 40000 + (int32_t) i;
++        for (size_t i = 0; i < s1.size(); ++i) s1[i] = 60000 + (int32_t) i;
++        SavedConversation c0 = chat(s0, {{4096, Src::kRoot}, {8400, Src::kTurnEnd}});
++        SavedConversation c1 = chat(s1, {{4096, Src::kRoot}, {8600, Src::kTurnEnd}});
++        CHECK(st.put(std::move(c0), 4ull << 30));
++        st.flush();
++        CHECK(st.put(std::move(c1), 4ull << 30));
++        st.flush();
++        CHECK(st.queued_bytes() == 0);
++        CHECK(st.stats().files == 2 && st.stats().written == 2);
++        std::vector<basalt::platform::DirFile> files;
++        CHECK(basalt::platform::list_files(dir6, files));
++        int top_bcs = 0, tmp_left = 0;
++        for (const auto& f : files) {
++            if (f.name.find(".tmp") != std::string::npos) ++tmp_left;
++            // Top-level conversation files are <16-hex>-<16-hex>.bcs (37 chars); block/state files are 38 chars (-b/-s).
++            if (f.name.size() == 37 && f.name[16] == '-' && f.name.substr(33) == ".bcs") ++top_bcs;
++        }
++        CHECK(tmp_left == 0 && top_bcs == 2);
++        remove_dir(dir6);
++    }
+     std::vector<basalt::platform::DirFile> left;
+     if (basalt::platform::list_files(dir, left))
+         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
+-- 
+2.39.5
+

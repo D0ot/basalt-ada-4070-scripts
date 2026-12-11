@@ -1,0 +1,851 @@
+From 4467e8c5e38c52736347b045d15b40199d39fd6a Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 22:36:56 +0000
+Subject: [PATCH] chore(cuda): silence sm_89 nvcc, ptxas, and gcc-15 build
+ warnings
+
+- Guard sm_90/sm_100-only constants and NVFP4/MXFP8 stream helpers under BASALT_CUDA_CC >= 90/100 in dense_ops.cu, fp4_dense.cu, and iq_kernels.cu, and annotate multi-TU / arch-conditional internal helpers with [[maybe_unused]] to eliminate NVCC #177-D diagnostics on sm_89 builds.
+- Use __launch_bounds__(256) on BASALT_CUDA_CC < 90 for route_warps<ITEMS, TOPK> in native_router.cu so sm_89 (1536 threads/SM max) avoids the ptxas .minnctapersm out-of-range warning while keeping bit-identical SASS and 0 B stack frame.
+- Fix GCC 15 -Wmisleading-indentation in qwen4exp/decode/layer.cpp, -Wunused-parameter in record_qsa.cpp, and -Wmissing-field-initializers in inkling2/adapter.cpp.
+---
+ src/kernels/cuda/dense_ops.cu                 |  2 +-
+ src/kernels/cuda/gu2.cuh                      |  2 +-
+ src/kernels/cuda/iq_kernels.cu                | 48 ++++++++++---------
+ src/kernels/cuda/native_mmvq.cu               |  2 +-
+ src/models/inkling2/adapter.cpp               |  2 +-
+ src/models/inkling2/kernels/attn.cu           |  6 +--
+ src/models/inkling2/kernels/ops.cu            |  2 +-
+ src/models/qwen4exp/decode/layer.cpp          |  3 +-
+ .../qwen4exp/decode/verify/record_qsa.cpp     |  2 +-
+ src/models/qwen4exp/kernels/dec_moe.cuh       | 36 +++++++-------
+ src/models/qwen4exp/kernels/dense_tc.cu       | 14 +++---
+ src/models/qwen4exp/kernels/hc_fused.cu       | 30 ++++++------
+ src/models/qwen4exp/kernels/native_router.cu  |  4 ++
+ src/models/qwen4exp/kernels/qsa_mid.cu        |  2 +-
+ .../qwen4exp/kernels/s2_expert_grouped.cu     |  2 +-
+ src/models/qwen4exp/kernels/s_gemv.cu         |  2 +-
+ src/models/qwen4exp/kernels/verify_kernels.cu |  6 +--
+ src/models/qwen4exp/prefill/moe_fused_iq.cu   |  2 +-
+ src/prefill/fp4_dense.cu                      |  6 +--
+ src/prefill/fp8_gemm.cu                       | 22 ++++-----
+ src/prefill/moe_fp4.cu                        | 24 +++++-----
+ src/prefill/q8_gemm.cu                        |  2 +-
+ 22 files changed, 114 insertions(+), 107 deletions(-)
+
+diff --git a/src/kernels/cuda/dense_ops.cu b/src/kernels/cuda/dense_ops.cu
+index b56d8cd..a999e4d 100644
+--- a/src/kernels/cuda/dense_ops.cu
++++ b/src/kernels/cuda/dense_ops.cu
+@@ -378,10 +378,10 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
+ // of a block read the same weights, so those come from L1.
+ // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its
+ // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
++#if BASALT_CUDA_CC >= 90
+ constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
+ constexpr int GP_HV = 48, GP_S = 8, GP_TT = 64, GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
+ // In: FP32 x (two BF16 terms) or BF16 x (exact: one term)
+-#if BASALT_CUDA_CC >= 90
+ template <class In>
+ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
+     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
+diff --git a/src/kernels/cuda/gu2.cuh b/src/kernels/cuda/gu2.cuh
+index 5743cd8..b414eb9 100644
+--- a/src/kernels/cuda/gu2.cuh
++++ b/src/kernels/cuda/gu2.cuh
+@@ -545,7 +545,7 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
+ // Before its wait a kernel reads only the plan (written before the gate/up kernel) and the weights.
+ __device__ __forceinline__ void pdl_trigger() { pdl_launch_dependents(); }   // a no-op on a build below sm_90
+ 
+-__device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
++[[maybe_unused]] __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
+     for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+ }
+ 
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index 074b5f5..2d84516 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -31,7 +31,7 @@
+ namespace basalt::kernels {
+ namespace {
+ 
+-void check(const char* what) {
++[[maybe_unused]] void check(const char* what) {
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
+ }
+@@ -1487,7 +1487,7 @@ template<> struct Split<46> {   // MXFP8: decode 8 E4M3 codes to fp32 once; appl
+ // Down formats whose row is K = 40 calls (n_ff 640): IQ4_NL, Q5_1 and Q5_0 (32-value blocks, two calls) and NVFP4
+ // (64-value blocks, four): eight lanes a row.  MXFP4 takes the generic down path.
+ template<int TD> inline constexpr bool kDown40 = TD == 20 || TD == 40 || TD == 7 || TD == 6;
+-__host__ __device__ constexpr bool kDown40Type(int t) { return t == 20 || t == 40 || t == 7 || t == 6; }
++[[maybe_unused]] __host__ __device__ constexpr bool kDown40Type(int t) { return t == 20 || t == 40 || t == 7 || t == 6; }
+ 
+ // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
+ // spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
+@@ -3131,12 +3131,12 @@ __global__ void dequant_gu_kernel(int ty, int ty_u, const void* __restrict__ gat
+ 
+ // the types dq_dispatch dequantizes; every host entry point accepts them for every role, and a down-only format
+ // (e.g. Q5_1) is refused as gate/up by native_expert_supported's gu_qk, not here
+-bool is_iq(int t) {
++[[maybe_unused]] bool is_iq(int t) {
+     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 19 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
+            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 8 || t == 39 || t == 40 || t == 46;
+ }
+ // values per block of the types the grouped expert kernels take (0 = none)
+-int gu_qk(int t) {
++[[maybe_unused]] int gu_qk(int t) {
+     switch (t) {
+ #define QK_CASE(T) case T: return Fmt<T>::qk;
+         GU_FMTS(QK_CASE)
+@@ -3144,7 +3144,7 @@ int gu_qk(int t) {
+         default: return 0;
+     }
+ }
+-int d_qk(int t) {
++[[maybe_unused]] int d_qk(int t) {
+     switch (t) {
+ #define QK_CASE(T) case T: return Fmt<T>::qk;
+         D_FMTS(QK_CASE)
+@@ -3154,28 +3154,28 @@ int d_qk(int t) {
+ }
+ 
+ // The per-column kernels instead of the ones that decode a weight part once for every column (the same bits; tests)
+-bool g_old_kernels = false;
++[[maybe_unused]] bool g_old_kernels = false;
+ // native_expert_grouped's launches before the group stride and the fused SwiGLU (native_grouped_set_v1; tests): also
+ // the warp-a-row down kernel instead of native_down_sub8_kernel (the same bits)
+-bool g_grouped_v1 = false;
++[[maybe_unused]] bool g_grouped_v1 = false;
+ // 64-bit i-quant codebook tables staged into shared memory
+-constexpr bool g_stage_grid = true;
++[[maybe_unused]] constexpr bool g_stage_grid = true;
+ // five or six columns in one pass of six rather than of eight (the same bits)
+-constexpr bool g_nc6 = true;
++[[maybe_unused]] constexpr bool g_nc6 = true;
+ // the grouped gate/up kernel reads the group's activations from global memory (the same bits as staging them)
+-constexpr bool g_gu_stage = false;
++[[maybe_unused]] constexpr bool g_gu_stage = false;
+ // the grid formats' gate/up rows two a warp (native_gu2_kernel), and the SwiGLU pass inside the down kernel
+ // (native_down2_kernel); native_grouped_set_gu2 sets it for tests.  The same bits.
+-int g_gu2 = 2;
++[[maybe_unused]] int g_gu2 = 2;
+ // the most block rows a grouped call launches when its caller leaves grid_groups to it (more groups take the stride;
+ // the same bits)
+-constexpr int g_dec_gy = 24;
++[[maybe_unused]] constexpr int g_dec_gy = 24;
+ // IQ3_XXS gate/up on int8 tensor cores (1), or only for the calls whose caller asks (2): off (0)
+-constexpr int g_gu_mma = 0;
+-thread_local int t_gu_mma_hint = 0;
++[[maybe_unused]] constexpr int g_gu_mma = 0;
++[[maybe_unused]] thread_local int t_gu_mma_hint = 0;
+ // Whether native_gu_mma_kernel runs on the current device at L's shapes: int8 MMA with device code for it in this
+ // build, n_embd in whole chunks (rows 4-byte aligned), the shared memory without opt-in
+-bool gu_mma_usable(const NativeExpertLayout& L) {
++[[maybe_unused]] bool gu_mma_usable(const NativeExpertLayout& L) {
+     if (L.n_embd <= 0 || L.n_embd % 512 != 0 || L.n_ff % kGmRows != 0 || gu_mma_smem(L.n_embd) > 48 * 1024)
+         return false;
+     static int ok[64] = {};   // per device: 0 unknown, 1 yes, 2 no
+@@ -3193,13 +3193,13 @@ bool gu_mma_usable(const NativeExpertLayout& L) {
+ }
+ // iq_mmvq's IQ3_S calls of 2..8 columns with n_in % 512 == 0 on mmvq_iq3s_mma_kernel where the device runs it (the
+ // same bits); iq_set_mmvq_mma turns it on for tests.
+-bool g_mmvq_mma = false;
++[[maybe_unused]] bool g_mmvq_mma = false;
+ // the fewest columns that take it
+-int g_mmvq_mma_min_t = 4;
+-std::atomic<long> g_mmvq_mma_launches{0};
++[[maybe_unused]] int g_mmvq_mma_min_t = 4;
++[[maybe_unused]] std::atomic<long> g_mmvq_mma_launches{0};
+ // The current device's SM count if it runs mmvq_iq3s_mma_kernel (int8 MMA with device code for it in this build),
+ // else 0; per device
+-int mmvq_mma_sms() {
++[[maybe_unused]] int mmvq_mma_sms() {
+     static int known[64] = {};   // 0 unknown, -1 no, else the SM count
+     int dev = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+@@ -3218,10 +3218,10 @@ int mmvq_mma_sms() {
+ }
+ // The single-matrix mmvq (128-thread blocks, one per 4 rows) does not stage the tables: the 2-8 KB per block cost
+ // more than it saved there, while the grouped expert kernels gain (bitwise the same either way).
+-constexpr bool g_stage_grid_mmvq = false;
++[[maybe_unused]] constexpr bool g_stage_grid_mmvq = false;
+ 
+ template<int TY>
+-void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
++[[maybe_unused]] void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
+                  cudaStream_t s) {
+     if constexpr (TY == 21) {
+         if (g_mmvq_mma && !g_old_kernels && ncols >= std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0)) && ncols <= kGmCols &&
+@@ -3268,7 +3268,7 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
+ #include "gu2.cuh"
+ 
+ template<int TG>
+-void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
++[[maybe_unused]] void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+                float* gate, float* up, bool allow_mma) {
+     if constexpr (TG == 18) {
+@@ -3396,7 +3396,7 @@ inline unsigned sub8_max_gy512(unsigned req_gy) noexcept {
+ }
+ 
+ template<int TD>
+-void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
++[[maybe_unused]] void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
+                  float* out, bool dep = false) {
+     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+@@ -3420,6 +3420,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
+ }  // namespace
+ 
+ #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
++#if BASALT_CUDA_CC >= 90
+ #include "nvfp4_grouped_mma.cuh"
+ 
+ namespace {
+@@ -3514,6 +3515,7 @@ void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned
+     else launch_down_stream<TY, 2>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+ }
+ }  // namespace
++#endif  // BASALT_CUDA_CC >= 90
+ 
+ void iq_set_old_kernels(bool old) { g_old_kernels = old; }
+ int native_grouped_gu2() { return g_gu2; }
+diff --git a/src/kernels/cuda/native_mmvq.cu b/src/kernels/cuda/native_mmvq.cu
+index cadf388..5053502 100644
+--- a/src/kernels/cuda/native_mmvq.cu
++++ b/src/kernels/cuda/native_mmvq.cu
+@@ -1949,7 +1949,7 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
+ }
+ 
+ template<typename Weight, int Qi>
+-void small_f32(const void* weights, const float* x, void* scratch_q8_1,
++[[maybe_unused]] void small_f32(const void* weights, const float* x, void* scratch_q8_1,
+                float* y, int n_in, int n_out, int ncols, void* stream) {
+     validate_shape(n_in, ncols, 32);
+     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+diff --git a/src/models/inkling2/adapter.cpp b/src/models/inkling2/adapter.cpp
+index 4cb008a..d30893f 100644
+--- a/src/models/inkling2/adapter.cpp
++++ b/src/models/inkling2/adapter.cpp
+@@ -76,7 +76,7 @@ public:
+     // <|content_model_end_sampling|> ends a reply, <|message_user|> opens the user's turn, runs of <|unused_200054|> hold a
+     // picture's rows.
+     model::TokenNames token_names() const override {
+-        return {{"<|content_model_end_sampling|>"}, "<|message_user|>", "<|unused_200054|>", "", ""};
++        return {{"<|content_model_end_sampling|>"}, "<|message_user|>", "<|unused_200054|>", "", "", ""};
+     }
+ };
+ 
+diff --git a/src/models/inkling2/kernels/attn.cu b/src/models/inkling2/kernels/attn.cu
+index 637190f..5cf35c0 100644
+--- a/src/models/inkling2/kernels/attn.cu
++++ b/src/models/inkling2/kernels/attn.cu
+@@ -153,7 +153,7 @@ __device__ __forceinline__ void row_scales(const uint8_t* row, float (&s)[2]) {
+     s[1] = __high2float(h);
+ }
+ // An NVFP4 row's eight E4M3 scale bytes (after its kHeadDim / 2 code bytes) and the two scales for quarter i (32 values).
+-__device__ __forceinline__ uint2 nvfp4_scales(const uint8_t* row) {
++[[maybe_unused]] __device__ __forceinline__ uint2 nvfp4_scales(const uint8_t* row) {
+     return *reinterpret_cast<const uint2*>(row + kHeadDim / 2);
+ }
+ __device__ __forceinline__ uint32_t nvfp4_sc2(uint2 s8, int i) {
+@@ -1450,8 +1450,8 @@ __global__ void __launch_bounds__(32) attn_combine_kernel(AttnArgs a, int z, int
+ // attn_split_kernel, and blocks 0..2 of the cluster merge one head each from the slices' shared memory as
+ // attn_combine_kernel does: the same arithmetic in the same order as the three kernels. A longer window keeps the three:
+ // each block would prepare up to all of its rows, and a cluster holds its idle slices' blocks.
+-constexpr int kClusterSplits = 8;
+-constexpr int kFusedRows = 3;
++[[maybe_unused]] constexpr int kClusterSplits = 8;
++[[maybe_unused]] constexpr int kFusedRows = 3;
+ 
+ // ROWS: the window rows a block may prepare (2 for windows of 1-2 rows, 3 for 3)
+ template <int ROWS>
+diff --git a/src/models/inkling2/kernels/ops.cu b/src/models/inkling2/kernels/ops.cu
+index 1d22345..1df957e 100644
+--- a/src/models/inkling2/kernels/ops.cu
++++ b/src/models/inkling2/kernels/ops.cu
+@@ -30,7 +30,7 @@ void check(const char* what) {
+     if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+ }
+ 
+-__device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
++[[maybe_unused]] __device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
+ 
+ __device__ __forceinline__ float warp_sum(float v) {
+ #pragma unroll
+diff --git a/src/models/qwen4exp/decode/layer.cpp b/src/models/qwen4exp/decode/layer.cpp
+index 6eb7631..08c5c58 100644
+--- a/src/models/qwen4exp/decode/layer.cpp
++++ b/src/models/qwen4exp/decode/layer.cpp
+@@ -218,7 +218,8 @@ const WeightRef* w_qkv = v.get("attn_qkv.weight");    const WeightRef* w_gate =
+ const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;    basalt::kernels::SForm f_qkv, f_gate, f_out;    Planes p_qkv, p_gate, p_out;
+     if (!prep_proj(*w_qkv, f_qkv, p_qkv, v.name("attn_qkv.weight"), err)) return false;
+     if (!prep_proj(*w_gate, f_gate, p_gate, v.name("attn_gate.weight"), err)) return false;
+-    if (!prep_proj(*w_out, f_out, p_out, v.name("ssm_out.weight"), err)) return false;    using namespace basalt::kernels;
++    if (!prep_proj(*w_out, f_out, p_out, v.name("ssm_out.weight"), err)) return false;
++    using namespace basalt::kernels;
+ // ---- 1. the activation, in EVERY format a weight on this layer might ask for.  BOTH quantized images are
+ //         produced, because which one is wanted is a property of the TENSOR and the pack mixes them by
+ //         layer - producing only the "right" one is how the per-role assumption gets baked back in.
+diff --git a/src/models/qwen4exp/decode/verify/record_qsa.cpp b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+index 9c456e0..302358f 100644
+--- a/src/models/qwen4exp/decode/verify/record_qsa.cpp
++++ b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+@@ -21,7 +21,7 @@
+ namespace basalt::core {
+ using namespace verify_detail;
+ 
+-bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) {
++bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView& v, bool read_q8) {
+     using namespace basalt::kernels;
+     const int n = T;
+     float* xm = v_.mixed_;
+diff --git a/src/models/qwen4exp/kernels/dec_moe.cuh b/src/models/qwen4exp/kernels/dec_moe.cuh
+index 81bccb0..f7e6dae 100644
+--- a/src/models/qwen4exp/kernels/dec_moe.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe.cuh
+@@ -20,7 +20,7 @@ __device__ __forceinline__ unsigned long long dm_clock() {
+ 
+ // DM_WAIT_STATS: one layer's times (S[0] doorbell, S[1] CUDA0's work done, S[2] the peer landed, S[3] every
+ // tier landed, S[4] the CPU pool landed) into the counters; one thread, after every time is stored
+-__device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int layer) {
++[[maybe_unused]] __device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int layer) {
+     const int np = plan->counts[2], nc = plan->counts[3];
+     const unsigned long long tr = S[0], tc = S[1];
+     const unsigned long long tp = np > 0 ? S[2] : tr, tl = (np > 0 || nc > 0) ? S[3] : tc;
+@@ -43,7 +43,7 @@ __device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int la
+ // ---------------------------------------------------------------- tier plan
+ // Entry i (tid < n) of kind `want`: its group (distinct ids in routing order) and position.  s_* are block arrays.
+ // Writes start[0..ng], and per entry pos[i] (its place in the entry list) for entries of kind `want`, -1 else.
+-__device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_kind, int n, int want, int tid,
++[[maybe_unused]] __device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_kind, int n, int want, int tid,
+                                          int32_t* s_first, int32_t* s_cnt, int32_t* s_gstart, int32_t* s_gidx,
+                                          int32_t* s_pos, int32_t* start, int32_t* s_ng, int32_t* s_ne) {
+     int first = tid, rank = 0, cnt = 0;
+@@ -83,7 +83,7 @@ __device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_
+ 
+ // dm_group's plan from a key array (the id of a device entry, -1 else; padded to a multiple of four) read four
+ // entries at a time.  Leaves s_pos to the caller (no closing barrier): entry tid's place is s_gstart[first] + rank.
+-__device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int tid, int32_t* s_first, int32_t* s_cnt,
++[[maybe_unused]] __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int tid, int32_t* s_first, int32_t* s_cnt,
+                                               int32_t* s_gstart, int32_t* s_gidx, int32_t* start, int32_t* s_ng,
+                                               int32_t* s_ne, int& first_out, int& rank_out) {
+     static_assert(kDmCap == 128, "the scan takes four entries a lane");
+@@ -155,7 +155,7 @@ __device__ __forceinline__ int dm_tier_rows(const DmRouteArgs& a, const int32_t*
+         if (a.xres[q][e] >= 0) return 3 + q;
+     return -1;
+ }
+-__device__ __forceinline__ int dm_tier(const DmRouteArgs& a, int32_t e) { return dm_tier_rows(a, a.res0, a.res1, e); }
++[[maybe_unused]] __device__ __forceinline__ int dm_tier(const DmRouteArgs& a, int32_t e) { return dm_tier_rows(a, a.res0, a.res1, e); }
+ 
+ // The further peers' ring headers: each holds its own entries as kind 2 and every other GPU's as 0.
+ __device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const int32_t* kind, int n, int tid,
+@@ -184,7 +184,7 @@ __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
+ }
+ 
+ // both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both)
+-__device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
++[[maybe_unused]] __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
+                               uint32_t ring, unsigned long long* S) {
+     bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
+     while (!pd || !cd) {
+@@ -366,7 +366,7 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid,
+ // reads its rank, its group's size and whether it opens the group off that mask.  Group indices and starts come from
+ // warp scans and the warp totals.  Entry order, group order and places are those of dm_group_keys.
+ constexpr int kDmGlueExperts = 1024;   // expert ids the mask table covers
+-constexpr int kDmGlueTokens = 16;      // tokens a mask holds
++[[maybe_unused]] constexpr int kDmGlueTokens = 16;      // tokens a mask holds
+ 
+ template<int TG, int TU = TG>
+ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, NativeExpertLayout L,
+@@ -487,7 +487,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
+ }
+ 
+ // co-resident blocks on the current device, an eighth of the SMs left to the side streams (shared expert, ring)
+-template<int TG, int TU = TG> int dm_glue_blocks() {
++template<int TG, int TU = TG> [[maybe_unused]] int dm_glue_blocks() {
+     static int b[64] = {};
+     int dev = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+@@ -723,7 +723,7 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
+     finish();
+ }
+ 
+-template<int TG> int dm_glue1_blocks() {
++template<int TG> [[maybe_unused]] int dm_glue1_blocks() {
+     static int b[64] = {};
+     int dev = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+@@ -1123,7 +1123,7 @@ __device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
+ // dm_experts for the layer's formats, whichever built combination they are: the gate/up phase of its gate/up formats,
+ // then the down phase of its down format.
+ template<bool Q2 = false>
+-__device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
++[[maybe_unused]] __device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
+                                float* out, unsigned int* done, int b, int nb, bool gu2 = false,
+                                const DmWatch* watch = nullptr) {
+     if (!dm_formats_built(L)) return;
+@@ -1170,7 +1170,7 @@ __device__ __forceinline__ bool dm_arrive(unsigned int* arrive, unsigned int tar
+ // The peer's grid barrier (the k-th waits for k * nb arrivals on `bar`): false when the window was aborted or released
+ // meanwhile (block 0 watches the host's word, as in dm_wait_ge).  A block that gets false leaves the kernel; the
+ // others follow at their next wait.
+-__device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar, unsigned int target, int32_t* s_ok) {
++[[maybe_unused]] __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar, unsigned int target, int32_t* s_ok) {
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         __threadfence();
+@@ -1197,8 +1197,8 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
+ 
+ // The peer's warm-up words (DmPeerArgs::arrive, zeroed per launch): the ring whose doorbell block 0 has seen, the
+ // predictor's arrivals, the ring whose expert list is ready, its length, a sink for the touch loads.
+-constexpr int kDmWarmGo = 3, kDmWarmArr = 4, kDmWarmRing = 5, kDmWarmN = 6, kDmWarmSink = 7;
+-constexpr int kDmWarmTok = 5;   // tokens of a ring the predictor reads
++[[maybe_unused]] constexpr int kDmWarmGo = 3, kDmWarmArr = 4, kDmWarmRing = 5, kDmWarmN = 6, kDmWarmSink = 7;
++[[maybe_unused]] constexpr int kDmWarmTok = 5;   // tokens of a ring the predictor reads
+ 
+ __device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return *(const volatile unsigned int*) p; }
+ 
+@@ -1209,7 +1209,7 @@ __device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return *(
+ // them in the L2.  Each part is skipped or cut short once the doorbell is in (kDmWarmGo).  Writes nothing the rings
+ // read.  Not inlined: the rings' expert loop keeps its own register allocation.  `a` is taken by value: a reference to
+ // the kernel parameter makes ptxas build a local copy that the non-inlined callee reads through an unset base.
+-__device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_1* xq, int n_tok, int layer,
++[[maybe_unused]] __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_1* xq, int n_tok, int layer,
+                                      uint32_t next, float* logits, unsigned long long* list, unsigned int ring_arrivals) {
+     __shared__ int32_t s_last, s_go;   // block-uniform decisions (go moves while the block reads it)
+     __shared__ unsigned int s_n;
+@@ -1376,7 +1376,7 @@ __device__ __forceinline__ void dm_mix_rows_t(const uint8_t* w, size_t rb, int r
+     }
+ }
+ 
+-__device__ __forceinline__ void dm_mix_rows(int type, const void* w, int rows, int n_in, const block_q8_1* x, int nt,
++[[maybe_unused]] __device__ __forceinline__ void dm_mix_rows(int type, const void* w, int rows, int n_in, const block_q8_1* x, int nt,
+                                             float* out, int ld, int gw, int nw, int lane) {
+     const int xs = n_in / 32;
+     switch (type) {
+@@ -1414,7 +1414,7 @@ __device__ __forceinline__ void dm_mix_rows_m_t(const uint8_t* w, size_t rb, int
+     }
+ }
+ 
+-__device__ __forceinline__ void dm_mix_rows_m(int type, const void* w, int rows, int n_in, const block_q8_1* x, int nt,
++[[maybe_unused]] __device__ __forceinline__ void dm_mix_rows_m(int type, const void* w, int rows, int n_in, const block_q8_1* x, int nt,
+                                               float* out, int ld, float (*sp)[kDmThreads / 32]) {
+     const int xs = n_in / 32;
+     switch (type) {
+@@ -1453,8 +1453,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
+ // item's weight rows brought into shared memory by a bulk copy issued kTmaStages - 1 items ahead, so a block keeps
+ // several items in flight whatever its warps are doing; the rows are then read from shared memory by the same row
+ // dots (the same bits).  A down item waits for its group's gate/up items (counters, as dm_experts).
+-constexpr int kTmaStages = 3;
+-constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL down rows, 8 IQ4_XS gate/up rows)
++[[maybe_unused]] constexpr int kTmaStages = 3;
++[[maybe_unused]] constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL down rows, 8 IQ4_XS gate/up rows)
+ // The TMA bulk-copy pipeline (mbarrier + cp.async.bulk + the cluster fence) needs sm_90: a build for an
+ // older peer card compiles none of it, and the host side must not choose kind 1 there (the plain kernel
+ // path below covers the same formats).
+@@ -1734,7 +1734,7 @@ int dm_vram_tma_blocks() {
+ #endif  // the TMA kernel exists on this build
+ 
+ template<int TG, int TD>
+-int dm_vram_blocks() {
++[[maybe_unused]] int dm_vram_blocks() {
+     static int known[64] = {};
+     int dev = 0;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+diff --git a/src/models/qwen4exp/kernels/dense_tc.cu b/src/models/qwen4exp/kernels/dense_tc.cu
+index b43142b..bcf3fef 100644
+--- a/src/models/qwen4exp/kernels/dense_tc.cu
++++ b/src/models/qwen4exp/kernels/dense_tc.cu
+@@ -33,7 +33,7 @@ namespace basalt::kernels {
+ namespace {
+ 
+ constexpr int kMaxCols = 8;
+-constexpr int kMaxBatchCols = 16;
++[[maybe_unused]] constexpr int kMaxBatchCols = 16;
+ constexpr int kQ81 = 36;   // bytes of a q8_1 block: half2 (d, d * sum), 32 codes
+ 
+ template<int TYPE> struct Fmt;
+@@ -55,7 +55,7 @@ __host__ __device__ constexpr int row_stride(int sb) {
+ }
+ 
+ // a row's bytes rounded up to an odd number of 16-byte units (row_bytes is a multiple of 16)
+-__host__ __device__ constexpr int one_row_stride(int row_bytes) {
++[[maybe_unused]] __host__ __device__ constexpr int one_row_stride(int row_bytes) {
+     return ((row_bytes / 16) & 1) ? row_bytes : row_bytes + 16;
+ }
+ 
+@@ -916,7 +916,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_one_kernel(const uint8_t* __
+ }
+ 
+ template<int TYPE, int NW, int NB = 1>
+-constexpr int one_smem_bytes(int n_in) {
++[[maybe_unused]] constexpr int one_smem_bytes(int n_in) {
+     return 128 + std::max(NW * 16 * (kMaxCols * NB) * 4, 16 * one_row_stride((n_in / 256) * Fmt<TYPE>::SB)) +
+            (TYPE == 21 ? 2048 : 0);
+ }
+@@ -1206,12 +1206,12 @@ __global__ void __launch_bounds__(32) dense_tc_l2_kernel(const uint8_t* __restri
+ }
+ 
+ template<int TYPE, int S, int MT, int KS, int NB = 1>
+-size_t smem_bytes() {
++[[maybe_unused]] size_t smem_bytes() {
+     return (size_t) S * 16 * MT * row_stride(KS * Fmt<TYPE>::SB) + (size_t) MT * KS * 4 * 16 * (kMaxCols * NB) * 4 +
+            (size_t) (TYPE == 21 ? 2048 : 0);
+ }
+ 
+-int sm_count() {
++[[maybe_unused]] int sm_count() {
+     static const int n = [] {
+         int dev = 0, v = 0;
+         cudaGetDevice(&dev);
+@@ -1325,13 +1325,13 @@ void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, in
+ // the one-tile path takes the shape: a tile per SM of the planning card (core::plan_sms), so a later stage on a smaller
+ // card takes the main card's path (the two paths round differently); check NB=2 smem bound so path never depends on ncols
+ template<int TYPE>
+-bool one_ok(const void* w, int n_in, int n_out) {
++[[maybe_unused]] bool one_ok(const void* w, int n_in, int n_out) {
+     return ((uintptr_t) w & 15) == 0 && (n_in / 256) * Fmt<TYPE>::SB % 16 == 0 &&
+            (n_out + 15) / 16 <= basalt::core::plan_sms() && one_smem_bytes<TYPE, 24, 2>(n_in) <= 99 * 1024;
+ }
+ 
+ template<int TYPE, int NW, int NB = 1>
+-void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
++[[maybe_unused]] void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+     static std::atomic<bool> attr[64];
+     const int dev = opt_in_device("dense_tc_one");
+     if (!attr[dev].load(std::memory_order_acquire)) {
+diff --git a/src/models/qwen4exp/kernels/hc_fused.cu b/src/models/qwen4exp/kernels/hc_fused.cu
+index f2ff458..da2ebda 100644
+--- a/src/models/qwen4exp/kernels/hc_fused.cu
++++ b/src/models/qwen4exp/kernels/hc_fused.cu
+@@ -64,8 +64,8 @@ constexpr int CN_SWB = 4 * CN_SB;              // scale bytes per warp's four ro
+ constexpr int CN_SWT = 384;                    // tensor copies: a warp's scales on their own 128-byte aligned run
+ constexpr int CN_XOFF = CN_WB + WARPS * CN_SWT; // x after the weights and scales
+ constexpr int CN_MIN_NU = N / 32;              // up slices of 32 columns at most
+-constexpr int CN_PART = MAXT * CN_HS * CN_ROWS;   // floats of the dot products
+-constexpr int CN_SSN = MAXT * CN_HS;              // floats of the sums of squares
++[[maybe_unused]] constexpr int CN_PART = MAXT * CN_HS * CN_ROWS;   // floats of the dot products
++[[maybe_unused]] constexpr int CN_SSN = MAXT * CN_HS;              // floats of the sums of squares
+ static_assert(LR % CN_RG == 0 && CN_W % 256 == 0 && CN_XOFF % 16 == 0 && CN_SWT >= CN_SWB && CN_SWT % 128 == 0 &&
+               CN_WB % 128 == 0 && (4 * CN_W) % 128 == 0, "cn geometry");
+ static_assert(CN_XOFF + MAXT * CN_W * 4 <= SMEM, "cn item fits");
+@@ -196,7 +196,7 @@ static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on
+ 
+ // ---------------------------------------------------------------- primitives
+ __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+-__device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
++[[maybe_unused]] __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
+     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+@@ -204,14 +204,14 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
+     (void) bar; (void) count;
+ #endif
+ }
+-__device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
++[[maybe_unused]] __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(bar)), "r"(bytes) : "memory");
+ #else
+     (void) bar; (void) bytes;
+ #endif
+ }
+-__device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned ph) {
++[[maybe_unused]] __device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned ph) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+     unsigned done = 0;
+     while (!done) {
+@@ -222,14 +222,14 @@ __device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned ph) {
+     (void) bar; (void) ph;
+ #endif
+ }
+-__device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
++[[maybe_unused]] __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(bar)) : "memory");
+ #else
+     (void) bar;
+ #endif
+ }
+-__device__ __forceinline__ void bulk_g2s(void* dst, const void* src, unsigned bytes, uint64_t* bar) {
++[[maybe_unused]] __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, unsigned bytes, uint64_t* bar) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)) : "memory");
+@@ -238,7 +238,7 @@ __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, unsigned by
+ #endif
+ }
+ // A 2D tensor copy (box of the map) at element coordinates (x, y) into shared memory, completing on bar.
+-__device__ __forceinline__ void tma_2d(void* dst, const CUtensorMap* map, int x, int y, uint64_t* bar) {
++[[maybe_unused]] __device__ __forceinline__ void tma_2d(void* dst, const CUtensorMap* map, int x, int y, uint64_t* bar) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(smem_u32(bar))
+@@ -247,7 +247,7 @@ __device__ __forceinline__ void tma_2d(void* dst, const CUtensorMap* map, int x,
+     (void) dst; (void) map; (void) x; (void) y; (void) bar;
+ #endif
+ }
+-__device__ __forceinline__ void tma_3d(void* dst, const CUtensorMap* map, int x, int y, int z, uint64_t* bar) {
++[[maybe_unused]] __device__ __forceinline__ void tma_3d(void* dst, const CUtensorMap* map, int x, int y, int z, uint64_t* bar) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+     asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
+                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(z), "r"(smem_u32(bar))
+@@ -256,7 +256,7 @@ __device__ __forceinline__ void tma_3d(void* dst, const CUtensorMap* map, int x,
+     (void) dst; (void) map; (void) x; (void) y; (void) z; (void) bar;
+ #endif
+ }
+-__device__ __forceinline__ void tma_4d(void* dst, const CUtensorMap* map, int x, int y, int z, int w, uint64_t* bar) {
++[[maybe_unused]] __device__ __forceinline__ void tma_4d(void* dst, const CUtensorMap* map, int x, int y, int z, int w, uint64_t* bar) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+     asm volatile("cp.async.bulk.tensor.4d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5}], [%6];"
+                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(z), "r"(w), "r"(smem_u32(bar))
+@@ -322,7 +322,7 @@ __device__ __forceinline__ void cta_signal(unsigned* ctr, int tid) {
+     if (tid == 0) asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(ctr) : "memory");
+ }
+ // fence false: the acquire load and the barrier order the CTA's later accesses (no full fence)
+-__device__ __forceinline__ void cta_wait(const unsigned* ctr, unsigned target, int tid, bool fence = true) {
++[[maybe_unused]] __device__ __forceinline__ void cta_wait(const unsigned* ctr, unsigned target, int tid, bool fence = true) {
+     if (tid == 0) {
+         while (ld_acquire(ctr) < target) {}
+         if (fence) __threadfence();
+@@ -690,7 +690,7 @@ __device__ __forceinline__ int up_smem_bytes(int nc) {
+ 
+ // Thread 0: the slice's 8-bit rows (32 slots per stream from column c0; slots past the slice hold other columns or
+ // zeros) and their scales in up_smem's chunk layout, completing on bar.
+-__device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMap* tm, uint64_t* bar) {
++[[maybe_unused]] __device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMap* tm, uint64_t* bar) {
+     mbar_expect_tx(bar, UPCM + HC * UPCM_SL * SU8 * 2);
+     tma_4d(smem, &tm[0], 0, sl.c0, 0, 0, bar);
+     tma_3d(sc, &tm[1], 0, sl.c0, 0, bar);
+@@ -879,7 +879,7 @@ __device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
+ // and 24 zeros - for every row and token at once; the xor trees run 16 values at a time (warp_sum16_ftz).
+ // `sh`: one row more at wsm, the shared expert's gate input, whose dot gives gate_sh (shared_expert_multi's sigmoid).
+ template <int T, int RMAX = RT_MAX_ROWS>
+-__device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0, int e1, int tid,
++[[maybe_unused]] __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0, int e1, int tid,
+                                float* partials /* [RMAX * T][WARPS] */, unsigned long long* lg64, unsigned tag,
+                                bool sh) {
+     const int lane = tid & 31, warp = tid >> 5, ne = e1 - e0, nr = ne + (sh ? 1 : 0);
+@@ -1063,7 +1063,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int
+ 
+ // One copy of the top-10's code for the item and its dry run, so the dry run loads the code the item runs.
+ template <bool DBG>
+-__device__ __noinline__ void hc_top10_item(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
++[[maybe_unused]] __device__ __noinline__ void hc_top10_item(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
+                                            unsigned long long* dbg, int b, const unsigned long long* tg,
+                                            unsigned tag) {
+     hc_top10<DBG>(logits, ids, weights, lane, cand, dbg, b, tg, tag);
+@@ -1086,7 +1086,7 @@ struct Items {
+     }
+ };
+ 
+-constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per warp
++[[maybe_unused]] constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per warp
+ 
+ template <int T, bool DBG>
+ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
+diff --git a/src/models/qwen4exp/kernels/native_router.cu b/src/models/qwen4exp/kernels/native_router.cu
+index 40d2ba0..51f3c62 100644
+--- a/src/models/qwen4exp/kernels/native_router.cu
++++ b/src/models/qwen4exp/kernels/native_router.cu
+@@ -104,7 +104,11 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
+ // and warp butterfly reductions of `route<ITEMS, TOPK>` so every token's ids and weights are bit-identical.
+ constexpr unsigned kRouteWarpsPerCta = 8;
+ template <int ITEMS, int TOPK = 10>
++#if BASALT_CUDA_CC >= 90
+ __launch_bounds__(256, 8)
++#else
++__launch_bounds__(256)
++#endif
+ __global__ void route_warps(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                             float* __restrict__ weights, int n_tok) {
+     pdl_wait();
+diff --git a/src/models/qwen4exp/kernels/qsa_mid.cu b/src/models/qwen4exp/kernels/qsa_mid.cu
+index a816abc..0669f85 100644
+--- a/src/models/qwen4exp/kernels/qsa_mid.cu
++++ b/src/models/qwen4exp/kernels/qsa_mid.cu
+@@ -137,7 +137,7 @@ __global__ void __launch_bounds__(256) qproj_half_kernel(const uint8_t* __restri
+ #endif
+ }
+ 
+-int sb_of(int type) {
++[[maybe_unused]] int sb_of(int type) {
+     switch (type) {
+         case 8: return Fmt<8>::SB;
+         case 12: return Fmt<12>::SB;
+diff --git a/src/models/qwen4exp/kernels/s2_expert_grouped.cu b/src/models/qwen4exp/kernels/s2_expert_grouped.cu
+index 384129a..f2a5925 100644
+--- a/src/models/qwen4exp/kernels/s2_expert_grouped.cu
++++ b/src/models/qwen4exp/kernels/s2_expert_grouped.cu
+@@ -575,7 +575,7 @@ namespace {
+ // every entry of the group (a token routed to that expert) computed from ONE read of each row.  Per entry the
+ // arithmetic is `row_dot_s2_q8`'s, chunk by chunk in the same lane order, so every entry is bitwise the per-entry
+ // hit kernel's.
+-constexpr int GU_CHUNKS = (H / 32 + 31) / 32;   // 3: chunks of a gate/up row per lane (80 chunks / 32 lanes)
++[[maybe_unused]] constexpr int GU_CHUNKS = (H / 32 + 31) / 32;   // 3: chunks of a gate/up row per lane (80 chunks / 32 lanes)
+ constexpr int GMAX = 8;                          // entries per group (tokens routed to one expert in a window)
+ // a group holds one entry per token of the window routed to its expert, and the kernels below keep at
+ // most GMAX of them (`min(..., GMAX)`): a longer window would drop entries without a word.
+diff --git a/src/models/qwen4exp/kernels/s_gemv.cu b/src/models/qwen4exp/kernels/s_gemv.cu
+index baf7667..5b45881 100644
+--- a/src/models/qwen4exp/kernels/s_gemv.cu
++++ b/src/models/qwen4exp/kernels/s_gemv.cu
+@@ -31,7 +31,7 @@ __constant__ signed char kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                        1,   13,   25,  38,  53,  69,  89,  113};
+ 
+ template <int CODE_BITS>
+-__device__ __forceinline__ float decode(int code, int bias, int codebook) {
++[[maybe_unused]] __device__ __forceinline__ float decode(int code, int bias, int codebook) {
+     if (codebook == (int) Codebook::Iq4Nl) return (float) kIq4Nl[code & 0x0F];
+     return (float) (code + bias);       // the bias is applied to the CODE, in the integer domain
+ }
+diff --git a/src/models/qwen4exp/kernels/verify_kernels.cu b/src/models/qwen4exp/kernels/verify_kernels.cu
+index c6a5e75..658852d 100644
+--- a/src/models/qwen4exp/kernels/verify_kernels.cu
++++ b/src/models/qwen4exp/kernels/verify_kernels.cu
+@@ -30,7 +30,7 @@ constexpr int S = 128;          // GDN state size
+ constexpr int RG = 4;
+ constexpr int RPG = S / RG;
+ 
+-__device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
++[[maybe_unused]] __device__ __forceinline__ uint64_t u64_min(uint64_t a, uint64_t b) { return a < b ? a : b; }
+ 
+ void check(const char* what) {
+     const cudaError_t e = cudaGetLastError();
+@@ -397,8 +397,8 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
+ // The lazy layers' items (layer-major), claimed from the epoch's lazy counter (line 10, reset by the begin kernel): every
+ // item of the first `must_layers`, then more while *stop != stop_value.  A block claims only after that check, and
+ // commits every item it claims.
+-constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
+-constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
++[[maybe_unused]] constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
++[[maybe_unused]] constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
+ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
+                                                                   int must_layers, const uint32_t* stop,
+                                                                   uint32_t stop_value, GdnLazyPf pf) {
+diff --git a/src/models/qwen4exp/prefill/moe_fused_iq.cu b/src/models/qwen4exp/prefill/moe_fused_iq.cu
+index a3f99fe..4977d42 100644
+--- a/src/models/qwen4exp/prefill/moe_fused_iq.cu
++++ b/src/models/qwen4exp/prefill/moe_fused_iq.cu
+@@ -74,7 +74,7 @@ constexpr int WLD = 80;                 // bytes per decoded weight row of a sta
+ __host__ __device__ constexpr int tile_rows(int ww) { return 256 / ww; }
+ __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
+ constexpr int ASTAGES = 4;              // cp.async depth of the activations (64 values of K a stage)
+-constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;   // K of gate/up (n_embd) and of down (n_ff)
++[[maybe_unused]] constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;   // K of gate/up (n_embd) and of down (n_ff)
+ 
+ // the formats (ggml type ids)
+ constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
+diff --git a/src/prefill/fp4_dense.cu b/src/prefill/fp4_dense.cu
+index d524a05..f13ffe2 100644
+--- a/src/prefill/fp4_dense.cu
++++ b/src/prefill/fp4_dense.cu
+@@ -33,6 +33,9 @@ namespace basalt::prefill::fp4_dense {
+ namespace {
+ 
+ constexpr int kBT = 256;                  // tokens per block
++
++// ------------------------------------------------------------------------------------------------- device
++#if BASALT_CUDA_CC >= 100
+ constexpr int kBR = 128;                  // weight rows per block (SwiGLU: 64 gate rows and the same 64 up rows)
+ constexpr int kStages = 3;
+ constexpr int kConsumerWarps = 8;         // 4 token quarters x 2 row halves
+@@ -50,9 +53,6 @@ void ck(cudaError_t e, const char* what) {
+         std::exit(1);
+     }
+ }
+-
+-// ------------------------------------------------------------------------------------------------- device
+-#if BASALT_CUDA_CC >= 100
+ __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
+ 
+ __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
+diff --git a/src/prefill/fp8_gemm.cu b/src/prefill/fp8_gemm.cu
+index 02c7791..0699dea 100644
+--- a/src/prefill/fp8_gemm.cu
++++ b/src/prefill/fp8_gemm.cu
+@@ -33,20 +33,20 @@
+ namespace basalt::prefill::fp8 {
+ namespace {
+ 
+-constexpr int BT = 128, BR = 256, BK = 128, ST = 2;     // tokens, weight rows, K per stage, stages
+-constexpr int WT = 2, WR = 4;                           // consumer warps over tokens, rows
+-constexpr int NCONS = WT * WR * 32, NT = NCONS + 32;    // consumer threads; plus the producer warp
+-constexpr int WTOK = BT / WT, WROW = BR / WR;           // a warp's 64 tokens x 64 rows
+-constexpr int MT = WTOK / 16, MR = WROW / 8;            // its mma tiles: 4 x 8
+-constexpr int ACT_BYTES = ST * BT * BK, W_BYTES = ST * BR * BK;
++[[maybe_unused]] constexpr int BT = 128, BR = 256, BK = 128, ST = 2;     // tokens, weight rows, K per stage, stages
++[[maybe_unused]] constexpr int WT = 2, WR = 4;                           // consumer warps over tokens, rows
++[[maybe_unused]] constexpr int NCONS = WT * WR * 32, NT = NCONS + 32;    // consumer threads; plus the producer warp
++[[maybe_unused]] constexpr int WTOK = BT / WT, WROW = BR / WR;           // a warp's 64 tokens x 64 rows
++[[maybe_unused]] constexpr int MT = WTOK / 16, MR = WROW / 8;            // its mma tiles: 4 x 8
++[[maybe_unused]] constexpr int ACT_BYTES = ST * BT * BK, W_BYTES = ST * BR * BK;
+ // A block's BF16 output tile takes the weight stages' memory: slabs of SLAB_ROWS rows (128 bytes a token)
+-constexpr int SLAB_ROWS = 64, SLABS = BR / SLAB_ROWS, SLAB_BYTES = BT * SLAB_ROWS * 2;
+-constexpr int OUT_BYTES = SLABS * SLAB_BYTES;
+-constexpr int FETCH_STAGES = 6;                         // stages before the K loop's end an Add asks for its residual lines
++[[maybe_unused]] constexpr int SLAB_ROWS = 64, SLABS = BR / SLAB_ROWS, SLAB_BYTES = BT * SLAB_ROWS * 2;
++[[maybe_unused]] constexpr int OUT_BYTES = SLABS * SLAB_BYTES;
++[[maybe_unused]] constexpr int FETCH_STAGES = 6;                         // stages before the K loop's end an Add asks for its residual lines
+ static_assert(OUT_BYTES <= W_BYTES && WROW == SLAB_ROWS && MR == 8, "a warp's rows are one slab, its fragments the slab's 16-byte pieces");
+ // the stages, the barriers (full and empty per stage, the output tile's two), the tile's token scales
+-constexpr int SMEM = ACT_BYTES + W_BYTES + (2 * ST + 2) * 8 + BT * 4;
+-constexpr int MAX_SEG = 3;
++[[maybe_unused]] constexpr int SMEM = ACT_BYTES + W_BYTES + (2 * ST + 2) * 8 + BT * 4;
++[[maybe_unused]] constexpr int MAX_SEG = 3;
+ 
+ void ck(const char* what) {
+     const cudaError_t e = cudaGetLastError();
+diff --git a/src/prefill/moe_fp4.cu b/src/prefill/moe_fp4.cu
+index b77c521..0b2ce39 100644
+--- a/src/prefill/moe_fp4.cu
++++ b/src/prefill/moe_fp4.cu
+@@ -18,19 +18,19 @@
+ namespace basalt::prefill::fp4 {
+ namespace {
+ 
+-constexpr int kRowsPerBlock = 128;
+-constexpr int kKTile = 128;                         // values per pipeline stage
+-constexpr int kStages = 4;
+-constexpr int kACodeBytes = kTileTokens * kKTile / 2;   // 4096
+-constexpr int kAScaleBytes = kTileTokens * kKTile / 16; // 512
+-constexpr int kAStage = kACodeBytes + kAScaleBytes;     // 4608
+-constexpr int kBRowBytes = kKTile / 64 * 36;            // 72
+-constexpr int kBRowStride = 80;                         // 16B-aligned row stride in smem (allows 8B alignment shift, conflict-free)
+-constexpr int kBStage = kRowsPerBlock * kBRowStride;    // 10240
+-constexpr int kBlockTiles = 2;                          // 64-token tiles per GEMM block
++[[maybe_unused]] constexpr int kRowsPerBlock = 128;
++[[maybe_unused]] constexpr int kKTile = 128;                         // values per pipeline stage
++[[maybe_unused]] constexpr int kStages = 4;
++[[maybe_unused]] constexpr int kACodeBytes = kTileTokens * kKTile / 2;   // 4096
++[[maybe_unused]] constexpr int kAScaleBytes = kTileTokens * kKTile / 16; // 512
++[[maybe_unused]] constexpr int kAStage = kACodeBytes + kAScaleBytes;     // 4608
++[[maybe_unused]] constexpr int kBRowBytes = kKTile / 64 * 36;            // 72
++[[maybe_unused]] constexpr int kBRowStride = 80;                         // 16B-aligned row stride in smem (allows 8B alignment shift, conflict-free)
++[[maybe_unused]] constexpr int kBStage = kRowsPerBlock * kBRowStride;    // 10240
++[[maybe_unused]] constexpr int kBlockTiles = 2;                          // 64-token tiles per GEMM block
+ // TWO: a stage holds both activation terms of its 128 columns and the weights once, three stages (99 KB a block at most)
+-template <int TM> __host__ __device__ constexpr int stages() { return TM == 1 ? kStages : 3; }
+-template <int TM> __host__ __device__ constexpr int smem_bytes() { return stages<TM>() * (TM * kBlockTiles * kAStage + kBStage); }
++template <int TM> [[maybe_unused]] __host__ __device__ constexpr int stages() { return TM == 1 ? kStages : 3; }
++template <int TM> [[maybe_unused]] __host__ __device__ constexpr int smem_bytes() { return stages<TM>() * (TM * kBlockTiles * kAStage + kBStage); }
+ 
+ void ck(cudaError_t e, const char* what) {
+     if (e != cudaSuccess) {
+diff --git a/src/prefill/q8_gemm.cu b/src/prefill/q8_gemm.cu
+index 463d104..4b0c7a3 100644
+--- a/src/prefill/q8_gemm.cu
++++ b/src/prefill/q8_gemm.cu
+@@ -22,7 +22,7 @@ constexpr int BK = 128, ST = 2;
+ constexpr int MAX_SEG = 3;
+ 
+ template <int BT, int BR>
+-constexpr int smem_bytes() {
++[[maybe_unused]] constexpr int smem_bytes() {
+     return ST * BT * BK + ST * BR * BK + ST * 4 * BT * (int) sizeof(float) + ST * 4 * BR * (int) sizeof(__half) + 3 * ST * 8;
+ }
+ 
+-- 
+2.39.5
+
