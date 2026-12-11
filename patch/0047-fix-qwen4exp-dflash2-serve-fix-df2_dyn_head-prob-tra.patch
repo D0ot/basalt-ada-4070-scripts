@@ -1,0 +1,398 @@
+From d2f87e9175fb8f7517e76c2bebf94443b0c5ccd9 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 22:26:09 +0000
+Subject: [PATCH] fix(qwen4exp,dflash2,serve): fix df2_dyn_head prob tracking,
+ slot MTP RAII, and kernel safety guards
+
+---
+ src/models/qwen4exp/decode/dflash2.cpp        |  6 +++++
+ src/models/qwen4exp/decode/layer.cpp          |  7 +++++-
+ .../qwen4exp/decode/verify/record_moe.cpp     |  2 +-
+ src/models/qwen4exp/kernels/dense_tc.cu       | 25 +++++++++++++++----
+ src/models/qwen4exp/kernels/fused_gr.cu       | 11 +++++---
+ src/models/qwen4exp/kernels/gr.cu             |  4 +--
+ .../qwen4exp/kernels/qsa_prompt_attn.cu       | 23 +++++++++++------
+ src/models/qwen4exp/serve/batch.cpp           |  2 +-
+ src/models/qwen4exp/serve/qfn_decode.cpp      |  9 +++++--
+ src/models/qwen4exp/serve/qfn_request.hpp     |  2 ++
+ src/models/qwen4exp/serve/qfn_state.hpp       |  1 +
+ src/models/qwen4exp/serve/slot_session.cpp    | 23 +++++++++++++----
+ 12 files changed, 87 insertions(+), 28 deletions(-)
+
+diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
+index 2138d3b8..c5757b89 100644
+--- a/src/models/qwen4exp/decode/dflash2.cpp
++++ b/src/models/qwen4exp/decode/dflash2.cpp
+@@ -1,4 +1,5 @@
+ #include "basalt/models/qwen4exp/decode/dflash2.hpp"
++#include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
+ 
+ #include "basalt/core/pinned.hpp"
+ #include "basalt/kernels/logprobs.hpp"
+@@ -271,6 +272,7 @@ void QfnDflash2::invalidate_all() {
+         commit_pending_ = false;
+         commit_next_l_ = 0;
+     }
++    graphs_on_ = env_graphs_on();
+     for (StoreState& st : stores_) {
+         st.kv_valid = false;
+         st.kv_pos = 0;
+@@ -284,6 +286,7 @@ void QfnDflash2::reset(int64_t resume_pos, int store) {
+         commit_pending_ = false;
+         commit_next_l_ = 0;
+     }
++    if (resume_pos <= 0) graphs_on_ = env_graphs_on();
+     if (stores_.empty()) return;
+     StoreState& st = stores_[(size_t) resolve_store(store)];
+     const int64_t pos = std::max<int64_t>(0, resume_pos);
+@@ -851,6 +854,8 @@ bool QfnDflash2::load(const ModelFile& mf, const ModelGeometry& g, const NativeH
+     rope_ = basalt::kernels::RopeSpec{};
+     rope_.rot = head_dim_;
+     rope_.theta = rope_theta_;
++    rope_.scaling = basalt::kernels::rope_scaling();
++    rope_.scaling.freq_base = rope_theta_;
+ 
+     invalidate_all();
+     return true;
+@@ -1077,6 +1082,7 @@ bool QfnDflash2::commit_verify(int n_accepted, int64_t pos0, cudaStream_t stream
+     commit_pos0_ = pos0;
+     commit_next_l_ = 0;
+     commit_pending_ = true;
++    if (!flush_commit_tail(n_layers_, commit_stream_, true, err)) return false;
+     if (!st.kv_valid || pos0 > st.kv_pos || pos0 + n_accepted < st.kv_start) {
+         st.kv_start = pos0;
+     }
+diff --git a/src/models/qwen4exp/decode/layer.cpp b/src/models/qwen4exp/decode/layer.cpp
+index 08c5c589..2d0b2488 100644
+--- a/src/models/qwen4exp/decode/layer.cpp
++++ b/src/models/qwen4exp/decode/layer.cpp
+@@ -509,7 +509,12 @@ int32_t* identity_page_table(int64_t pages) {
+         t = nullptr;
+         return nullptr;
+     }
+-    basalt::core::device_copy(t, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
++    if (basalt::core::device_copy(t, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
++        (void) cudaGetLastError();
++        cudaFree(t);
++        t = nullptr;
++        return nullptr;
++    }
+     return t;
+ }
+ }  // namespace
+diff --git a/src/models/qwen4exp/decode/verify/record_moe.cpp b/src/models/qwen4exp/decode/verify/record_moe.cpp
+index a49843ee..f730c414 100644
+--- a/src/models/qwen4exp/decode/verify/record_moe.cpp
++++ b/src/models/qwen4exp/decode/verify/record_moe.cpp
+@@ -98,7 +98,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
+             cudaEventRecord(v_.lz_fork_, cs);
+             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
+             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
+-                            lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
++                            lazy_layer(step + 1) ? (int) (gdn_idx[(size_t) (step + 1)] - gdn_first) : 0,
+                             v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, v_.fin_blocks_, &pf);
+             cudaEventRecord(v_.lz_join_, v_.lz_s_);
+             lz_open = true;
+diff --git a/src/models/qwen4exp/kernels/dense_tc.cu b/src/models/qwen4exp/kernels/dense_tc.cu
+index bcf3fef4..5d7794eb 100644
+--- a/src/models/qwen4exp/kernels/dense_tc.cu
++++ b/src/models/qwen4exp/kernels/dense_tc.cu
+@@ -1022,12 +1022,19 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+         const int lt = second ? tile - nt0 : tile;
+         const int row_bytes = (n_in / 256) * pair_sb<LQ>(mtype);
+         const int rows = min(16, mnout - lt * 16);
+-        const uint32_t bytes = (uint32_t) ((rows * row_bytes + 15) & ~15);
+-        const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i & 1) * slot_bytes);
++        const uint32_t total_b = (uint32_t) (rows * row_bytes);
++        const uint32_t bytes = total_b & ~15u;
++        uint8_t* dst = slots + (size_t) (i & 1) * slot_bytes;
++        const uint8_t* src = mw + (size_t) lt * 16 * row_bytes;
++        for (uint32_t o = bytes; o < total_b; o += 4u)
++            *reinterpret_cast<uint32_t*>(dst + o) = *reinterpret_cast<const uint32_t*>(src + o);
++        const uint32_t sb = (uint32_t) __cvta_generic_to_shared(dst);
+         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1));
+         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
+-        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+-                     ::"r"(sb), "l"(mw + (size_t) lt * 16 * row_bytes), "r"(bytes), "r"(bb) : "memory");
++        if (bytes > 0u) {
++            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
++                         ::"r"(sb), "l"(src), "r"(bytes), "r"(bb) : "memory");
++        }
+     };
+     if (tid == 0) {
+         for (int q = 0; q < 2; ++q)
+@@ -1046,7 +1053,8 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+         const int lt = second ? tile - nt0 : tile;
+         const int row_bytes = (n_in / 256) * pair_sb<LQ>(mtype);
+         const int rows = min(16, mnout - lt * 16);
+-        const uint32_t n16 = (uint32_t) ((rows * row_bytes + 15) & ~15) >> 4;
++        const uint32_t total_b = (uint32_t) (rows * row_bytes);
++        const uint32_t n16 = total_b >> 4;
+         uint8_t* dst = slots + (size_t) (i & 1) * slot_bytes;
+         const uint8_t* src = mw + (size_t) lt * 16 * row_bytes;
+         for (uint32_t q = (uint32_t) tid; q < n16; q += 256u) {
+@@ -1054,6 +1062,13 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t*
+                          ::"r"((uint32_t) __cvta_generic_to_shared(dst + (q << 4))),
+                            "l"(src + ((size_t) q << 4)) : "memory");
+         }
++        const uint32_t rem4 = (total_b & 15u) >> 2;
++        if ((uint32_t) tid < rem4) {
++            const size_t off = ((size_t) n16 << 4) + ((size_t) tid << 2);
++            asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n"
++                         ::"r"((uint32_t) __cvta_generic_to_shared(dst + off)),
++                           "l"(src + off) : "memory");
++        }
+     };
+     if (0 < mine) issue(0);
+     asm volatile("cp.async.commit_group;\n" ::: "memory");
+diff --git a/src/models/qwen4exp/kernels/fused_gr.cu b/src/models/qwen4exp/kernels/fused_gr.cu
+index c54b4ed3..f90c762b 100644
+--- a/src/models/qwen4exp/kernels/fused_gr.cu
++++ b/src/models/qwen4exp/kernels/fused_gr.cu
+@@ -852,14 +852,17 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
+         // v1, or the bitwise-equal v2 / v3 this card's check accepted
+         launch_multi(m, fused_gr_variant(), st, stamp_buf, stamp_i0);
+     }
+-    if (a[0].xq != nullptr) {
++    bool any_xq = false;
++    for (int t = 0; t < n_tok; ++t) any_xq = any_xq || (a[t].xq != nullptr);
++    if (any_xq) {
+         const size_t xq_row = (size_t) (cur_n / 32) * 36;
+-        bool contig = (cur_n % 32 == 0);
++        bool contig = (a[0].xq != nullptr) && (cur_n % 32 == 0);
+         for (int t = 1; contig && t < n_tok; ++t) {
+             contig = (a[t].mixed == a[0].mixed + (size_t) t * cur_n) &&
+-                     (reinterpret_cast<const uint8_t*>(a[t].xq) == reinterpret_cast<const uint8_t*>(a[0].xq) + (size_t) t * xq_row);
++                     (reinterpret_cast<const uint8_t*>(a[t].xq) == reinterpret_cast<const uint8_t*>(a[0].xq) + (size_t) t * xq_row) &&
++                     (a[t].xq_ieee == a[0].xq_ieee);
+         }
+-        if (contig && a[0].xq_ieee == a[n_tok - 1].xq_ieee) {
++        if (contig) {
+             if (a[0].xq_ieee) quantize_q8_1_rows(a[0].mixed, n_tok, cur_n, a[0].xq, stream);
+             else native_quantize_q8_1(a[0].mixed, a[0].xq, cur_n, n_tok, stream);
+         } else {
+diff --git a/src/models/qwen4exp/kernels/gr.cu b/src/models/qwen4exp/kernels/gr.cu
+index c44c6228..0b31c855 100644
+--- a/src/models/qwen4exp/kernels/gr.cu
++++ b/src/models/qwen4exp/kernels/gr.cu
+@@ -81,7 +81,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const
+         fa.R = R; fa.apply = false; fa.w_norm = w_norm; fa.w_down = w_down; fa.w_up = w_up; fa.w_inject = w_inject;
+         fa.eps = eps; fa.lo = ws.lo; fa.rs = ws.gated; fa.inject_out = inject; fa.mixed = mixed;
+         if (hc8_gr_read_multi(&fa, 1, s.n_embd, s.hc, stream, ws.xn)) {
+-            if (stream == nullptr && cudaDeviceSynchronize() != cudaSuccess) {
++            if (stream == nullptr && cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                 basalt::log::error("basalt", "gr_read: the 8-bit read failed");
+                 std::exit(1);
+             }
+@@ -109,7 +109,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const
+         std::exit(1);
+     }
+     if (stream == nullptr) {
+-        const cudaError_t se = cudaDeviceSynchronize();
++        const cudaError_t se = cudaStreamSynchronize(nullptr);
+         if (se != cudaSuccess) {
+             basalt::log::error("basalt", "gr_read: %s", cudaGetErrorString(se));
+             std::exit(1);
+diff --git a/src/models/qwen4exp/kernels/qsa_prompt_attn.cu b/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+index 9510c27c..afb0ce67 100644
+--- a/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
++++ b/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+@@ -123,8 +123,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
+             long long r = -1;
+             if (t < nh) {
+                 const int cell = ids[c0 + t];
+-                const long long page = (long long) p.page_table[cell / page_size];
+-                r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
++                if (cell >= 0) {
++                    const long long page = (long long) p.page_table[cell / page_size];
++                    if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
++                }
+             }
+             S.row[t] = r;
+         }
+@@ -1077,20 +1079,27 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
+ template <int G>
+ bool dispatch_prompt_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
++    auto aligned16 = [](const void* ptr) { return ((uintptr_t) ptr & 15u) == 0u; };
++    auto aligned8 = [](const void* ptr) { return ((uintptr_t) ptr & 7u) == 0u; };
++    if (!aligned16(q) || !aligned16(attn)) return false;
+     if (pools.k_q4 != nullptr) {
+-        if (pools.v_q4 == nullptr) return false;
+-        if (pools.nvfp4) return launch_warp<2, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
++        if (pools.v_q4 == nullptr || !aligned16(pools.k_q4) || !aligned16(pools.v_q4)) return false;
++        if (pools.nvfp4) {
++            return launch_warp<2, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
++        }
+         return launch<4, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+     }
+     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
+-        if (!pools.k_scale) return false;
++        if (!pools.k_scale || !aligned16(pools.k_q) || !aligned16(pools.v_q4) || !aligned8(pools.k_scale)) return false;
+         return launch<3, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+     }
+     if (pools.k_q != nullptr) {
+-        if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
++        if (!pools.v_q || !pools.k_scale || !pools.v_scale ||
++            !aligned16(pools.k_q) || !aligned16(pools.v_q) || !aligned8(pools.k_scale) || !aligned8(pools.v_scale))
++            return false;
+         return launch_warp<0, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+     }
+-    if (!pools.k_pool || !pools.v_pool) return false;
++    if (!pools.k_pool || !pools.v_pool || !aligned16(pools.k_pool) || !aligned16(pools.v_pool)) return false;
+     return launch_warp<1, G>(q, pools, ids, steps, cap, s, attn, n_q, st);
+ }
+ 
+diff --git a/src/models/qwen4exp/serve/batch.cpp b/src/models/qwen4exp/serve/batch.cpp
+index 4dfa8b76..7f6e7f96 100644
+--- a/src/models/qwen4exp/serve/batch.cpp
++++ b/src/models/qwen4exp/serve/batch.cpp
+@@ -171,7 +171,7 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
+         s.r0_ = R;
+         s.rows_ = r.n_tokens;
+         s.pos0_ = r.pos;
+-        s.own_ = r.drawn_drafts;
++        s.own_ = r.drawn_drafts && !s.want_capped_;
+         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);
+         R += r.n_tokens;
+         if (r.history != nullptr) pen_h = std::max(pen_h, r.history_len);
+diff --git a/src/models/qwen4exp/serve/qfn_decode.cpp b/src/models/qwen4exp/serve/qfn_decode.cpp
+index ba3f8b2b..7f5eda7f 100644
+--- a/src/models/qwen4exp/serve/qfn_decode.cpp
++++ b/src/models/qwen4exp/serve/qfn_decode.cpp
+@@ -91,6 +91,8 @@ void QfnRequest::decode_state_begin() {
+     pair_holds = 0;
+     df_window_committed_ = false;
+     df_drafts_avail_ = runtime_.dflash2_on ? std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts()) : 0;
++    df_prev_avail_ = 0;
++    std::fill(std::begin(df_prev_prob_), std::end(df_prev_prob_), 0.0f);
+ }
+ 
+ void QfnRequest::decode_stats_begin() {
+@@ -453,8 +455,11 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool
+ }
+ 
+ inline void QfnRequest::note_draft_probs(bool from_sfx, int n_neural) {
++    df_prev_avail_ = (!first_window && !from_sfx && runtime_.dflash2_on) ? std::clamp(df_drafts_avail_, 0, 16) : 0;
++    for (int i = 0; i < df_prev_avail_; ++i) df_prev_prob_[i] = dprob[(size_t) i];
++    const int n_prev = std::min({runtime_.S_mtp, 16, std::max({0, n_neural, df_prev_avail_})});
++    for (int i = 0; i < n_prev; ++i) dprob_prev_[i] = dprob[(size_t) i];
+     wprob_n = std::min({runtime_.S_mtp, 16, std::max(0, n_neural)});
+-    for (int i = 0; i < wprob_n; ++i) dprob_prev_[i] = dprob[(size_t) i];
+     if (draft_log != nullptr) {
+         const int log_n = std::min(runtime_.S_mtp, 16);
+         for (int i = 0; i < log_n; ++i) wprob[i] = first_window || from_sfx || i >= n_neural ? -1.0f : dprob[(size_t) i];
+@@ -516,7 +521,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx,
+             const int max_df = std::min(runtime_.S_mtp - 1, runtime_.dflash2.max_drafts());
+             int n_req = max_df;
+             if (df2_dyn_head_enabled() && max_df >= 7 && windows > 1 && e0 == 0 && !from_sfx &&
+-                full_ema < 0.15 && T <= 3 && a <= 1 && (wprob_n < 3 || dprob_prev_[2] < 0.35f)) {
++                full_ema < 0.15 && T <= 3 && a <= 1 && df_prev_avail_ >= 3 && df_prev_prob_[2] < 0.35f) {
+                 n_req = 4;
+             }
+             drafted = committed &&
+diff --git a/src/models/qwen4exp/serve/qfn_request.hpp b/src/models/qwen4exp/serve/qfn_request.hpp
+index 51edc2ea..ac34667d 100644
+--- a/src/models/qwen4exp/serve/qfn_request.hpp
++++ b/src/models/qwen4exp/serve/qfn_request.hpp
+@@ -152,6 +152,8 @@ private:
+     std::string df_early_err_{};
+     int last_keep_{1};
+     int df_drafts_avail_{};
++    int df_prev_avail_{};
++    float df_prev_prob_[16]{};
+     using PfPart = QfnRuntime::PfPart;
+     basalt::core::SessionState* rview{};
+     int64_t kv_need{};
+diff --git a/src/models/qwen4exp/serve/qfn_state.hpp b/src/models/qwen4exp/serve/qfn_state.hpp
+index abb79748..bcc3ca05 100644
+--- a/src/models/qwen4exp/serve/qfn_state.hpp
++++ b/src/models/qwen4exp/serve/qfn_state.hpp
+@@ -195,6 +195,7 @@ private:
+     int r0_ = 0, rows_ = 0, kept_ = 0;
+     int64_t pos0_ = 0;
+     bool own_ = false;
++    bool want_capped_ = false;
+     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
+     // takes a draft chain when not every slot can), the drafts it made and their probabilities
+     basalt::core::DraftCumAdapt cum_;
+diff --git a/src/models/qwen4exp/serve/slot_session.cpp b/src/models/qwen4exp/serve/slot_session.cpp
+index 43e3f8df..fb21f6d7 100644
+--- a/src/models/qwen4exp/serve/slot_session.cpp
++++ b/src/models/qwen4exp/serve/slot_session.cpp
+@@ -81,6 +81,7 @@ void QfnSlotSession::reset() {
+     eff_th_ = -1.0f;
+     acc_ = 0.6;
+     since_draft_ = 0;
++    want_capped_ = false;
+     n_dr_ = 0;
+ }
+ 
+@@ -221,7 +222,10 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+     if (rt.dflash2_on) {
+         const int max_dr = std::min(rt.S_mtp - 1, rt.dflash2.max_drafts());
+         if (max_dr <= 0 || count > basalt::core::QfnDflash2::kMaxBatchSlots) {
+-            for (int i = 0; i < count; ++i) ss[i]->n_dr_ = 0;
++            for (int i = 0; i < count; ++i) {
++                ss[i]->n_dr_ = 0;
++                ss[i]->want_capped_ = false;
++            }
+             if (!rt.commit_settle(err)) return {Status::Error, err};
+             return {};
+         }
+@@ -253,6 +257,7 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+             const int nd = req_df[i];
+             std::copy(out_ids + i * kOutStride, out_ids + i * kOutStride + nd, s.dr_);
+             std::copy(out_probs + i * kOutStride, out_probs + i * kOutStride + nd, s.dp_);
++            s.want_capped_ = (want != nullptr && want[i] > 0 && want[i] < max_dr);
+             s.n_dr_ = nd;
+             s.since_draft_ = 0;
+         }
+@@ -272,12 +277,20 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
+     if (Rw == nullptr) return {Status::Error, err};
+     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
++    struct MtpStateGuard {
++        QfnRuntime& rt;
++        ~MtpStateGuard() {
++            rt.mtp.set_cum_th(-1.0f);
++            rt.mtp.set_ple_session(rt.rsp);
++        }
++    } mtp_guard{rt};
+     for (int ci = 0; ci < count; ++ci) {
+         QfnSlotSession& s = *ss[ord[ci]];
+         const float* rows = Rw + (size_t) s.r0_ * HCN;
+         const int32_t* picks = rt.win_out + s.r0_;
+         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
+         s.n_dr_ = 0;
++        s.want_capped_ = false;
+         if (ci < nfull) {
+             const int idx = ord[ci];
+             const float eff_th = slot_effective_cum_th(s.cum_.th(), s.acc_, count);
+@@ -285,10 +298,12 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+             rt.mtp.set_cum_th(eff_th);
+             int nd = 0;
+             if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd)) {
+-                rt.mtp.set_cum_th(-1.0f);
+                 return {Status::Error, err};
+             }
+-            if (want != nullptr && want[idx] > 0 && nd > want[idx]) nd = want[idx];
++            if (want != nullptr && want[idx] > 0 && nd > want[idx]) {
++                nd = want[idx];
++                s.want_capped_ = true;
++            }
+             s.n_dr_ = nd;
+             s.since_draft_ = 0;
+         } else {
+@@ -297,8 +312,6 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
+             if (!rt.mtp.defer_rows(s.b_, rows, picks, s.kept_, s.pos0_, err)) return {Status::Error, err};
+         }
+     }
+-    rt.mtp.set_cum_th(-1.0f);
+-    rt.mtp.set_ple_session(rt.rsp);
+     if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
+     rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+     if (!rt.commit_settle(err)) return {Status::Error, err};
+-- 
+2.39.5
+

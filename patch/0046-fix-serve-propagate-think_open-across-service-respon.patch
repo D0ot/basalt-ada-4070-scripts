@@ -1,0 +1,995 @@
+From 132dd01aff22a3f70dd353c91f7adc1e971fd8ee Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 22:20:00 +0000
+Subject: [PATCH] fix(serve): propagate think_open across
+ service/responses/logprobs and expand config paths
+
+---
+ serve/api/logprobs.py                |  82 ++++++++++++++++-
+ serve/api/responses.py               |  18 +++-
+ serve/config.py                      |  17 +++-
+ serve/engine/process.py              |  23 ++++-
+ serve/frontend.py                    | 102 ++++++++++++++++++---
+ serve/service.py                     | 124 ++++++++++++++++---------
+ serve/tests/test_budget_wrap.py      |   6 +-
+ serve/tests/test_call_in_thinking.py | 129 +++++++++++++++++++++++++++
+ serve/tests/test_config.py           |  18 +++-
+ serve/tests/test_logprobs.py         |  16 ++++
+ serve/tests/test_responses.py        |  15 ++++
+ 11 files changed, 477 insertions(+), 73 deletions(-)
+
+diff --git a/serve/api/logprobs.py b/serve/api/logprobs.py
+index 137b4e94..506ca9f1 100644
+--- a/serve/api/logprobs.py
++++ b/serve/api/logprobs.py
+@@ -99,12 +99,15 @@ class Channels:
+                 return
+         self.pending.clear()
+ 
+-    def token(self, entry: dict | None, state0: str, state1: str, evs) -> list[tuple]:
++    def token(self, entry: dict | None, state0: str, state1: str, evs, *,
++              think0: bool | None = None, think1: bool | None = None) -> list[tuple]:
+         """A token fed to the parser (`entry` None: one the server wrote itself), the parser's state before and after
+         it and its events: the entries whose channel is now known, as (channel, entry, call index or None)."""
++        t0 = (state0 == "reasoning") if think0 is None else think0
++        t1 = (state1 == "reasoning") if think1 is None else think1
+         shows = [ev for ev in evs if ev.text or ev.kind in ("tool_start", "tool_call")]
+-        if state0 == "reasoning" and state1 != "reasoning":
+-            entry = None                                 # the thinking's close: in neither text
++        if t0 and not t1 and state1 != "call":
++            entry = None                                 # the thinking's close (`</think>`): in neither text
+             if not any(ev.kind == "reasoning" and ev.text for ev in evs):
+                 self.pending.clear()                     # (held pieces of the tag)
+         elif state0 != "between" and state1 == "between":
+@@ -133,6 +136,9 @@ class Channels:
+         self.calls += sum(ev.kind == "tool_call" for ev in evs)
+         return out
+ 
++    def _kind_channel(self, kind: str) -> str:
++        return "reasoning" if kind == "reasoning" else "content" if kind == "content" else "tool"
++
+     def finish(self, evs) -> list[tuple]:
+         """The parser's last events: the entries still waiting go with them, else with the last call or the answer."""
+         shows = [ev for ev in evs if ev.text or ev.kind in ("tool_start", "tool_call")]
+@@ -140,12 +146,80 @@ class Channels:
+             if self.frame:
+                 self.pending.extend(self.frame)
+                 self.frame.clear()
+-            return self._flush(shows[0].kind)
++            kinds = {self._kind_channel(ev.kind) for ev in shows}
++            n_calls = sum(ev.kind == "tool_call" for ev in shows)
++            if len(kinds) > 1 or n_calls > 1:
++                return self._finish_multi(shows)
++            out = self._flush(shows[0].kind)
++            self.calls += n_calls
++            return out
+         self.frame.clear()
+         if self.pending and self.last is not None and self.last[0] == "tool":
+             return self._flush("tool_call", self.last[1])  # a call's closing markup after its event
+         return self._flush("content") if self.pending else []
+ 
++    def _finish_multi(self, shows) -> list[tuple]:
++        """Split held entries across tool_call, post-call reasoning, `</think>`, and content flushed together at EOF."""
++        entries, self.pending = self.pending, []
++        if not entries:
++            self.calls += sum(ev.kind == "tool_call" for ev in shows)
++            return []
++        spans = []
++        pos = 0
++        for e in entries:
++            nxt = pos + len(e["token"])
++            spans.append((pos, nxt, e))
++            pos = nxt
++        full = "".join(e["token"] for e in entries)
++        cur = 0
++        idx = 0
++        out: list[tuple] = []
++
++        def take_until(char_end: int) -> list[dict]:
++            nonlocal idx
++            batch = []
++            while idx < len(spans) and spans[idx][0] < char_end:
++                batch.append(spans[idx][2])
++                idx += 1
++            return batch
++
++        for ev in shows:
++            if ev.kind == "tool_call":
++                end_pos = full.find("</tool_call>", cur)
++                if end_pos >= 0:
++                    end_pos += len("</tool_call>")
++                    self.pending = take_until(end_pos)
++                    cur = end_pos
++                    out += self._flush("tool_call", self.calls)
++                self.calls += 1
++        has_content = any(self._kind_channel(ev.kind) == "content" for ev in shows)
++        has_reasoning = any(self._kind_channel(ev.kind) == "reasoning" for ev in shows)
++        th_pos = full.find("</think>", cur) if (has_content or has_reasoning) else -1
++        if th_pos >= 0:
++            th_end = th_pos + len("</think>")
++            before = []
++            while idx < len(spans) and spans[idx][1] <= th_pos:
++                before.append(spans[idx][2])
++                idx += 1
++            if before and has_reasoning:
++                self.pending = before
++                out += self._flush("reasoning")
++            while idx < len(spans) and spans[idx][0] < th_end:
++                idx += 1
++            cur = th_end
++        rest = [spans[k][2] for k in range(idx, len(spans))]
++        if rest:
++            self.pending = rest
++            if has_content:
++                out += self._flush("content")
++            elif has_reasoning:
++                out += self._flush("reasoning")
++            elif self.last is not None and self.last[0] == "tool":
++                out += self._flush("tool_call", self.last[1])
++            else:
++                out += self._flush(shows[-1].kind)
++        return out
++
+     def _flush(self, kind: str, index: int | None = None) -> list[tuple]:
+         channel = "reasoning" if kind == "reasoning" else "content" if kind == "content" else "tool"
+         if channel == "tool" and index is None:
+diff --git a/serve/api/responses.py b/serve/api/responses.py
+index da2d8190..10015601 100644
+--- a/serve/api/responses.py
++++ b/serve/api/responses.py
+@@ -191,7 +191,13 @@ def input_messages(req: dict) -> list[dict]:
+                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
+             content = _content(item.get("content"), param + ".content")
+             if role == "assistant":
+-                turn(content)
++                if open_turn is not None and not open_turn["content"]:
++                    open_turn["content"] = content
++                    if thinking:
++                        open_turn["reasoning_content"] = open_turn.get("reasoning_content", "") + "".join(thinking)
++                        thinking.clear()
++                else:
++                    turn(content)
+             else:
+                 open_turn = None
+                 thinking.clear()
+@@ -199,9 +205,13 @@ def input_messages(req: dict) -> list[dict]:
+         elif kind == "reasoning":
+             text = _reasoning_text(item, param)
+             if text:
+-                if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
+-                    open_turn = None                 # thinking starts a new model turn
+-                thinking.append(text)
++                if open_turn is not None and open_turn.get("tool_calls") and not open_turn["content"]:
++                    # Post-call reasoning from an inline `<tool_call>` inside `<think>` belongs to the same assistant turn
++                    open_turn["reasoning_content"] = open_turn.get("reasoning_content", "") + text
++                else:
++                    if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
++                        open_turn = None             # thinking after a completed text turn starts a new model turn
++                    thinking.append(text)
+         elif kind in ("function_call", "custom_tool_call"):
+             name = item.get("name")
+             if not isinstance(name, str) or not name:
+diff --git a/serve/config.py b/serve/config.py
+index 4e1cba5f..2f124f49 100644
+--- a/serve/config.py
++++ b/serve/config.py
+@@ -71,7 +71,13 @@ ENGINE_VALUE_FORMS = {"control-vector-layer-range": ["start", "end"]}
+ 
+ 
+ # engine flags whose string value is a filesystem path resolved relative to the config file
+-ENGINE_CONFIG_PATHS = frozenset({"ple-model"})
++ENGINE_CONFIG_PATHS = frozenset({
++    "ple-model",
++    "expert-profile",
++    "expert-profile-save",
++    "conversation-cache-dir",
++    "control-vector",
++})
+ 
+ 
+ def engine_words(key: str, value, here: Path | None = None) -> list[str]:
+@@ -95,7 +101,14 @@ def engine_words(key: str, value, here: Path | None = None) -> list[str]:
+             raise ValueError(f"engine.{key}: expected a string or number, or true/false for a switch, not {value!r}")
+         s = str(item)
+         if here is not None and name in ENGINE_CONFIG_PATHS:
+-            s = str(here / os.path.expanduser(s))
++            expanded = os.path.expanduser(s)
++            s = expanded if os.path.isabs(expanded) else str((here / expanded).resolve())
++        elif here is not None and name == "control-vector-scaled":
++            p_part, sep, sc_part = s.rpartition(":")
++            if sep and p_part:
++                expanded = os.path.expanduser(p_part)
++                p_abs = expanded if os.path.isabs(expanded) else str((here / expanded).resolve())
++                s = f"{p_abs}:{sc_part}"
+         out_items.append(s)
+     return [flag, *out_items]
+ 
+diff --git a/serve/engine/process.py b/serve/engine/process.py
+index de515f6e..ec29178e 100644
+--- a/serve/engine/process.py
++++ b/serve/engine/process.py
+@@ -451,6 +451,7 @@ class ProcessEngine:
+         self.slot_owner: dict[int, str] = {}
+         # the request thread that last took each slot: the slot table shows a running request on its own slot
+         self.slot_thread: list[int | None] = [None] * self.batch
++        self.thread_slot: dict[int, int] = {}
+         # admission state outlives engine processes: restart() re-runs this while requests wait on it
+         if "ctl" not in self.__dict__:
+             self.waiting = 0                            # requests waiting for ctl
+@@ -1267,6 +1268,12 @@ class ProcessEngine:
+         self.progress = None
+         self._reset_read()
+         self._reset_windows()
++        lock = self.__dict__.get("slot_cv")
++        if lock is not None:
++            with lock:
++                (self.__dict__.get("thread_slot") or {}).pop(threading.get_ident(), None)
++        else:
++            (self.__dict__.get("thread_slot") or {}).pop(threading.get_ident(), None)
+         handle, n = self._hold_prompt(ids, embeddings)
+         held = {"handle": handle, "gen": self.gen}      # the prompt on this engine process (a restart loses it)
+         try:
+@@ -1805,11 +1812,25 @@ class ProcessEngine:
+     def claim_slot(self, slot: int, session: str | None) -> None:
+         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
+         keeps every slot it took: its agents' conversations may run in several at once."""
+-        self.slot_thread[slot] = threading.get_ident()
++        tid = threading.get_ident()
++        self.slot_thread[slot] = tid
++        self.__dict__.setdefault("thread_slot", {})[tid] = slot
+         if session is None:
+             return
+         self.slot_owner[slot] = session
+ 
++    def slot_of_thread(self, tid: int | None) -> int | None:
++        """The batch slot `tid` most recently claimed in its current generate_batched call, or None."""
++        if not getattr(self, "batch", 0) or tid is None:
++            return None
++        lock = self.__dict__.get("slot_cv")
++        if lock is not None:
++            with lock:
++                s = (self.__dict__.get("thread_slot") or {}).get(tid)
++        else:
++            s = (self.__dict__.get("thread_slot") or {}).get(tid)
++        return s if isinstance(s, int) and 0 <= s < self.batch else None
++
+     def slot_view(self) -> list[dict]:
+         """Per batch slot: the thread whose request runs in it (None when idle) and the tokens it holds for the
+         next turn."""
+diff --git a/serve/frontend.py b/serve/frontend.py
+index 0dfab1d1..4661b31d 100644
+--- a/serve/frontend.py
++++ b/serve/frontend.py
+@@ -1313,13 +1313,20 @@ class OutputParser(CodeTracker):
+         self.buf = ""
+         self.lead = False
+         self.think_open = False      # a call ended the thinking before its `</think>`: text up to that tag is still thinking
++        self._call_done_in_think = False
+         self.rtail = ""              # the last reasoning characters sent (the mention check's context)
+         self.schemas = {t.get("name"): t for t in tools or []}
++        self.call_in_reasoning = bool(tools)
+         # stream_tools: also report a call while it is written ("tool_start", "tool_args" pieces) before "tool_call"
+         self.stream_tools = stream_tools
+         self._reset_track()          # code fence, current line, backtick runs and indented-block state
+         self._reset_scan()
+ 
++    @property
++    def in_thinking(self) -> bool:
++        """True whenever the parser is still inside an unclosed `<think>` span (including post-call thinking)."""
++        return self.state == "reasoning" or self.think_open
++
+     # A call written inside the thinking ends it (Qwen's own parsers take one). Text the model goes on to write before
+     # its `</think>` is still its thinking, and that tag is not the answer's; the reply is past the thinking all the same
+     # (the state is "content"), so a turn that ends on its call is not closed and written again.
+@@ -1512,7 +1519,7 @@ class OutputParser(CodeTracker):
+                         self._call_has_end = True
+                     else:
+                         self._call_tail = chunk[-(len(CALL_END) - 1):]
+-                if not self.stream_tools and not final:
++                if (not self.stream_tools or self.think_open) and not final:
+                     self._call_parts.append(delta)
+                     if not self._call_has_end:
+                         return []
+@@ -1521,7 +1528,7 @@ class OutputParser(CodeTracker):
+                         self._buf += "".join(self._call_parts)
+                         self._call_parts.clear()
+                     self._buf += delta
+-            elif not self.stream_tools and not final and not self._call_has_end:
++            elif (not self.stream_tools or self.think_open) and not final and not self._call_has_end:
+                 return []
+         else:
+             if self._call_parts:
+@@ -1576,7 +1583,7 @@ class OutputParser(CodeTracker):
+                 if i:
+                     out.append(self._reasoning(self.buf[:i]))
+                 self.buf = self.buf[i + len(THINK_END):]
+-                self.state, self.lead, self.think_open = "content", True, False
++                self.state, self.lead, self.think_open, self._call_done_in_think = "content", True, False, False
+                 self._reset_track()                               # the answer's own text starts here
+             elif self.state == "content":
+                 if self.lead:                                   # newlines after </think> or a call
+@@ -1609,6 +1616,37 @@ class OutputParser(CodeTracker):
+                 self._open_call(i)
+             else:
+                 i = call_end(self.buf, final=final) if self._call_has_end else -1
++                if self.think_open:
++                    if i < 0:
++                        return out
++                    body = self.buf[:i]
++                    rest_after = self._buf[i + len(CALL_END):]
++                    name = body.strip()[len("<function="):].split(">", 1)[0]
++                    try:
++                        if FUNC_END not in body:
++                            raise ValueError("missing </function> in inline thinking call")
++                        call = parse_tool_call(body, self.schemas.get(name))
++                    except ValueError:
++                        self._buf = rest_after
++                        out.append(self._reasoning(CALL_START + body + CALL_END))
++                        self._reset_scan()
++                        if self._call_done_in_think:
++                            self.state, self.lead = "content", True
++                        else:
++                            self.state, self.lead, self.think_open = "reasoning", False, False
++                        continue
++                    if self.stream_tools:
++                        self._buf = body + CALL_END
++                        out += self._scan(final=True)
++                        out += self._close_scan()
++                    self._buf = rest_after
++                    if self.scall is not None:
++                        call.id = self.scall.id
++                    out.append(Event("tool_call", call=call))
++                    self._call_done_in_think = True
++                    self._reset_scan()
++                    self.state, self.lead = "content", True
++                    continue
+                 if self.stream_tools:
+                     if i >= 0:
+                         # scan only the call, closed: its </tool_call> tells a quoted close inside a value
+@@ -1626,7 +1664,7 @@ class OutputParser(CodeTracker):
+                 try:
+                     call = parse_tool_call(body, self.schemas.get(name))
+                 except ValueError:
+-                    out.append(Event("reasoning" if self.think_open else "content", CALL_START + body + CALL_END))
++                    out.append(Event("content", CALL_START + body + CALL_END))
+                     self._reset_scan()
+                     self.state, self.lead = "content", True
+                     continue
+@@ -1637,9 +1675,48 @@ class OutputParser(CodeTracker):
+                 self.state, self.lead = "content", True
+ 
+     def finish(self) -> list[Event]:
+-        """End of generation: flush what is held (an unterminated call becomes content; an announced one is left
+-        unfinished with no "tool_call")."""
++        """End of generation: flush what is held (an unterminated call becomes reasoning when think_open else content;
++        an announced streamed call outside thinking is left unfinished unless only </tool_call> is missing)."""
+         out = self.feed("", final=True)
++        if self.state == "call" and self.think_open:
++            raw = self.buf
++            name = raw.strip()[len("<function="):].split(">", 1)[0] if raw.strip().startswith("<function=") else ""
++            if "</function>" in raw and name:
++                try:
++                    call = parse_tool_call(raw, self.schemas.get(name))
++                except ValueError:
++                    call = None
++                if call is not None:
++                    if self.stream_tools:
++                        out += self._scan(final=True)
++                        out += self._close_scan()
++                        if self.scall is not None:
++                            call.id = self.scall.id
++                    out.append(Event("tool_call", call=call))
++                    self._call_done_in_think = True
++                    self.buf = ""
++                    self._reset_scan()
++                    self.state, self.lead = "content", True
++                    return out
++            k_end = raw.find(CALL_END)
++            k_th = raw.find(THINK_END)
++            if k_end >= 0:
++                head, rest = CALL_START + raw[:k_end + len(CALL_END)], raw[k_end + len(CALL_END):]
++            elif k_th >= 0:
++                head, rest = CALL_START + raw[:k_th], raw[k_th:]
++            else:
++                head, rest = CALL_START + raw, ""
++            self._reset_scan()
++            if self._call_done_in_think:
++                self.state, self.lead = "content", bool(k_end >= 0)
++            else:
++                self.state, self.lead, self.think_open = "reasoning", False, False
++            self.buf = ""
++            out.append(self._reasoning(head))
++            if rest:
++                self.buf = rest
++                out += self.finish()
++            return out
+         if self.state == "call" and self.stream_tools and self.scall is not None:
+             if self.ss == "done":               # only </tool_call> is missing
+                 try:
+@@ -1651,12 +1728,15 @@ class OutputParser(CodeTracker):
+             self.buf = ""
+             self._reset_scan()
+             return out
+-        thinks = self.state == "reasoning" or (self.state == "content" and self.think_open)
++        thinks = self.in_thinking
+         if thinks and self.buf == THINK_END:     # the output ends on a held tag: the thinking's end
+-            self.buf, self.state, self.think_open = "", "content", False
++            self.buf, self.state, self.think_open, self._call_done_in_think = "", "content", False, False
+         if self.buf:
+-            kind = "reasoning" if thinks else "content"
+-            text = self.buf if self.state != "call" else CALL_START + self.buf
+-            out.append(Event(kind, text))
++            was_call = self.state == "call"
++            text = CALL_START + self.buf if was_call else self.buf
+             self.buf = ""
++            if thinks:
++                out.append(self._reasoning(text))
++            else:
++                out.append(Event("content", text))
+         return out
+diff --git a/serve/service.py b/serve/service.py
+index b6227a67..ed66cec5 100644
+--- a/serve/service.py
++++ b/serve/service.py
+@@ -936,6 +936,8 @@ class Service:
+                 waiting = [st for st in live if st.get("thread") not in owners]
+                 for st in running:
+                     st["slot"] = owners[st["thread"]]
++                for st in waiting:
++                    st["slot"] = None
+             else:
+                 running, waiting = live[:active], live[active:]
+             taken = {st["slot"] for st in running if st.get("slot") is not None and st["slot"] < total}
+@@ -1432,6 +1434,8 @@ class Service:
+                 s["run_windows"], s["run_tokens"] = run_windows()
+             if s.get("first_token") is None:
+                 s["first_token"] = time.time()
++                if st is not None:
++                    self._slot_of(s)
+                 # the read time as the engine's last progress line has it; its DONE line gives the exact one later
+                 progress = getattr(self.engine, "prompt_progress", None)
+                 pp = (progress() or {}) if callable(progress) else {}
+@@ -1453,9 +1457,14 @@ class Service:
+                 s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
+ 
+     def _slot_of(self, st) -> int | None:
+-        """The slot a running request holds, as the slot table shows it (the lowest free one, kept to its end).
+-        Call with status_lock held."""
++        """The slot a running request holds: the engine's claimed physical slot when available, else the lowest
++        free virtual slot kept to its end. Call with status_lock held."""
+         total = max(1, int(getattr(self.engine, "batch", 0) or 0))
++        fn = getattr(self.engine, "slot_of_thread", None)
++        eng_slot = fn(st.get("thread")) if callable(fn) else None
++        if isinstance(eng_slot, int) and 0 <= eng_slot < total:
++            st["slot"] = eng_slot
++            return eng_slot
+         if st.get("slot") is None or st["slot"] >= total:
+             taken = {o["slot"] for o, _ in self.live_reqs.values()
+                      if o is not st and o.get("slot") is not None and o["slot"] < total}
+@@ -1646,6 +1655,7 @@ class Service:
+                                   model=getattr(self.request_ctx, "model", None) or self.model)
+                         if par:
+                             self.live_reqs[id(st)] = (st, rate)
++                            self._slot_of(st)
+                             self.status.update(st)
+                         self.last_request_at = time.time()
+                         rate.clear()                    # drop the previous request's samples
+@@ -1653,6 +1663,9 @@ class Service:
+                     try:
+                         with (self.fifo if par else contextlib.nullcontext()):
+                             self.ensure_loaded()
++                        if par and st.get("slot") is None:
++                            with self.status_lock:
++                                self._slot_of(st)
+                         gprompt0 = None
+                         if forced_now and has_grammar:
+                             if isinstance(ids, PromptText) and ids.tail:
+@@ -1704,7 +1717,8 @@ class Service:
+                             budget = self.answer_budget(budget_req, max_new, budget)
+                             budget_ready = True
+                         cap = max_new - n
+-                        may_think = parser.state == "reasoning" or (
++                        in_think_now = getattr(parser, "in_thinking", parser.state == "reasoning")
++                        may_think = in_think_now or (
+                             self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
+                         capped = bool(budget) and may_think and budget - thought < cap
+                         if capped:
+@@ -1715,9 +1729,7 @@ class Service:
+                         n_pass0 = n
+                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
+                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
+-                        looped = False                  # the wrap is for a repeated token or phrase, not the budget
+-                        loop_at = None                  # token count where a thinking loop requested stop_soon
+-                        loop_single_n = 0               # repeated single-token count captured at loop detection
++                        looped, loop_soft_at, loop_single_n = False, None, 0   # repeated/periodic loop wrap state
+                         asked = False                   # the wrap is the client's answer now
+                         drained = False                 # the pass ran to the engine's DONE
+                         resumed = False                 # stopped for answer now, but not at a point to close: go on
+@@ -1758,14 +1770,16 @@ class Service:
+                                     yield "ping", None
+                                     continue
+                                 n += 1
++                                think_before = getattr(parser, "in_thinking", parser.state == "reasoning")
+                                 if t in self.stop_ids:
+-                                    if (parser.state == "reasoning" and not closed_early and not parser.buf
++                                    if (think_before and not answered and not closed_early and not parser.buf
+                                             and not detok.pending()):
+                                         n -= 1              # the end token is not part of the reply
+                                         ended_thinking = True
+                                         break
+                                     if (force and self.dialect.thinks_in_blocks and not parser.buf
+-                                            and not detok.pending() and parser.state in ("between", "content")):
++                                            and not detok.pending() and parser.state in ("between", "content")
++                                            and not getattr(parser, "think_open", False)):
+                                         n -= 1              # the end token is not part of the reply
+                                         opens = True
+                                         break
+@@ -1774,7 +1788,7 @@ class Service:
+                                     break
+                                 raw_ids.append(t)
+                                 seg.append(t)
+-                                if parser.state == "reasoning":
++                                if think_before:
+                                     run_n = run_n + 1 if t == run_id else 1
+                                     run_id = t
+                                     think_ids.append(t)
+@@ -1784,16 +1798,18 @@ class Service:
+                                     run_n = 0
+                                     if think_ids:
+                                         think_ids.clear()
+-                                thinking_n += parser.state == "reasoning"
++                                thinking_n += think_before
+                                 piece = detok.push(t)
+                                 tail = (tail + piece)[-2:]
+                                 state0 = parser.state
+                                 evs = cut(parser.feed(piece))
++                                think_after = getattr(parser, "in_thinking", parser.state == "reasoning")
+                                 if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
+                                     answered = True
+                                 if lp_channels is not None:
+                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
+-                                    for item in lp_channels.token(lp, state0, parser.state, evs):
++                                    for item in lp_channels.token(lp, state0, parser.state, evs,
++                                                                  think0=think_before, think1=think_after):
+                                         yield "logprobs", item
+                                 self._note(n, evs, st, rate)
+                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
+@@ -1813,30 +1829,41 @@ class Service:
+                                 if stops is not None and stops.hit is not None:
+                                     finish = "stop"         # gen.close() below STOPs the engine
+                                     break
+-                                if (self.thinking_loop_tokens and parser.state == "reasoning"
+-                                        and not parser.buf and not detok.pending()):
+-                                    if loop_at is None and (run_n >= self.thinking_loop_tokens
+-                                                            or _has_periodic_loop(think_ids, self.thinking_loop_tokens)):
++                                if (self.thinking_loop_tokens and think_after
++                                        and not parser.buf and not detok.pending()
++                                        and (looped or run_n >= self.thinking_loop_tokens
++                                             or _has_periodic_loop(think_ids, self.thinking_loop_tokens))):
++                                    if not looped:
+                                         loop_single_n = run_n if run_n >= self.thinking_loop_tokens else 0
+-                                        if soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
+-                                            wrap = looped = True
++                                    elif loop_single_n and run_n >= self.thinking_loop_tokens:
++                                        loop_single_n = max(loop_single_n, run_n)
++                                    if answered:
++                                        if soft is not None and not looped:
++                                            soft.set()
++                                            looped = True
++                                            loop_soft_at = thinking_n
++                                        elif soft is None or loop_soft_at is None or thinking_n >= loop_soft_at + WRAP_SOFT_MAX:
++                                            finish = "stop"     # a valid inline tool call already completed: end cleanly
+                                             break
++                                    elif soft is not None and not looped and max_new - n >= 2 * WRAP_SOFT_MAX:
+                                         soft.set()
+-                                        loop_at = n
+-                                    elif loop_at is not None and n - loop_at >= WRAP_SOFT_MAX:
+-                                        if run_n >= self.thinking_loop_tokens:
+-                                            loop_single_n = max(loop_single_n, run_n)
++                                        looped = True
++                                        loop_soft_at = thinking_n
++                                    elif soft is None or loop_soft_at is None or thinking_n >= loop_soft_at + WRAP_SOFT_MAX:
+                                         wrap = looped = True
+                                         break
+                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
+                                     finish = "stop"         # no second call after a forced one
+                                     break
+-                                if budget and parser.state == "reasoning":
++                                if budget and think_after:
+                                     thought += 1
+                                     # only at a clean point: no held tag or split character; a pass the budget caps
+                                     # drains to its own DONE/BDONE and wraps after it (below)
+                                     if thought >= budget and not over and not parser.buf and not detok.pending() \
+                                             and not (capped and n - n_pass0 >= cap):
++                                        if answered:
++                                            finish = "stop"
++                                            break
+                                         if capped or soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
+                                             wrap = True
+                                             break
+@@ -1845,13 +1872,19 @@ class Service:
+                                         soft.set()
+                                         over = True
+                                     elif over and thought >= budget + WRAP_SOFT_MAX and not parser.buf and not detok.pending():
+-                                        wrap = True     # the engine did not stop soon enough: the answer keeps its room
++                                        if answered:
++                                            finish = "stop"
++                                        else:
++                                            wrap = True     # the engine did not stop soon enough: the answer keeps its room
+                                         break
+                                 if live is not None:
+                                     live.state = "thinking" if (
+-                                        parser.state == "reasoning"
++                                        (think_after and not answered)
+                                         or (thinking and parser.state == "between" and not answered)) else "answering"
+-                                    if live.answer_now.is_set() and parser.state == "reasoning":
++                                    if live.answer_now.is_set() and think_after:
++                                        if answered and not parser.buf and not detok.pending():
++                                            finish = "stop"
++                                            break
+                                         if soft is not None:
+                                             soft.set()      # the close follows the engine's last token
+                                         elif not parser.buf and not detok.pending():
+@@ -1860,7 +1893,7 @@ class Service:
+                                 if force:
+                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
+                                         force = None    # the model is writing a call of its own
+-                                    elif ((parser.state == "content"
++                                    elif (((parser.state == "content" and not getattr(parser, "think_open", False))
+                                            or (self.dialect.thinks_in_blocks and state0 == "reasoning"
+                                                and parser.state == "between"))
+                                           and not parser.buf and not detok.pending()):
+@@ -1917,20 +1950,22 @@ class Service:
+                             if prompt_ms0 is not None:
+                                 with self.status_lock:
+                                     st["prompt_ms"] = prompt_ms0
++                        in_think_end = getattr(parser, "in_thinking", parser.state == "reasoning")
+                         if drained and capped and not wrap and n - n_pass0 >= cap and n < max_new and not cancel.is_set():
+-                            if parser.state == "reasoning" and thought >= budget and not parser.buf and not detok.pending():
+-                                wrap = True             # the budget's last token: close the thinking
++                            if in_think_end and thought >= budget and not parser.buf and not detok.pending():
++                                if answered:
++                                    finish = "stop"
++                                else:
++                                    wrap = True         # the budget's last token: close the thinking
+                             else:                       # a split tag or character, or the thinking ended on it
+                                 resumed = True
+                         if drained and soft is not None and soft.is_set() and n < max_new and not cancel.is_set():
+-                            if parser.state == "reasoning" and not parser.buf and not detok.pending():
+-                                wrap = True
+-                                if loop_at is not None:
+-                                    if run_n >= self.thinking_loop_tokens:
+-                                        loop_single_n = max(loop_single_n, run_n)
+-                                    looped = True
++                            if in_think_end and not parser.buf and not detok.pending():
++                                if answered:
++                                    finish = "stop"
+                                 else:
+-                                    asked = not over
++                                    wrap = True
++                                    asked = not over and not looped
+                             else:                       # a split tag or character, or the thinking ended meanwhile
+                                 resumed = True
+                         if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
+@@ -1966,12 +2001,10 @@ class Service:
+                             if asked:
+                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
+                             elif looped:
+-                                single_n = max(loop_single_n, run_n if run_n >= self.thinking_loop_tokens else 0)
+-                                if single_n >= self.thinking_loop_tokens:
+-                                    print(f"[server] thinking repeated one token {single_n} times, ending it", flush=True)
++                                if loop_single_n:
++                                    print(f"[server] thinking repeated one token {loop_single_n} times, ending it", flush=True)
+                                 else:
+-                                    print(f"[server] thinking entered a periodic loop after {thinking_n} tokens, ending it",
+-                                          flush=True)
++                                    print(f"[server] thinking entered a periodic token loop ({thinking_n} tokens), ending it", flush=True)
+                             else:
+                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
+                         elif resumed:
+@@ -1992,20 +2025,23 @@ class Service:
+                         for t in extra:
+                             n += 1
+                             raw_ids.append(t)
+-                            thinking_n += parser.state == "reasoning"
++                            think0_extra = getattr(parser, "in_thinking", parser.state == "reasoning")
++                            thinking_n += think0_extra
+                             state0 = parser.state
+                             evs = cut(parser.feed(detok.push(t)))
++                            think1_extra = getattr(parser, "in_thinking", parser.state == "reasoning")
+                             if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
+                                 answered = True
+                             if lp_channels is not None:       # written by the server: no entry of its own
+-                                for item in lp_channels.token(None, state0, parser.state, evs):
++                                for item in lp_channels.token(None, state0, parser.state, evs,
++                                                              think0=think0_extra, think1=think1_extra):
+                                     yield "logprobs", item
+                             self._note(n, evs, st, rate)
+                             for ev in evs:
+                                 yield "event", ev
+                         if live is not None:
+                             live.state = "thinking" if (
+-                                parser.state == "reasoning"
++                                (getattr(parser, "in_thinking", parser.state == "reasoning") and not answered)
+                                 or (thinking and parser.state == "between" and not answered)) else "answering"
+                         if stops is not None and stops.hit is not None:
+                             finish = "stop"
+@@ -2098,7 +2134,7 @@ class Service:
+                             rate = n / max(1e-6, now - ft) if ft else 0.0
+                             print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
+                                             dl, hit_rate, pcie_share, ssd_share), flush=True)
+-                            if finish == "length" and parser.state == "reasoning":
++                            if finish == "length" and getattr(parser, "in_thinking", parser.state == "reasoning") and not answered:
+                                 print("[server] warning: max tokens reached while thinking, no answer "
+                                       "(set reasoning_budget_tokens, or start with --reasoning-budget-tokens)",
+                                       flush=True)
+diff --git a/serve/tests/test_budget_wrap.py b/serve/tests/test_budget_wrap.py
+index a174d395..c21a963b 100644
+--- a/serve/tests/test_budget_wrap.py
++++ b/serve/tests/test_budget_wrap.py
+@@ -24,7 +24,7 @@ class WindowEngine(MockEngine):
+     THOUGHT and answers, and writes WINDOW tokens at a time: a window is decoded before its first token is out, so a
+     consumer that stops mid-window leaves the engine holding the whole window. `stop_soon` ends the pass at a window's
+     end with its tokens out. Each pass records (prompt, what the engine holds after it)."""
+-    THOUGHT = "Weighing each option in turn. " * 40
++    THOUGHT = "".join(f"Weighing option #{i:03d} in turn. " for i in range(40))
+     ANSWER = "The answer is 4."
+     WINDOW = 7
+     takes_text = True
+@@ -181,7 +181,7 @@ class BudgetWrap(unittest.TestCase):
+     def test_a_thinking_loop_stops_soon_and_keeps_the_window(self):
+         self.start(WindowEngine)
+         self.svc.thinking_loop_tokens = 256
+-        self.engine.THOUGHT = WindowEngine.THOUGHT * 5
++        self.engine.THOUGHT = "Weighing each option in turn. " * 200
+         code, b = self.chat()
+         self.assertEqual(code, 200, b)
+         msg = b["choices"][0]["message"]
+@@ -201,7 +201,7 @@ class BudgetWrap(unittest.TestCase):
+         self.assertEqual(code, 200, b)
+         out = buf.getvalue()
+         self.assertIn("thinking repeated one token 256 times, ending it", out)
+-        self.assertNotIn("periodic loop", out)
++        self.assertNotIn("periodic", out)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/serve/tests/test_call_in_thinking.py b/serve/tests/test_call_in_thinking.py
+index 173dfcbd..a7d6c3f6 100644
+--- a/serve/tests/test_call_in_thinking.py
++++ b/serve/tests/test_call_in_thinking.py
+@@ -152,6 +152,135 @@ class ReplyThatEndsInItsCall(unittest.TestCase):
+         self.assertEqual(len(engine.requests), 2)      # ended while thinking: the server closes it and goes on
+         self.assertEqual(calls(evs), [])
+ 
++    def test_tool_free_request_keeps_call_markup_inside_thinking(self):
++        text = "example:\n" + CALL + "\n</think>\n\ndone"
++        for stream_tools in (False, True):
++            p = OutputParser(thinking=True, tools=None, stream_tools=stream_tools)
++            evs = p.feed(text) + p.finish()
++            self.assertEqual(calls(evs), [])
++            self.assertIn(CALL_START, joined(evs, "reasoning"))
++            self.assertEqual(joined(evs, "content"), "done")
++
++    def test_malformed_or_truncated_inline_call_emits_zero_orphan_tool_start_and_stays_reasoning(self):
++        bad_closed = f"plan\n{CALL_START}\n<function=bash>\n<parameter=command>\nls\n{CALL_END}\nmore\n</think>\n\nok"
++        for stream_tools in (False, True):
++            for width in WIDTHS:
++                p, evs = parse(bad_closed, width, stream_tools=stream_tools)
++                self.assertEqual([e.kind for e in evs if e.kind.startswith("tool")], [])
++                self.assertIn(CALL_START, joined(evs, "reasoning"))
++                self.assertEqual(joined(evs, "content"), "ok")
++        truncated = f"plan\n{CALL_START}\n<function=bash>\n<parameter=command>\nls"
++        for stream_tools in (False, True):
++            p, evs = parse(truncated, 3, stream_tools=stream_tools)
++            self.assertEqual([e.kind for e in evs if e.kind.startswith("tool")], [])
++            self.assertEqual(joined(evs, "content"), "")
++            self.assertIn(CALL_START, joined(evs, "reasoning"))
++
++    def test_post_call_thinking_loop_stops_cleanly_without_duplicating_call(self):
++        tok = ByteTokenizer()
++        loop_tail = "\n" + ("x" * 80)
++        engine = MockEngine(tok, "let me look\n" + CALL + loop_tail, max_context=4096)
++        svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
++        svc.answer_room = 0
++        svc.thinking_loop_tokens = 32
++        evs = [x for kind, x in svc.run(tok.encode("hi"), True, TOOLS, 400, {}, threading.Event()) if kind == "event"]
++        self.assertEqual([c.name for c in calls(evs)], ["bash"])
++        self.assertEqual(len(engine.requests), 1)
++
++    def test_soft_stop_grace_window_after_long_thinking_keeps_prefix_and_single_token_reason(self):
++        import contextlib, io
++        tok = ByteTokenizer()
++
++        class SoftWindowMockEngine(MockEngine):
++            def __init__(self, tok, pass1_text, pass2_text="final answer"):
++                super().__init__(tok, pass1_text, max_context=4096)
++                self._p1 = tok.encode(pass1_text)
++                self._p2 = tok.encode(pass2_text)
++
++            def generate(self, prompt_ids, max_new, sampling, cancel, stop_soon=None, session=None):
++                self.requests.append(list(prompt_ids))
++                seq = self._p1 if len(self.requests) == 1 else self._p2
++                soft_seen_at = None
++                for idx, tid in enumerate(seq[:max_new]):
++                    if cancel.is_set():
++                        return
++                    yield tid
++                    if stop_soon is not None and stop_soon.is_set():
++                        if soft_seen_at is None:
++                            soft_seen_at = idx
++                        elif idx >= soft_seen_at + 5:   # simulates 5-token active verification window drain
++                            return
++
++        long_prefix = "".join(f"step {i} ok; " for i in range(35))
++        pass1 = long_prefix + ("x" * 34) + "yz!.."
++        eng1 = SoftWindowMockEngine(tok, pass1, "clean wrapped answer")
++        svc1 = Service(eng1, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
++        svc1.answer_room = 0
++        svc1.thinking_loop_tokens = 32
++        buf = io.StringIO()
++        with contextlib.redirect_stdout(buf):
++            evs1 = [x for kind, x in svc1.run(tok.encode("hi"), True, None, 900, {}, threading.Event()) if kind == "event"]
++        self.assertEqual(len(eng1.requests), 2)
++        self.assertIn("yz!", joined(evs1, "reasoning"))
++        self.assertEqual(joined(evs1, "content"), "clean wrapped answer")
++        self.assertIn("thinking repeated one token 34 times", buf.getvalue())
++
++        eng2 = SoftWindowMockEngine(tok, long_prefix + "\n" + CALL + "\n" + ("q" * 34) + "uv!..")
++        svc2 = Service(eng2, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
++        svc2.answer_room = 0
++        svc2.thinking_loop_tokens = 32
++        evs2 = [x for kind, x in svc2.run(tok.encode("hi"), True, TOOLS, 900, {}, threading.Event()) if kind == "event"]
++        self.assertEqual(len(eng2.requests), 1)
++        self.assertEqual([c.name for c in calls(evs2)], ["bash"])
++        self.assertIn("uv!", joined(evs2, "reasoning"))
++
++    def test_concurrent_entry_locks_distinct_slots(self):
++        tok = ByteTokenizer()
++        eng = MockEngine(tok, ["hello"])
++        eng.batch = 2
++        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
++        st1 = {"phase": "prefill", "model": "m"}
++        st2 = {"phase": "prefill", "model": "m"}
++        with svc.status_lock:
++            svc.live_reqs[id(st1)] = (st1, [])
++            s1 = svc._slot_of(st1)
++            svc.live_reqs[id(st2)] = (st2, [])
++            s2 = svc._slot_of(st2)
++        self.assertEqual(s1, 0)
++        self.assertEqual(s2, 1)
++        self.assertEqual(st1["slot"], 0)
++        self.assertEqual(st2["slot"], 1)
++
++    def test_slot_of_tracks_engine_physical_slot_across_telemetry_poll(self):
++        tok = ByteTokenizer()
++        eng = MockEngine(tok, ["hello"])
++        eng.batch = 2
++        claimed = {}
++        eng.slot_of_thread = lambda tid: claimed.get(tid)
++        eng.slot_view = lambda: [
++            {"owner": next((t for t, s in claimed.items() if s == b), None), "held": 0}
++            for b in range(2)
++        ]
++        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
++        st_a = {"busy": True, "started": 1.0, "thread": 101}
++        st_b = {"busy": True, "started": 2.0, "thread": 102}
++        with svc.status_lock:
++            svc.live_reqs[id(st_a)] = (st_a, [])
++            svc._slot_of(st_a)
++            svc.live_reqs[id(st_b)] = (st_b, [])
++            svc._slot_of(st_b)
++        claimed[101] = 1  # physical slot 1 (s2) claimed by A while B is still tokenizing
++        svc.slot_table()  # background telemetry poll
++        self.assertEqual(st_a["slot"], 1)
++        self.assertIsNone(st_b["slot"])
++        claimed[102] = 0  # B claims physical slot 0 (s1)
++        with svc.status_lock:
++            sa = svc._slot_of(st_a)
++            svc.live_reqs.pop(id(st_a))
++            sb = svc._slot_of(st_b)
++            svc.live_reqs.pop(id(st_b))
++        self.assertEqual((sa, sb), (1, 0))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/serve/tests/test_config.py b/serve/tests/test_config.py
+index 4f5feb6b..a7fa7e34 100644
+--- a/serve/tests/test_config.py
++++ b/serve/tests/test_config.py
+@@ -103,12 +103,21 @@ class ConfigFile(unittest.TestCase):
+         self.assertEqual(entry.own_words, ["--max-context", "32768"])
+ 
+     def test_paths_are_relative_to_the_file(self):
+-        p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
++        p = conf({"server": {"tokenizer": "tok"},
++                  "engine": {"conversation-cache-dir": "cache/conv", "expert-profile": "prof/in.prof"},
++                  "models": [{"model": "m/x.basalt", "ple-model": "ple/ngram.gguf",
++                              "expert-profile-save": "prof/out.prof", "control-vector": "cvec/steer.gguf"}]})
+         cfg = load_config_file(p, build_parser())
+         here = Path(p).resolve().parent
+         self.assertEqual(cfg.server_argv, ["--tokenizer", str(here / "tok")])
+         self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m" / "x.basalt")])
+         self.assertEqual(cfg.models[0].path, str(here / "m" / "x.basalt"))
++        _, _, words, _ = model_settings(build_parser(), ["--config", p])[0]
++        self.assertEqual(flag_value(words, "--conversation-cache-dir"), str((here / "cache/conv").resolve()))
++        self.assertEqual(flag_value(words, "--expert-profile"), str((here / "prof/in.prof").resolve()))
++        self.assertEqual(flag_value(words, "--ple-model"), str((here / "ple/ngram.gguf").resolve()))
++        self.assertEqual(flag_value(words, "--expert-profile-save"), str((here / "prof/out.prof").resolve()))
++        self.assertEqual(flag_value(words, "--control-vector"), str((here / "cvec/steer.gguf").resolve()))
+ 
+     def test_the_exact_shape(self):
+         p = conf({"engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},
+@@ -613,11 +622,12 @@ class EveryOption(unittest.TestCase):
+             cli = [flag, "5"] if takes_value else [flag]
+             cfgv = 5 if takes_value else True
+             _, _, _, cli_words = parse(cli)
+-            _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
++            cfg_file = conf(v2({"engine": {flag: cfgv}}))
++            _, _, file_words, _ = model_settings(build_parser(), ["--config", cfg_file])[0]
+             self.assertEqual(cli_words[:1], [flag], flag)
+             self.assertEqual(cli_words[1:], ["5"] * takes_value, flag)
+-            want_file = str(Path(TMP.name) / "5") if flag[2:] in ENGINE_CONFIG_PATHS else "5"
+-            self.assertEqual(file_words, [flag, want_file] if takes_value else [flag], flag)
++            want_val = str((Path(cfg_file).resolve().parent / "5").resolve()) if flag[2:] in ENGINE_CONFIG_PATHS else "5"
++            self.assertEqual(file_words, [flag, want_val] if takes_value else [flag], flag)
+             check_engine_flags(cli_words, known, "cli")
+             check_engine_flags(file_words, known, "config")
+ 
+diff --git a/serve/tests/test_logprobs.py b/serve/tests/test_logprobs.py
+index 0e3d9691..32b7c234 100644
+--- a/serve/tests/test_logprobs.py
++++ b/serve/tests/test_logprobs.py
+@@ -213,6 +213,22 @@ class ChannelRules(unittest.TestCase):
+         self.assertEqual(c.token(lp(END_TURN), "between", "between", []), [])
+         self.assertEqual(c.finish([]), [])
+ 
++    def test_inline_call_in_thinking_keeps_call_opener_and_drops_deferred_think_close(self):
++        from serve.frontend import CALL_END, CALL_START, OutputParser
++        tools = [{"name": "bash", "parameters": {"properties": {"cmd": {"type": "string"}}}}]
++        p = OutputParser(thinking=True, tools=tools, stream_tools=True)
++        c, out = logprobs.Channels(thinking=True), []
++        tokens = ["plan\n", CALL_START, "\n<function=bash>", "\n<parameter=cmd>\nls\n</parameter>\n</function>\n",
++                  CALL_END, "\nmore\n", "</th", "ink>", "\n\n", "Hi"]
++        for tok in tokens:
++            st0, th0 = p.state, p.in_thinking
++            evs = p.feed(tok)
++            out += c.token(lp(tok), st0, p.state, evs, think0=th0, think1=p.in_thinking)
++        out += c.finish(p.finish())
++        self.assertEqual([e["token"] for ch, e, _ in out if ch == "reasoning"], ["plan\n", "\nmore\n"])
++        self.assertIn(CALL_START, [e["token"] for ch, e, i in out if ch == "tool" and i == 0])
++        self.assertEqual([e["token"] for ch, e, _ in out if ch == "content"], ["Hi"])
++
+ 
+ class Responses(unittest.TestCase):
+     def test_request(self):
+diff --git a/serve/tests/test_responses.py b/serve/tests/test_responses.py
+index caf3348f..48e4c312 100644
+--- a/serve/tests/test_responses.py
++++ b/serve/tests/test_responses.py
+@@ -176,6 +176,21 @@ class Parsing(unittest.TestCase):
+             with self.subTest(param=param), self.assertRaises(ResponsesError) as e:
+                 request_tools({"tools": tools})
+             self.assertEqual(e.exception.param, param)
++        # Multi-segment reasoning around inline function_call items stays on one assistant turn and preserves tool ordering
++        replayed = input_messages({"input": [
++            {"role": "user", "content": "check"},
++            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "plan\n"}]},
++            {"type": "function_call", "name": "f1", "call_id": "c1", "arguments": "{}"},
++            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "between\n"}]},
++            {"type": "function_call", "name": "f2", "call_id": "c2", "arguments": "{}"},
++            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "tail\n"}]},
++            {"type": "function_call_output", "call_id": "c2", "output": "out2"},
++            {"type": "function_call_output", "call_id": "c1", "output": "out1"},
++        ]})
++        self.assertEqual([m["role"] for m in replayed], ["user", "assistant", "tool", "tool"])
++        self.assertEqual(replayed[1]["reasoning_content"], "plan\nbetween\ntail\n")
++        self.assertEqual([c["function"]["name"] for c in replayed[1]["tool_calls"]], ["f1", "f2"])
++        self.assertEqual([m["content"] for m in replayed[2:]], ["out1", "out2"])
+         # _order_tool_results itself tolerates unhashable _call_id values defensively
+         from serve.api.responses import _order_tool_results
+         msgs = [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": {}}, "_call_id": ["a"]}]},
+-- 
+2.39.5
+

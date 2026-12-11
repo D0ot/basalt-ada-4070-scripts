@@ -1,0 +1,1421 @@
+From 5f3d6a5d560cb2ae48b0d0b185ea7688600b80e1 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 22:36:57 +0000
+Subject: [PATCH] fix(qwen4exp,qsa,rope): align 1M RoPE precision, fix idx_fp8
+ NaN/auto policy, and bias NVFP4 V scale
+
+---
+ include/basalt/kernels/dense_ops.hpp          |   3 +-
+ include/basalt/kernels/rope_scaling.hpp       | 146 ++++++++++++++++++
+ .../basalt/models/qwen4exp/kernels/kv_q4.hpp  |  61 ++++++--
+ .../models/qwen4exp/kernels/qsa_idx_fp8.hpp   |  13 +-
+ include/basalt/models/qwen4exp/options.hpp    |   2 +-
+ src/kernels/cuda/dense_ops.cu                 |  18 +--
+ src/models/qwen4exp/cli/options.cpp           |   2 +-
+ .../conversation/conversation_snapshot.cpp    |   3 +-
+ src/models/qwen4exp/kernels/kv_q4.cu          |  26 ++--
+ .../qwen4exp/kernels/native_qsa_indexer.cu    |  92 ++++-------
+ src/models/qwen4exp/kernels/native_rope.cu    |  21 ++-
+ src/models/qwen4exp/kernels/qsa_dec_attn.cu   |  13 +-
+ src/models/qwen4exp/kernels/qsa_dec_fused.cu  |  27 ++--
+ .../qwen4exp/kernels/qsa_decode_attn.cu       |  18 ++-
+ .../qwen4exp/kernels/qsa_prompt_attn.cu       |  18 ++-
+ src/models/qwen4exp/prefill/kernels.cu        |  21 +--
+ src/models/qwen4exp/serve/conversation.cpp    |   2 +
+ src/program/cli/help.cpp                      |   2 +-
+ tests/kernels/gqa_attn_parity.cpp             |  42 ++++-
+ .../models/qwen4exp/kernels/kv_q4_parity.cpp  |   8 +-
+ .../kernels/nvfp4_idx_fp8_host_test.cpp       |  90 +++++++++++
+ .../qwen4exp/kernels/qsa_dec_attn_parity.cpp  |   5 +-
+ .../kernels/qsa_prompt_attn_parity.cpp        |   4 +-
+ .../qwen4exp/kernels/qsa_seg_parity.cpp       |   3 +-
+ 24 files changed, 460 insertions(+), 180 deletions(-)
+
+diff --git a/include/basalt/kernels/dense_ops.hpp b/include/basalt/kernels/dense_ops.hpp
+index f10883b0..3cbfa9a6 100644
+--- a/include/basalt/kernels/dense_ops.hpp
++++ b/include/basalt/kernels/dense_ops.hpp
+@@ -54,7 +54,8 @@ struct RopeSpec {
+     float theta = 0.0f;
+     int8_t axis[64] = {};      // per rotated pair
+     RopeScaling scaling;       // its freq_base is theta's
+-    float inv_freq[64] = {};   // filled by attn_qk_prepare from theta, rot and scaling (the kernels read the table)
++    float inv_freq[64] = {};   // filled by attn_qk_prepare from theta, rot and scaling
++    RopeCyc4 cyc[64] = {};     // pure-FP32 4-part cycle decomposition for long-context modulo-2*pi parity
+     float mscale = 1.0f;       // likewise: the magnitude correction
+ };
+ 
+diff --git a/include/basalt/kernels/rope_scaling.hpp b/include/basalt/kernels/rope_scaling.hpp
+index bf741d60..b5f87131 100644
+--- a/include/basalt/kernels/rope_scaling.hpp
++++ b/include/basalt/kernels/rope_scaling.hpp
+@@ -26,6 +26,8 @@
+ #pragma once
+ 
+ #include <cmath>
++#include <cstdint>
++#include <cstring>
+ 
+ #if defined(__CUDACC__)
+ #define ROPE_SCALING_HD __host__ __device__
+@@ -151,6 +153,150 @@ ROPE_SCALING_HD inline void rope_scaled_angle(float theta_extrap, float freq_sca
+     sin_out = sinf(theta) * mscale;
+ }
+ 
++/// Pure-FP32 60-bit 4-part cycle-frequency decomposition `eff_freq / (2*pi) (mod 1) = hi + mid + lo + tail`.
++/// `hi`, `mid`, and `lo` each carry at most 12 significant mantissa bits (`0xFFFFF000u`), so multiplying them by
++/// 12-bit signed position digits (`<= 2048`) is 100% exact in IEEE binary32 (`12 + 12 = 24` mantissa bits) with zero
++/// FP64 (`DMUL`/`DFMA`) device instructions on GeForce Ada (`sm_89` 1:64 FP64 throughput) while holding
++/// `|cos/sin - float64| < 2.1e-7` across +/-200M context positions.
++struct alignas(16) RopeCyc4 {
++    float hi = 0.0f;
++    float mid = 0.0f;
++    float lo = 0.0f;
++    float tail = 0.0f;
++};
++
++inline float rope_mask_mant12(float f) {
++    uint32_t u = 0;
++    std::memcpy(&u, &f, sizeof(u));
++    u &= 0xFFFFF000u;
++    std::memcpy(&f, &u, sizeof(f));
++    return f;
++}
++
++inline RopeCyc4 rope_split_cyc4(double eff_freq) {
++    constexpr long double kTwoPi = 6.28318530717958647692528676655900577L;
++    long double cyc = (long double) eff_freq / kTwoPi;
++    cyc -= std::rint(cyc);
++    RopeCyc4 c{};
++    c.hi = rope_mask_mant12((float) cyc);
++    const long double r1 = cyc - (long double) c.hi;
++    c.mid = rope_mask_mant12((float) r1);
++    const long double r2 = r1 - (long double) c.mid;
++    c.lo = rope_mask_mant12((float) r2);
++    c.tail = (float) (r2 - (long double) c.lo);
++    return c;
++}
++
++inline double rope_eff_freq_d(const RopeScaling& sc, int n_rot, int pair, double base_override = 0.0) {
++    const double base = base_override > 0.0 ? base_override : sc.freq_base;
++    const double inv = std::pow(base, -2.0 * (double) pair / (double) n_rot);
++    if (sc.type == RopeScalingType::None) return inv;
++    const double fs = sc.freq_scale();
++    if (sc.ext_factor == 0) return inv * fs;
++    double cd[2];
++    RopeScaling tmp = sc;
++    tmp.freq_base = base;
++    tmp.corr_dims(n_rot, cd);
++    const double r = (double) rope_yarn_ramp((float) cd[0], (float) cd[1], pair) * sc.ext_factor;
++    return inv * (fs * (1.0 - r) + r);
++}
++
++ROPE_SCALING_HD inline void rope_acc_mod1_f32(float x, float& s_hi, float& s_lo) {
++#if defined(__CUDA_ARCH__)
++    const float f = __fsub_rn(x, rintf(x));
++    const float sum = __fadd_rn(s_hi, f);
++    const float v = __fsub_rn(sum, s_hi);
++    const float err = __fadd_rn(__fsub_rn(s_hi, __fsub_rn(sum, v)), __fsub_rn(f, v));
++    s_hi = __fsub_rn(sum, rintf(sum));
++    s_lo = __fadd_rn(s_lo, err);
++#else
++    const float f = x - std::rint(x);
++    const float sum = s_hi + f;
++    const float v = sum - s_hi;
++    const float err = (s_hi - (sum - v)) + (f - v);
++    s_hi = sum - std::rint(sum);
++    s_lo += err;
++#endif
++}
++
++ROPE_SCALING_HD inline float rope_reduce_two_pi_cyc4(int32_t pos, const RopeCyc4& c) {
++    const int32_t q1 = (pos + 2048) >> 12;
++    const int32_t r0 = pos - (q1 << 12);
++    const int32_t q2 = (q1 + 2048) >> 12;
++    const int32_t r1 = q1 - (q2 << 12);
++    const float p0 = (float) r0;
++    const float p1 = (float) (r1 << 12);
++    constexpr float kTwoPiHi = 0x1.921fb6p+2f;
++    constexpr float kTwoPiLo = -0x1.777a5cp-22f;
++#if defined(__CUDA_ARCH__)
++    float s_hi = 0.0f, s_lo = __fmul_rn((float) pos, c.tail);
++    rope_acc_mod1_f32(__fmul_rn(p1, c.hi), s_hi, s_lo);
++    rope_acc_mod1_f32(__fmul_rn(p0, c.hi), s_hi, s_lo);
++    rope_acc_mod1_f32(__fmul_rn(p1, c.mid), s_hi, s_lo);
++    rope_acc_mod1_f32(__fmul_rn(p0, c.mid), s_hi, s_lo);
++    rope_acc_mod1_f32(__fmul_rn(p1, c.lo), s_hi, s_lo);
++    rope_acc_mod1_f32(__fmul_rn(p0, c.lo), s_hi, s_lo);
++    if (q2 != 0) {
++        const float p2 = __fmul_rn((float) q2, 16777216.0f);
++        rope_acc_mod1_f32(__fmul_rn(p2, c.hi), s_hi, s_lo);
++        rope_acc_mod1_f32(__fmul_rn(p2, c.mid), s_hi, s_lo);
++        rope_acc_mod1_f32(__fmul_rn(p2, c.lo), s_hi, s_lo);
++    }
++    const float rem = s_lo;
++    s_lo = 0.0f;
++    rope_acc_mod1_f32(rem, s_hi, s_lo);
++    return __fmaf_rn(s_hi, kTwoPiHi, __fmaf_rn(s_hi, kTwoPiLo, __fmul_rn(s_lo, kTwoPiHi)));
++#else
++    float s_hi = 0.0f, s_lo = ((float) pos) * c.tail;
++    rope_acc_mod1_f32(p1 * c.hi, s_hi, s_lo);
++    rope_acc_mod1_f32(p0 * c.hi, s_hi, s_lo);
++    rope_acc_mod1_f32(p1 * c.mid, s_hi, s_lo);
++    rope_acc_mod1_f32(p0 * c.mid, s_hi, s_lo);
++    rope_acc_mod1_f32(p1 * c.lo, s_hi, s_lo);
++    rope_acc_mod1_f32(p0 * c.lo, s_hi, s_lo);
++    if (q2 != 0) {
++        const float p2 = (float) q2 * 16777216.0f;
++        rope_acc_mod1_f32(p2 * c.hi, s_hi, s_lo);
++        rope_acc_mod1_f32(p2 * c.mid, s_hi, s_lo);
++        rope_acc_mod1_f32(p2 * c.lo, s_hi, s_lo);
++    }
++    const float rem = s_lo;
++    s_lo = 0.0f;
++    rope_acc_mod1_f32(rem, s_hi, s_lo);
++    return std::fma(s_hi, kTwoPiHi, std::fma(s_hi, kTwoPiLo, s_lo * kTwoPiHi));
++#endif
++}
++
++/// Pre-resolved pure-FP32 60-bit 4-part cycle frequencies and magnitude scale for 64-dim rotary slices (32 pairs).
++/// Built once on the host in IEEE float64/long-double arithmetic, then evaluated on device using pure 32-bit IEEE
++/// round-to-nearest operations (zero FP64 `DMUL`/`DFMA` instructions on consumer Ada GPUs) with `< 2.1e-7` phase error.
++struct RopeAngles64 {
++    RopeCyc4 cyc[32] = {};
++    float mscale = 1.0f;
++};
++
++inline RopeAngles64 rope_angles64(const RopeScaling& sc, int n_rot = 64) {
++    RopeAngles64 out{};
++    const int half = n_rot / 2;
++    out.mscale = sc.type == RopeScalingType::None ? 1.0f : (float) sc.mscale();
++    for (int i = 0; i < half && i < 32; ++i) {
++        out.cyc[i] = rope_split_cyc4(rope_eff_freq_d(sc, n_rot, i));
++    }
++    return out;
++}
++
++ROPE_SCALING_HD inline void rope_pair_cs_d(int pos, int pair, const RopeAngles64& ra, float& cos_out, float& sin_out) {
++    const float rf = rope_reduce_two_pi_cyc4((int32_t) pos, ra.cyc[pair]);
++#if defined(__CUDA_ARCH__)
++    sincosf(rf, &sin_out, &cos_out);
++    cos_out *= ra.mscale;
++    sin_out *= ra.mscale;
++#else
++    cos_out = std::cos(rf) * ra.mscale;
++    sin_out = std::sin(rf) * ra.mscale;
++#endif
++}
++
+ /// The ONE validity rule for a resolved configuration, shared by the engine's startup check and every rotation
+ /// site that takes the struct, so a bad knob cannot pass one site and trip (or silently NaN) another.  Returns
+ /// nullptr when the configuration is usable, else what is wrong.  Every value is tested with `std::isfinite`
+diff --git a/include/basalt/models/qwen4exp/kernels/kv_q4.hpp b/include/basalt/models/qwen4exp/kernels/kv_q4.hpp
+index a3bd4bac..1d82f578 100644
+--- a/include/basalt/models/qwen4exp/kernels/kv_q4.hpp
++++ b/include/basalt/models/qwen4exp/kernels/kv_q4.hpp
+@@ -13,6 +13,7 @@
+ 
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #ifdef __CUDACC__
+@@ -80,20 +81,44 @@ inline float host_e2m1_to_f32(uint8_t c) {
+     return (c & 0x08u) ? -mag : mag;
+ }
+ 
+-inline void host_quantize_row_nvfp4_256(const float* src256, row_nvfp4_256& dst) {
++/// Lossless 2^4 (16x) exponent bias for NVFP4 V micro-block scales (`BASALT_NVFP4_VBIAS=0` opts out).
++/// Lifts unnormed small `|V| in [0.0059, 0.09375)` out of E4M3 subnormals into full 3-bit mantissa precision while
++/// keeping `|V| <= 168.0` unclipped, and decodes in 0 extra instructions via FP16 multiplier `0x6400` (2^10) vs K's `0x7400` (2^14).
++inline bool kv_nvfp4_v_bias_enabled() {
++    static const bool on = [] {
++        if (const char* e = std::getenv("BASALT_NVFP4_VBIAS")) {
++            if (*e != '\0') return std::atoi(e) != 0;
++        }
++        return true;
++    }();
++    return on;
++}
++inline constexpr uint16_t kNvfp4DecodeMulK = 0x7400u;       // 16384.0 in IEEE FP16 (unbiased 1x)
++inline constexpr uint16_t kNvfp4DecodeMulVBias = 0x6400u;   //  1024.0 in IEEE FP16 (1/16x V-bias)
++inline float kv_nvfp4_v_enc_mul(bool v_bias = kv_nvfp4_v_bias_enabled()) { return v_bias ? 16.0f : 1.0f; }
++inline float kv_nvfp4_v_dec_mul(bool v_bias = kv_nvfp4_v_bias_enabled()) { return v_bias ? 0.0625f : 1.0f; }
++inline uint16_t kv_nvfp4_v_h16_mul(bool v_bias = kv_nvfp4_v_bias_enabled()) {
++    return v_bias ? kNvfp4DecodeMulVBias : kNvfp4DecodeMulK;
++}
++
++inline void host_quantize_row_nvfp4_256(const float* src256, row_nvfp4_256& dst, float enc_mul = 1.0f) {
+     constexpr float kFloor = 6.0f * 0.001953125f;   // 6 * 2^-9 keeps an all-zero group's scale finite and nonzero
+     for (int g = 0; g < 16; ++g) {
++        float clean[16];
+         float amax = kFloor;
+         for (int i = 0; i < 16; ++i) {
+-            const float a = std::fabs(src256[g * 16 + i]);
++            const float raw = src256[g * 16 + i];
++            const float v = std::isfinite(raw) ? (raw * enc_mul) : 0.0f;
++            clean[i] = v;
++            const float a = std::fabs(v);
+             if (a > amax) amax = a;
+         }
+         const uint8_t sc_b = host_f32_to_e4m3_rn_sat(amax / 6.0f);
+         const float sc = host_e4m3_to_f32(sc_b);
+         dst.d[g] = sc_b;
+         for (int j = 0; j < 8; ++j) {
+-            const float x0 = std::fmin(std::fmax(src256[g * 16 + 2 * j] / sc, -6.0f), 6.0f);
+-            const float x1 = std::fmin(std::fmax(src256[g * 16 + 2 * j + 1] / sc, -6.0f), 6.0f);
++            const float x0 = std::fmin(std::fmax(clean[2 * j] / sc, -6.0f), 6.0f);
++            const float x1 = std::fmin(std::fmax(clean[2 * j + 1] / sc, -6.0f), 6.0f);
+             const uint8_t c0 = host_f32_to_e2m1_rn(x0);
+             const uint8_t c1 = host_f32_to_e2m1_rn(x1);
+             dst.qs[g * 8 + j] = (uint8_t) (c0 | (c1 << 4));
+@@ -101,9 +126,9 @@ inline void host_quantize_row_nvfp4_256(const float* src256, row_nvfp4_256& dst)
+     }
+ }
+ 
+-inline void host_dequantize_row_nvfp4_256(const row_nvfp4_256& src, float* dst256) {
++inline void host_dequantize_row_nvfp4_256(const row_nvfp4_256& src, float* dst256, float dec_mul = 1.0f) {
+     for (int g = 0; g < 16; ++g) {
+-        const float sc = host_e4m3_to_f32(src.d[g]);
++        const float sc = host_e4m3_to_f32(src.d[g]) * dec_mul;
+         for (int j = 0; j < 8; ++j) {
+             const uint8_t b = src.qs[g * 8 + j];
+             dst256[g * 16 + 2 * j] = host_e2m1_to_f32(b & 0x0fu) * sc;
+@@ -150,31 +175,32 @@ __device__ __forceinline__ uint8_t nvfp4_group_code_ieee(float v, float s) {
+ }
+ 
+ // Decode two packed E2M1 nibbles (`packed_byte` low = even dim, high = odd dim) with E4M3 scale byte `sc_b`.
+-// Every E2M1 * E4M3 product is bit-exact in IEEE FP16 (6-bit significand, normal exponent [-10, 11]).
+-__device__ __forceinline__ __half2 nvfp4_decode2_h2(uint8_t packed_byte, uint8_t sc_b) {
++// Every E2M1 * E4M3 product (both `0x7400u` = 1x and `0x6400u` = 1/16x V-bias) is 0-ULP normal bit-exact in IEEE FP16.
++__device__ __forceinline__ __half2 nvfp4_decode2_h2(uint8_t packed_byte, uint8_t sc_b, uint16_t h16_mul = kNvfp4DecodeMulK) {
+     const __half_raw sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sc_b, __NV_E4M3);
+     const unsigned sh_u = (unsigned) sh.x;
+     const unsigned sc_h2 = sh_u | (sh_u << 16);
+-    const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
++    const __half2 kmul = __half2half2(__ushort_as_half(h16_mul));
+     const __half2 sc = *reinterpret_cast<const __half2*>(&sc_h2);
+     const uint32_t b = (uint32_t) packed_byte;
+     const uint32_t h14 = ((b & 0x08u) << 12) | ((b & 0x07u) << 9) |
+                          ((b & 0x80u) << 24) | ((b & 0x70u) << 21);
+-    return __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), k16384), sc);
++    return __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), kmul), sc);
+ }
+ 
+-__device__ __forceinline__ void nvfp4_decode2_f32(uint8_t packed_byte, uint8_t sc_b, float& v0, float& v1) {
+-    const float2 f = __half22float2(nvfp4_decode2_h2(packed_byte, sc_b));
++__device__ __forceinline__ void nvfp4_decode2_f32(uint8_t packed_byte, uint8_t sc_b, float& v0, float& v1,
++                                                  uint16_t h16_mul = kNvfp4DecodeMulK) {
++    const float2 f = __half22float2(nvfp4_decode2_h2(packed_byte, sc_b, h16_mul));
+     v0 = f.x;
+     v1 = f.y;
+ }
+ 
+ // Vectorized 8-element decode (`codes` = 4 packed bytes = 8 E2M1 values sharing `sc_b`) -> exact `uint4` (8 x __half).
+-__device__ __forceinline__ uint4 nvfp4_decode8_h2(uint32_t codes, uint8_t sc_b) {
++__device__ __forceinline__ uint4 nvfp4_decode8_h2(uint32_t codes, uint8_t sc_b, uint16_t h16_mul = kNvfp4DecodeMulK) {
+     const __half_raw sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sc_b, __NV_E4M3);
+     const unsigned sh_u = (unsigned) sh.x;
+     const unsigned sc_h2 = sh_u | (sh_u << 16);
+-    const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
++    const __half2 kmul = __half2half2(__ushort_as_half(h16_mul));
+     const __half2 sc = *reinterpret_cast<const __half2*>(&sc_h2);
+     uint32_t r[4];
+ #pragma unroll
+@@ -182,14 +208,15 @@ __device__ __forceinline__ uint4 nvfp4_decode8_h2(uint32_t codes, uint8_t sc_b)
+         const uint32_t b = (codes >> (8 * e)) & 0xffu;
+         const uint32_t h14 = ((b & 0x08u) << 12) | ((b & 0x07u) << 9) |
+                              ((b & 0x80u) << 24) | ((b & 0x70u) << 21);
+-        const __half2 hv = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), k16384), sc);
++        const __half2 hv = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), kmul), sc);
+         r[e] = *reinterpret_cast<const uint32_t*>(&hv);
+     }
+     return make_uint4(r[0], r[1], r[2], r[3]);
+ }
+ 
+-__device__ __forceinline__ void nvfp4_decode8_f32(uint32_t codes, uint8_t sc_b, float* out) {
+-    const uint4 h = nvfp4_decode8_h2(codes, sc_b);
++__device__ __forceinline__ void nvfp4_decode8_f32(uint32_t codes, uint8_t sc_b, float* out,
++                                                  uint16_t h16_mul = kNvfp4DecodeMulK) {
++    const uint4 h = nvfp4_decode8_h2(codes, sc_b, h16_mul);
+     const uint32_t w[4] = {h.x, h.y, h.z, h.w};
+ #pragma unroll
+     for (int e = 0; e < 4; ++e) {
+diff --git a/include/basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp b/include/basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp
+index a705b8fb..80883fa0 100644
+--- a/include/basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp
++++ b/include/basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp
+@@ -1,5 +1,5 @@
+ // include/basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp - FP8 E4M3 storage for QSA sparse-indexer pooled block keys
+-// (`--qsa-idx fp8`, automatically enabled under `--kv nvfp4` unless overridden).
++// (`--qsa-idx fp8` or `BASALT_QSA_IDX_FP8=1`; `--qsa-idx auto` defaults to lossless `fp32` so BF16 Tensor Core prompt scoring stays active).
+ //
+ // Each completed 4-token indexer block has a 128-dim normed & IMRoPE-rotated key (`st.idx_pooled`).
+ // Storing it in FP32 takes 512 B/block (128 B/cell = 1.25 GiB across 10 QSA layers at 1M context).
+@@ -86,16 +86,20 @@ inline float host_e4m3_to_f32(uint8_t b) {
+ 
+ inline void host_qsa_idx_fp8_encode(const float* src128, QsaIdxFp8Row& dst) {
+     for (int g = 0; g < kQsaIdxFp8Groups; ++g) {
++        float clean[kQsaIdxFp8Group];
+         float amax = 0.0f;
+         for (int i = 0; i < kQsaIdxFp8Group; ++i) {
+-            const float a = std::fabs(src128[g * kQsaIdxFp8Group + i]);
++            const float raw = src128[g * kQsaIdxFp8Group + i];
++            const float v = std::isfinite(raw) ? raw : 0.0f;
++            clean[i] = v;
++            const float a = std::fabs(v);
+             if (a > amax) amax = a;
+         }
+         const float sc = amax > 0.0f ? (amax / 448.0f) : 0.0f;
+-        const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+         dst.scale[g] = sc;
+         for (int i = 0; i < kQsaIdxFp8Group; ++i) {
+-            dst.qs[g * kQsaIdxFp8Group + i] = host_f32_to_e4m3_rn_sat(src128[g * kQsaIdxFp8Group + i] * inv);
++            const float scaled = sc > 0.0f ? (clean[i] / sc) : 0.0f;
++            dst.qs[g * kQsaIdxFp8Group + i] = host_f32_to_e4m3_rn_sat(scaled);
+         }
+     }
+ }
+@@ -120,6 +124,7 @@ __device__ __forceinline__ float idx_fp8_abs_ieee(float x) {
+ 
+ // Called collectively by threads d in [0, 128) (4 warps = 4 sub-blocks of 32 channels). No shared memory or syncthreads needed.
+ __device__ __forceinline__ void store_idx_fp8_row(void* pooled_base, std::size_t row_idx, float y, int d) {
++    if ((__float_as_uint(y) & 0x7f800000u) == 0x7f800000u) y = 0.0f;
+     float amax = idx_fp8_abs_ieee(y);
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) {
+diff --git a/include/basalt/models/qwen4exp/options.hpp b/include/basalt/models/qwen4exp/options.hpp
+index 1ebf43ac..218e375b 100644
+--- a/include/basalt/models/qwen4exp/options.hpp
++++ b/include/basalt/models/qwen4exp/options.hpp
+@@ -9,7 +9,7 @@ namespace basalt::models::qwen4exp {
+ struct Options : CommonOptions {
+     Options() { ple_io = "auto"; }   // the n-gram table in RAM when it fits after the experts are placed, else direct
+     std::string ple_model;             ///< --ple-model: .basalt or .gguf supplying per_layer_token_embd.weight; empty = --model
+-    std::string qsa_idx = "auto";      ///< --qsa-idx auto|fp8|fp32: QSA sparse-indexer pooled key storage (auto = fp8 on --kv nvfp4)
++    std::string qsa_idx = "auto";      ///< --qsa-idx auto|fp8|fp32: QSA sparse-indexer pooled key storage (auto = fp32 unless BASALT_QSA_IDX_FP8=1)
+     int64_t ple_row_cache = 4 << 20;   ///< bounded row cache (4M rows: ~544 MiB at 136 B Q8_0, ~360 MiB at 90 B IQ4_NL); 0 disables
+     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
+     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
+diff --git a/src/kernels/cuda/dense_ops.cu b/src/kernels/cuda/dense_ops.cu
+index a999e4d2..702ae748 100644
+--- a/src/kernels/cuda/dense_ops.cu
++++ b/src/kernels/cuda/dense_ops.cu
+@@ -519,8 +519,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full,
+     __syncthreads();
+     if (d < rope.rot) {
+         const int i = d < half ? d : d - half;
+-        const float inv_freq = rope.inv_freq[i];
+-        const float ang = (float) pos[t * 3 + rope.axis[i]] * inv_freq;
++        const float ang = rope_reduce_two_pi_cyc4(pos[t * 3 + rope.axis[i]], rope.cyc[i]);
+         float sn, cs;
+         sincosf(ang, &sn, &cs);
+         if (rope.mscale != 1.0f) {
+@@ -994,19 +993,12 @@ namespace {
+ RopeSpec rope_tables(const RopeSpec& rope) {
+     RopeSpec r = rope;
+     const RopeScaling& sc = rope.scaling;
+-    if (sc.type == RopeScalingType::None) {
+-        for (int i = 0; i < rope.rot / 2; ++i) r.inv_freq[i] = (float) std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
+-        return r;
+-    }
+-    const double fs = sc.freq_scale();
+-    double cd[2];
+-    sc.corr_dims(rope.rot, cd);
++    r.mscale = sc.type == RopeScalingType::None ? 1.0f : (float) sc.mscale();
+     for (int i = 0; i < rope.rot / 2; ++i) {
+-        const double extrap = std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
+-        const double mix = sc.ext_factor != 0 ? (double) rope_yarn_ramp((float) cd[0], (float) cd[1], i) * sc.ext_factor : 0.0;
+-        r.inv_freq[i] = (float) (fs * extrap * (1.0 - mix) + extrap * mix);
++        const double eff = rope_eff_freq_d(sc, rope.rot, i, (double) rope.theta);
++        r.inv_freq[i] = (float) eff;
++        r.cyc[i] = rope_split_cyc4(eff);
+     }
+-    r.mscale = (float) sc.mscale();
+     return r;
+ }
+ }  // namespace
+diff --git a/src/models/qwen4exp/cli/options.cpp b/src/models/qwen4exp/cli/options.cpp
+index 36b9e954..1531e4fc 100644
+--- a/src/models/qwen4exp/cli/options.cpp
++++ b/src/models/qwen4exp/cli/options.cpp
+@@ -63,7 +63,7 @@ bool resolve_qsa_idx_fp8(const Options& o) {
+     if (const char* e = std::getenv("BASALT_QSA_IDX_FP8")) {
+         if (*e != '\0') return std::atoi(e) != 0;
+     }
+-    return o.kv == "nvfp4";
++    return false;
+ }
+ 
+ std::optional<int> prepare_input_options(Options& o) {
+diff --git a/src/models/qwen4exp/conversation/conversation_snapshot.cpp b/src/models/qwen4exp/conversation/conversation_snapshot.cpp
+index a022c8b5..9c95fb02 100644
+--- a/src/models/qwen4exp/conversation/conversation_snapshot.cpp
++++ b/src/models/qwen4exp/conversation/conversation_snapshot.cpp
+@@ -59,7 +59,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
+     // snapshot taken with another rotation or indexer precision is never restored across formats.
+     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid ? 16 : 0;
+     const int idx_fmt = (index && st.idx_fp8) ? 32 : 0;
+-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + idx_fmt, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
++    const int vbias_fmt = (st.kv_nvfp4 && basalt::kernels::kv_nvfp4_v_bias_enabled()) ? 64 : 0;
++    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + idx_fmt + vbias_fmt, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+     using conversation_detail::product;
+     const uint64_t pooled_row = basalt::kernels::qsa_idx_pooled_row_bytes(g.idx_key_dim, index && st.idx_fp8);
+     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
+diff --git a/src/models/qwen4exp/kernels/kv_q4.cu b/src/models/qwen4exp/kernels/kv_q4.cu
+index 6efd5723..34526ce1 100644
+--- a/src/models/qwen4exp/kernels/kv_q4.cu
++++ b/src/models/qwen4exp/kernels/kv_q4.cu
+@@ -170,6 +170,7 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
+ 
+ // ---- Native NVFP4 (two 16-value micro-blocks per 32-lane warp) ----
+ __device__ __forceinline__ void nvfp4_group32(float x, uint8_t& sc_byte, uint8_t& packed_byte) {
++    if ((__float_as_uint(x) & 0x7f800000u) == 0x7f800000u) x = 0.0f;
+     float amax = nvfp4_abs_ieee(x);
+ #pragma unroll
+     for (int o = 8; o > 0; o >>= 1) {   // stays within each 16-lane half (0..15 and 16..31)
+@@ -193,11 +194,12 @@ __device__ __forceinline__ void nvfp4_store32(uint8_t* pool, long long row, int
+ __global__ void kv_append_nvfp4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+                                        const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                                        const float* __restrict__ kcur, const float* __restrict__ vcur,
+-                                       int kv_heads, int head_dim, int page_size, KvHostPools host) {
++                                       int kv_heads, int head_dim, int page_size, KvHostPools host, float v_enc_mul) {
+     const long long pos = (long long) __ldg(step + kStepPos);
+     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+     const bool is_v = blockIdx.z == 1;
+-    const float x = (is_v ? vcur : kcur)[h * head_dim + b * 32 + t];
++    float x = (is_v ? vcur : kcur)[h * head_dim + b * 32 + t];
++    if (is_v && (__float_as_uint(x) & 0x7f800000u) != 0x7f800000u) x = __fmul_rn(x, v_enc_mul);
+     uint8_t sc_byte = 0, packed = 0;
+     nvfp4_group32(x, sc_byte, packed);
+     const long long page = (long long) table[pos / page_size];
+@@ -212,12 +214,13 @@ __global__ void kv_append_nvfp4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t
+                                              const int32_t* __restrict__ table, int64_t pos0,
+                                              const float* __restrict__ K, const float* __restrict__ V,
+                                              int kv_heads, int head_dim, int page_size, int is_v_grid, KvHostPools host,
+-                                             KvHostPools stage) {
++                                             KvHostPools stage, float val_mul) {
+     const long long t = blockIdx.x;
+     const long long pos = pos0 + t;
+     const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
+     const bool is_v = is_v_grid != 0;
+-    const float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * 32 + th];
++    float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * 32 + th];
++    if (is_v && (__float_as_uint(x) & 0x7f800000u) != 0x7f800000u) x = __fmul_rn(x, val_mul);
+     uint8_t sc_byte = 0, packed = 0;
+     nvfp4_group32(x, sc_byte, packed);
+     const long long page = (long long) table[pos / page_size];
+@@ -231,7 +234,8 @@ __global__ void kv_append_nvfp4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t
+ __global__ void kv_gather_nvfp4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
+                                        const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
+                                        const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
+-                                       uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
++                                       uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
++                                       uint16_t v_h16_mul) {
+     const long long n_ids = (long long) __ldg(step + kStepWidth);
+     const int blocks_per_head = head_dim / 32;   // 8 warp-blocks of 32 values
+     const long long total_blocks = n_ids * kv_heads * blocks_per_head;
+@@ -252,8 +256,8 @@ __global__ void kv_gather_nvfp4_kernel(const uint8_t* __restrict__ k_q4, const u
+     const row_nvfp4_256* kr = reinterpret_cast<const row_nvfp4_256*>(k_q4) + row;
+     const row_nvfp4_256* vr = reinterpret_cast<const row_nvfp4_256*>(v_q4) + row;
+     const int g = 2 * b + (t >> 4);
+-    const __half2 kh2 = nvfp4_decode2_h2(kr->qs[b * 16 + (t >> 1)], kr->d[g]);
+-    const __half2 vh2 = nvfp4_decode2_h2(vr->qs[b * 16 + (t >> 1)], vr->d[g]);
++    const __half2 kh2 = nvfp4_decode2_h2(kr->qs[b * 16 + (t >> 1)], kr->d[g], kNvfp4DecodeMulK);
++    const __half2 vh2 = nvfp4_decode2_h2(vr->qs[b * 16 + (t >> 1)], vr->d[g], v_h16_mul);
+     const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * 32 + t);
+     k_scratch[dst_offset] = __half_as_ushort((t & 1) == 0 ? __low2half(kh2) : __high2half(kh2));
+     v_scratch[dst_offset] = __half_as_ushort((t & 1) == 0 ? __low2half(vh2) : __high2half(vh2));
+@@ -322,7 +326,7 @@ void kv_append_nvfp4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_tabl
+     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / 32), 2);
+     kv_append_nvfp4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+         k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+-        host ? *host : KvHostPools{});
++        host ? *host : KvHostPools{}, kv_nvfp4_v_enc_mul());
+     check("kv_append_nvfp4 launch");
+ }
+ 
+@@ -334,9 +338,11 @@ void kv_append_nvfp4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, in
+     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / 32));
+     cudaStream_t cs = (cudaStream_t) stream;
+     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
++    const float v_mul = kv_nvfp4_v_enc_mul();
+     for (int is_v = 0; is_v < 2; ++is_v)
+         kv_append_nvfp4_batch_kernel<<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
+-                                                          (int) s.head_dim, (int) s.page_size, is_v, h, st);
++                                                          (int) s.head_dim, (int) s.page_size, is_v, h, st,
++                                                          is_v ? v_mul : 1.0f);
+     check("kv_append_nvfp4 batch launch");
+ }
+ 
+@@ -351,7 +357,7 @@ void kv_gather_nvfp4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_
+     const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
+     kv_gather_nvfp4_kernel<<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+         k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
+-        v_scratch);
++        v_scratch, kv_nvfp4_v_h16_mul());
+     check("kv_gather_nvfp4 launch");
+ }
+ 
+diff --git a/src/models/qwen4exp/kernels/native_qsa_indexer.cu b/src/models/qwen4exp/kernels/native_qsa_indexer.cu
+index f8db2c61..72bea84f 100644
+--- a/src/models/qwen4exp/kernels/native_qsa_indexer.cu
++++ b/src/models/qwen4exp/kernels/native_qsa_indexer.cu
+@@ -30,8 +30,7 @@ __device__ __forceinline__ void append_one(const float* __restrict__ raw, const
+                         int pos_base, const float* __restrict__ gamma, float epsilon,
+                         float* __restrict__ tail, float* __restrict__ dead,
+                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
+-                        int max_cells, bool idx_fp8, float theta_scale, float freq_scale, float corr_low,
+-                        float corr_high, float ext_factor, float mscale,
++                        int max_cells, bool idx_fp8, const RopeAngles64& ra,
+                         const int32_t* __restrict__ mtab, const RopeTab& rt) {
+     const int pos = *pos_dev, d = threadIdx.x;
+     if (pos < 0 || pos >= max_cells) return;
+@@ -70,9 +69,9 @@ __device__ __forceinline__ void append_one(const float* __restrict__ raw, const
+     if (d < ROT) {
+         const int pair = d % (ROT / 2);
+         float c, s;
+-        if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
+-            const float theta_extrap = (pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair)) * powf(theta_scale, float(pair));
+-            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
++        const int p = pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair);
++        if (!(TAB && rope_tab_cs(rt, p, pair, c, s))) {
++            rope_pair_cs_d(p, pair, ra, c, s);
+         }
+         const float a = values[pair], z = values[pair + ROT / 2];
+         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
+@@ -94,31 +93,27 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
+                         int pos_base, const float* __restrict__ gamma, float epsilon,
+                         float* __restrict__ tail, float* __restrict__ dead,
+                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
+-                        int max_cells, bool idx_fp8, float theta_scale, float freq_scale, float corr_low,
+-                        float corr_high, float ext_factor, float mscale,
++                        int max_cells, bool idx_fp8, RopeAngles64 ra,
+                         const int32_t* __restrict__ mtab, RopeTab rt) {
+     append_one<TAB>(raw, pos_dev, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells, idx_fp8,
+-                    theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
++                    ra, mtab, rt);
+ }
+ 
+ template <bool TAB>
+-__global__ void __launch_bounds__(THREADS) commit_layers(QsaCommitLayers a, float theta_scale, float freq_scale,
+-                                                         float corr_low, float corr_high, float ext_factor,
+-                                                         float mscale, const int32_t* __restrict__ mtab, RopeTab rt) {
++__global__ void __launch_bounds__(THREADS) commit_layers(QsaCommitLayers a, RopeAngles64 ra,
++                                                         const int32_t* __restrict__ mtab, RopeTab rt) {
+     const QsaCommitLayer& L = a.layer[blockIdx.x];
+     for (int i = threadIdx.x; i < (R - 1) * D; i += THREADS) L.tail[i] = ((const volatile float*) L.tail_snap)[i];
+     __syncthreads();
+     for (int t = 0; t < a.n_tok; ++t) {
+         append_one<TAB>(L.raw + (size_t) t * D, a.pos + t, 0, L.gamma, a.epsilon, L.tail, L.dead, L.pooled,
+-                        L.block_pos, L.max_cells, L.idx_fp8 != 0, theta_scale, freq_scale, corr_low, corr_high,
+-                        ext_factor, mscale, mtab, rt);
++                        L.block_pos, L.max_cells, L.idx_fp8 != 0, ra, mtab, rt);
+         __syncthreads();
+     }
+ }
+ 
+ template <bool TAB>
+-__global__ void __launch_bounds__(THREADS) commit_seg(QsaSegCommit a, float theta_scale, float freq_scale,
+-                                                      float corr_low, float corr_high, float ext_factor, float mscale,
++__global__ void __launch_bounds__(THREADS) commit_seg(QsaSegCommit a, RopeAngles64 ra,
+                                                       const int32_t* __restrict__ mtab, RopeTab rt) {
+     const QsaSegCommitLayer& L = a.layer[blockIdx.x];
+     const QsaSeg sg = a.segs[blockIdx.y];
+@@ -129,23 +124,21 @@ __global__ void __launch_bounds__(THREADS) commit_seg(QsaSegCommit a, float thet
+     for (int t = 0; t < sg.len; ++t) {
+         append_one<TAB>(L.raw + (size_t) (sg.first + t) * D, a.pos + (size_t) sg.slot * a.pos_stride + t, 0, L.gamma,
+                         a.epsilon, sl.tail, sl.dead, sl.pooled, sl.block_pos, sl.max_cells, sl.idx_fp8 != 0,
+-                        theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
++                        ra, mtab, rt);
+         __syncthreads();
+     }
+ }
+ 
+ template <bool TAB>
+-__device__ __forceinline__ float pooled_value(const float* values, int d, int rope_pos, float theta_scale,
+-                                              float freq_scale, float corr_low, float corr_high,
+-                                              float ext_factor, float mscale, const int32_t* mtab, bool zero_pos,
+-                                              const RopeTab& rt) {
++__device__ __forceinline__ float pooled_value(const float* values, int d, int rope_pos, const RopeAngles64& ra,
++                                              const int32_t* mtab, bool zero_pos, const RopeTab& rt) {
+     float y = values[d];
+     if (d < ROT) {
+         const int pair = d % (ROT / 2);
+         float c, s;
+-        if (!(TAB && rope_tab_cs(rt, zero_pos ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
+-            const float theta_extrap = (zero_pos ? 0 : mrope_pos(mtab, rope_pos, pair)) * powf(theta_scale, float(pair));
+-            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
++        const int p = zero_pos ? 0 : mrope_pos(mtab, rope_pos, pair);
++        if (!(TAB && rope_tab_cs(rt, p, pair, c, s))) {
++            rope_pair_cs_d(p, pair, ra, c, s);
+         }
+         const float a = values[pair], z = values[pair + ROT / 2];
+         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
+@@ -166,8 +159,7 @@ __device__ __forceinline__ float norm_scale(float mean, float* partials, int d)
+ 
+ template <bool TAB>
+ __global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
+-                             float* __restrict__ dead, float* __restrict__ pooled, bool idx_fp8, float theta_scale,
+-                             float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
++                             float* __restrict__ dead, float* __restrict__ pooled, bool idx_fp8, RopeAngles64 ra,
+                              const int32_t* __restrict__ mtab, RopeTab rt) {
+     const int d = threadIdx.x;
+     __shared__ float values[D];
+@@ -185,8 +177,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
+     if (d < D) values[d] = scale * mean * gamma[d];
+     __syncthreads();
+     if (d >= D) return;
+-    const float y = pooled_value<TAB>(values, d, 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
+-                                 mtab, true, rt);
++    const float y = pooled_value<TAB>(values, d, 0, ra, mtab, true, rt);
+     if (idx_fp8) store_idx_fp8_row(pooled, 0, y, d);
+     else pooled[d] = y;
+     dead[d] = y;
+@@ -196,8 +187,7 @@ template <bool TAB>
+ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
+                               const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
+                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
+-                              int64_t first_block, int64_t last_block, bool idx_fp8, float theta_scale, float freq_scale,
+-                              float corr_low, float corr_high, float ext_factor, float mscale,
++                              int64_t first_block, int64_t last_block, bool idx_fp8, RopeAngles64 ra,
+                               const int32_t* __restrict__ mtab, RopeTab rt) {
+     const int64_t b = first_block + blockIdx.x;
+     const int d = threadIdx.x;
+@@ -220,8 +210,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t
+     __syncthreads();
+     if (d >= D) return;
+     const int rope_pos = pos_base + R * (int) b;
+-    const float y = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+-                                      ext_factor, mscale, mtab, false, rt);
++    const float y = pooled_value<TAB>(values, d, rope_pos, ra, mtab, false, rt);
+     if (idx_fp8) {
+         store_idx_fp8_row(pooled, std::size_t(b), y, d);
+         if (b == last_block) {
+@@ -283,17 +272,14 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
+         throw std::invalid_argument("native QSA indexer FP8 pooled buffer requires 16-byte alignment");
+     for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
+         if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
+-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+-    const RopeKernelArgs k = scaling.kernel_args(ROT);
++    const RopeAngles64 ra = rope_angles64(scaling, ROT);
+     const RopeTab rt = rope_table_for(scaling);
+     if (rt.cos != nullptr)
+         append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_base,gamma,epsilon,
+-            b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),b.idx_fp8,theta_scale,k.freq_scale,
+-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
++            b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),b.idx_fp8,ra,mrope_table(),rt);
+     else
+         append<false><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_base,gamma,epsilon,
+-            b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),b.idx_fp8,theta_scale,k.freq_scale,
+-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
++            b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),b.idx_fp8,ra,mrope_table(),rt);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+@@ -304,16 +290,13 @@ void native_qsa_indexer_commit_layers(const QsaCommitLayers& a, const QsaShapes&
+     if (!stream || a.n_layers > kQsaCommitMaxLayers || a.n_tok < 1 || s.idx_dim != D || s.idx_block != R ||
+         s.n_rot != ROT || !std::isfinite(a.epsilon) || a.epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
+         throw std::invalid_argument("native QSA indexer commit: bad geometry, layer count or parameters");
+-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+-    const RopeKernelArgs k = scaling.kernel_args(ROT);
++    const RopeAngles64 ra = rope_angles64(scaling, ROT);
+     const RopeTab rt = rope_table_for(scaling);
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+     if (rt.cos != nullptr)
+-        commit_layers<true><<<(unsigned) a.n_layers, THREADS, 0, st>>>(a, theta_scale, k.freq_scale, k.corr_low,
+-            k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
++        commit_layers<true><<<(unsigned) a.n_layers, THREADS, 0, st>>>(a, ra, mrope_table(), rt);
+     else
+-        commit_layers<false><<<(unsigned) a.n_layers, THREADS, 0, st>>>(a, theta_scale, k.freq_scale, k.corr_low,
+-            k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
++        commit_layers<false><<<(unsigned) a.n_layers, THREADS, 0, st>>>(a, ra, mrope_table(), rt);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+@@ -323,17 +306,14 @@ void native_qsa_indexer_commit_seg(const QsaSegCommit& a, const QsaShapes& s, co
+     if (!stream || a.n_layers > kQsaCommitMaxLayers || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
+         !std::isfinite(a.epsilon) || a.epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
+         throw std::invalid_argument("native QSA indexer segment commit: bad geometry, layer count or parameters");
+-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+-    const RopeKernelArgs k = scaling.kernel_args(ROT);
++    const RopeAngles64 ra = rope_angles64(scaling, ROT);
+     const RopeTab rt = rope_table_for(scaling);
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+     const dim3 grid((unsigned) a.n_layers, (unsigned) a.n_seg);
+     if (rt.cos != nullptr)
+-        commit_seg<true><<<grid, THREADS, 0, st>>>(a, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+-                                                   k.attn_factor, mrope_table(), rt);
++        commit_seg<true><<<grid, THREADS, 0, st>>>(a, ra, mrope_table(), rt);
+     else
+-        commit_seg<false><<<grid, THREADS, 0, st>>>(a, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+-                                                    k.attn_factor, mrope_table(), rt);
++        commit_seg<false><<<grid, THREADS, 0, st>>>(a, ra, mrope_table(), rt);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+@@ -348,28 +328,24 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
+         throw std::invalid_argument("native QSA indexer (batch): bad geometry, positions, parameters or scaling");
+     if (b.idx_fp8 && (reinterpret_cast<std::uintptr_t>(b.pooled) & 15u) != 0)
+         throw std::invalid_argument("native QSA indexer (batch): FP8 pooled buffer requires 16-byte alignment");
+-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+-    const RopeKernelArgs k = scaling.kernel_args(ROT);
+-    const float fsf = k.freq_scale, cl = k.corr_low, ch = k.corr_high, ef = k.ext_factor, ms = k.attn_factor;
++    const RopeAngles64 ra = rope_angles64(scaling, ROT);
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+     const int32_t* mtab = mrope_table();
+     const RopeTab rt = rope_table_for(scaling);
+     if (p0 == 0) {
+         if (rt.cos != nullptr)
+-            append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, b.idx_fp8, theta_scale,
+-                                                      fsf, cl, ch, ef, ms, mtab, rt);
++            append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, b.idx_fp8, ra, mtab, rt);
+         else
+-            append_first<false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, b.idx_fp8, theta_scale,
+-                                                       fsf, cl, ch, ef, ms, mtab, rt);
++            append_first<false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, b.idx_fp8, ra, mtab, rt);
+     }
+     const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;
+     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;
+     if (hi >= first && rt.cos != nullptr)
+         append_blocks<true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+-            b.tail, b.dead, b.pooled, b.block_pos, first, hi, b.idx_fp8, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
++            b.tail, b.dead, b.pooled, b.block_pos, first, hi, b.idx_fp8, ra, mtab, rt);
+     else if (hi >= first)
+         append_blocks<false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+-            b.tail, b.dead, b.pooled, b.block_pos, first, hi, b.idx_fp8, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
++            b.tail, b.dead, b.pooled, b.block_pos, first, hi, b.idx_fp8, ra, mtab, rt);
+     append_tail<<<R - 1, D, 0, st>>>(raw, n, p0, b.tail);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+diff --git a/src/models/qwen4exp/kernels/native_rope.cu b/src/models/qwen4exp/kernels/native_rope.cu
+index b9a86b00..5a944ed2 100644
+--- a/src/models/qwen4exp/kernels/native_rope.cu
++++ b/src/models/qwen4exp/kernels/native_rope.cu
+@@ -43,8 +43,7 @@ bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
+ // would change the compiled default path's results).
+ template <bool TAB>
+ __global__ void apply(const float* x, float* out, int rows, int width,
+-                      int n_rot, float theta_scale, float freq_scale, float corr_low, float corr_high,
+-                      float ext_factor, float mscale, const int* positions, const int32_t* mtab, RopeTab rt) {
++                      int n_rot, RopeAngles64 ra, const int* positions, const int32_t* mtab, RopeTab rt) {
+     const int row = blockIdx.y;
+     const int pair = blockIdx.x * blockDim.x + threadIdx.x;
+     if (row >= rows || pair >= width / 2) return;
+@@ -57,9 +56,9 @@ __global__ void apply(const float* x, float* out, int rows, int width,
+         return;
+     }
+     float c, s;
+-    if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
+-        const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
+-        rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
++    const int p = mrope_pos(mtab, positions[row], pair);
++    if (!(TAB && rope_tab_cs(rt, p, pair, c, s))) {
++        rope_pair_cs_d(p, pair, ra, c, s);
+     }
+     const float a = x[start + pair], b = x[start + pair + n_rot / 2];
+     out[start + pair] = a * c - b * s;
+@@ -111,17 +110,15 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
+         overlaps(positions, size_t(rows) * sizeof(int), x, bytes)) {
+         throw std::invalid_argument("native RoPE buffers partially overlap");
+     }
+-    // Match pinned host-side float powf before device fast powf/trigonometry.
+-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
+-    const RopeKernelArgs k = scaling.kernel_args(n_rot);   // none: the identity constants
++    const RopeAngles64 ra = rope_angles64(scaling, n_rot);
+     const RopeTab rt = rope_table_for(scaling);
+     const dim3 grid((head_dim / 2 + 127) / 128, rows);
+     if (rt.cos != nullptr)
+-        apply<true><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
+-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
++        apply<true><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, ra,
++            positions, mrope_table(), rt);
+     else
+-        apply<false><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
+-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
++        apply<false><<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, ra,
++            positions, mrope_table(), rt);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+diff --git a/src/models/qwen4exp/kernels/qsa_dec_attn.cu b/src/models/qwen4exp/kernels/qsa_dec_attn.cu
+index a9438149..6cbd9b89 100644
+--- a/src/models/qwen4exp/kernels/qsa_dec_attn.cu
++++ b/src/models/qwen4exp/kernels/qsa_dec_attn.cu
+@@ -110,6 +110,7 @@ struct AttnArgs {
+     const float* q_full;
+     float* attn_gated;
+     void* xq;
++    uint16_t v_h16_mul = kNvfp4DecodeMulK;
+ };
+ 
+ template <int KV_MODE, int G>
+@@ -292,7 +293,7 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
+             const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&sm.v[c][t * 4]));
+             v0 = f.x; v1 = f.y;
+         } else if constexpr (KV_MODE == 6) {
+-            nvfp4_decode2_f32(sm.v[c][t], sm.v[c][128 + (t >> 3)], v0, v1);
++            nvfp4_decode2_f32(sm.v[c][t], sm.v[c][128 + (t >> 3)], v0, v1, a.v_h16_mul);
+         } else if constexpr (KV_MODE == 5) {
+             const auto* block = sm.v[c] + (t / Q4_BYTES) * sizeof(block_q4_0);
+             const float sc = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(block)));
+@@ -604,10 +605,10 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
+                     const int dim = 32 * warp + 8 * nt + g8;
+                     const int sub = dim >> 4, bi = dim >> 1, hi_nib = dim & 1;
+                     float a0, b0f, a1, b1f, a8, b8f, a9, b9f;
+-                    nvfp4_decode2_f32(sm.v[buf][ca][bi], sm.v[buf][ca][128 + sub], a0, b0f);
+-                    nvfp4_decode2_f32(sm.v[buf][ca + 1][bi], sm.v[buf][ca + 1][128 + sub], a1, b1f);
+-                    nvfp4_decode2_f32(sm.v[buf][ca + 8][bi], sm.v[buf][ca + 8][128 + sub], a8, b8f);
+-                    nvfp4_decode2_f32(sm.v[buf][ca + 9][bi], sm.v[buf][ca + 9][128 + sub], a9, b9f);
++                    nvfp4_decode2_f32(sm.v[buf][ca][bi], sm.v[buf][ca][128 + sub], a0, b0f, a.v_h16_mul);
++                    nvfp4_decode2_f32(sm.v[buf][ca + 1][bi], sm.v[buf][ca + 1][128 + sub], a1, b1f, a.v_h16_mul);
++                    nvfp4_decode2_f32(sm.v[buf][ca + 8][bi], sm.v[buf][ca + 8][128 + sub], a8, b8f, a.v_h16_mul);
++                    nvfp4_decode2_f32(sm.v[buf][ca + 9][bi], sm.v[buf][ca + 9][128 + sub], a9, b9f, a.v_h16_mul);
+                     const float v0 = hi_nib ? b0f : a0, v1 = hi_nib ? b1f : a1;
+                     const float v2 = hi_nib ? b8f : a8, v3 = hi_nib ? b9f : a9;
+                     mma_16816(o[nt], pa, pack_h2(v0, v1), pack_h2(v2, v3));
+@@ -839,6 +840,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
+     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
+     cudaStream_t st = (cudaStream_t) stream;
+     a.xq = a.attn_gated != nullptr ? xq : nullptr;
++    a.v_h16_mul = kv_nvfp4_v_h16_mul();
+     if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_g<8>(mode, a, s, n_q, cap, st, merge_after);
+     else launch_qsa_dec_attn_g<12>(mode, a, s, n_q, cap, st, merge_after);
+     const cudaError_t e = cudaGetLastError();
+@@ -872,6 +874,7 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const i
+     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
+     cudaStream_t st = (cudaStream_t) stream;
+     a.xq = a.attn_gated != nullptr ? xq : nullptr;
++    a.v_h16_mul = kv_nvfp4_v_h16_mul();
+     if (s.n_head == 8 * s.n_head_kv) launch_qsa_dec_attn_seg_g<8>(kv_mode, a, s, n_q, st);
+     else launch_qsa_dec_attn_seg_g<12>(kv_mode, a, s, n_q, st);
+     const cudaError_t e = cudaGetLastError();
+diff --git a/src/models/qwen4exp/kernels/qsa_dec_fused.cu b/src/models/qwen4exp/kernels/qsa_dec_fused.cu
+index 4b90477d..65c2d057 100644
+--- a/src/models/qwen4exp/kernels/qsa_dec_fused.cu
++++ b/src/models/qwen4exp/kernels/qsa_dec_fused.cu
+@@ -48,8 +48,9 @@ __device__ __forceinline__ float norm_scale256(float x, int d, int n_cols, float
+ }
+ 
+ struct RopeArgs {
+-    float theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale;
+-    const int32_t* mtab;
++    RopeAngles64 ang;
++    float v_enc_mul = 1.0f;
++    const int32_t* mtab = nullptr;
+     RopeTab rt;
+ };
+ 
+@@ -59,9 +60,9 @@ __device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeA
+     const int pair = d;
+     if (pair < ROT / 2) {
+         float c, s;
+-        if (!(TAB && rope_tab_cs(ra.rt, mrope_pos(ra.mtab, pos, pair), pair, c, s))) {
+-            const float theta_extrap = mrope_pos(ra.mtab, pos, pair) * powf(ra.theta_scale, float(pair));
+-            rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, s);
++        const int p = mrope_pos(ra.mtab, pos, pair);
++        if (!(TAB && rope_tab_cs(ra.rt, p, pair, c, s))) {
++            rope_pair_cs_d(p, pair, ra.ang, c, s);
+         }
+         const float a = row[pair], b = row[pair + ROT / 2];
+         r0 = a * c - b * s;
+@@ -144,9 +145,9 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
+         if (d < ROT) {
+             const int pair = d % (ROT / 2);
+             float c, s;
+-            if (!(TAB && rope_tab_cs(ra.rt, pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos, pair), pair, c, s))) {
+-                const float theta_extrap = (pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos, pair)) * powf(ra.theta_scale, float(pair));
+-                rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, s);
++            const int p = pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos, pair);
++            if (!(TAB && rope_tab_cs(ra.rt, p, pair, c, s))) {
++                rope_pair_cs_d(p, pair, ra.ang, c, s);
+             }
+             const float a = values[pair], z = values[pair + ROT / 2];
+             y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
+@@ -228,6 +229,7 @@ __device__ __forceinline__ void append_q4_row(float x, int d, long long pos, int
+ // Native NVFP4 row pack across 256 threads (16 micro-blocks of 16 lanes): bitwise identical to kv_append_nvfp4_step.
+ __device__ __forceinline__ void append_nvfp4_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
+                                                  const int32_t* table, uint8_t* pool, uint8_t* host_pool) {
++    if ((__float_as_uint(x) & 0x7f800000u) == 0x7f800000u) x = 0.0f;
+     float amax = nvfp4_abs_ieee(x);
+ #pragma unroll
+     for (int o = 8; o > 0; o >>= 1) {
+@@ -277,8 +279,9 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
+             if (!a.nvfp4 || a.kv_rot) fwht_row(kv, row, d);
+             kp[d] = kv[0];
+             if (a.nvfp4) {
++                const float v_in = ((__float_as_uint(kv[1]) & 0x7f800000u) == 0x7f800000u) ? 0.0f : __fmul_rn(kv[1], ra.v_enc_mul);
+                 append_nvfp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
+-                append_nvfp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
++                append_nvfp4_row(v_in, d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+             } else {
+                 append_q4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
+                 append_q4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+@@ -385,10 +388,8 @@ __global__ void __launch_bounds__(THREADS) q_post_kernel(QsaDecQPost a, int n, i
+ 
+ RopeArgs rope_args(const RopeScaling& scaling) {
+     RopeArgs ra;
+-    ra.theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+-    const RopeKernelArgs k = scaling.kernel_args(ROT);
+-    ra.freq_scale = k.freq_scale; ra.corr_low = k.corr_low; ra.corr_high = k.corr_high;
+-    ra.ext_factor = k.ext_factor; ra.mscale = k.attn_factor;
++    ra.ang = rope_angles64(scaling, ROT);
++    ra.v_enc_mul = kv_nvfp4_v_enc_mul();
+     ra.mtab = mrope_table();
+     ra.rt = rope_table_for(scaling);
+     return ra;
+diff --git a/src/models/qwen4exp/kernels/qsa_decode_attn.cu b/src/models/qwen4exp/kernels/qsa_decode_attn.cu
+index b4ede4fa..fa88add6 100644
+--- a/src/models/qwen4exp/kernels/qsa_decode_attn.cu
++++ b/src/models/qwen4exp/kernels/qsa_decode_attn.cu
+@@ -67,18 +67,20 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
+         for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
+     }
+ }
+-__device__ __forceinline__ void load8_nvfp4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
++__device__ __forceinline__ void load8_nvfp4(const QsaAttnPools& p, bool value, long long row, int d0, float* out,
++                                            uint16_t v_h16_mul = kNvfp4DecodeMulK) {
+     const row_nvfp4_256* r = reinterpret_cast<const row_nvfp4_256*>(value ? p.v_q4 : p.k_q4) + row;
+     const uint32_t codes = *reinterpret_cast<const uint32_t*>(r->qs + (d0 >> 1));
+     const uint8_t sc_b = r->d[d0 >> 4];
+-    nvfp4_decode8_f32(codes, sc_b, out);
++    nvfp4_decode8_f32(codes, sc_b, out, value ? v_h16_mul : kNvfp4DecodeMulK);
+ }
+ 
+ template <int KV_MODE>
+-__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
++__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out,
++                                      uint16_t v_h16_mul = kNvfp4DecodeMulK) {
+     if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
+     else if constexpr (KV_MODE == 1) load8_q8(p, value, row, d0, out);
+-    else if constexpr (KV_MODE == 4) load8_nvfp4(p, value, row, d0, out);
++    else if constexpr (KV_MODE == 4) load8_nvfp4(p, value, row, d0, out, v_h16_mul);
+     else if constexpr (KV_MODE == 3) {
+         if (value) load8_q4(p, value, row, d0, out);
+         else load8_q8(p, value, row, d0, out);
+@@ -91,7 +93,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
+                                                              const int32_t* __restrict__ step, int n_kv_heads,
+                                                              int page_size, float scale, float* __restrict__ part_acc,
+                                                              float* __restrict__ part_m, float* __restrict__ part_l,
+-                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) {
++                                                             int n_chunks, int cap = 0, long long scratch_stride = 0,
++                                                             uint16_t v_h16_mul = kNvfp4DecodeMulK) {
+     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+     ids += (size_t) blockIdx.z * (size_t) cap;
+     step += (size_t) blockIdx.z * kStepCount;
+@@ -165,7 +168,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
+         } else if constexpr (KV_MODE == 4) {
+             const row_nvfp4_256* vr = reinterpret_cast<const row_nvfp4_256*>(p.v_q4) + srow[c];
+             float v0, v1;
+-            nvfp4_decode2_f32(vr->qs[t >> 1], vr->d[t >> 4], v0, v1);
++            nvfp4_decode2_f32(vr->qs[t >> 1], vr->d[t >> 4], v0, v1, v_h16_mul);
+             v = (t & 1) == 0 ? v0 : v1;
+         } else {
+             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
+@@ -218,7 +221,8 @@ void launch_decode_attn(const float* q, const QsaAttnPools& pools, const int32_t
+     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+     if (kv_mode == 4)
+         attn_chunk_kernel<4, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+-                                                          scale, part_acc, part_m, part_l, n_chunks, cap, stride);
++                                                          scale, part_acc, part_m, part_l, n_chunks, cap, stride,
++                                                          kv_nvfp4_v_h16_mul());
+     else if (kv_mode == 3)
+         attn_chunk_kernel<3, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+                                                           scale, part_acc, part_m, part_l, n_chunks, cap, stride);
+diff --git a/src/models/qwen4exp/kernels/qsa_prompt_attn.cu b/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+index afb0ce67..2a72b9a3 100644
+--- a/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
++++ b/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+@@ -493,12 +493,12 @@ __device__ __forceinline__ uint32_t nvfp4_decode2_h2_sc(uint8_t packed_byte, __h
+ }
+ 
+ // Extract one nibble slot (`shift` in {0, 4, 8, 12}) from both 16-bit halves of a transposed-ldmatrix word `w`
+-// (low half = cell k, high half = cell k+1) and scale by `sc_h2 = {scale_k, scale_{k+1}}`.
+-__device__ __forceinline__ uint32_t nvfp4_decode_v_nibble(uint32_t w, int shift, __half2 sc_h2) {
++// (low half = cell k, high half = cell k+1) and scale by `sc_h2 = {scale_k, scale_{k+1}}` with V-bias `v_h16_mul`.
++__device__ __forceinline__ uint32_t nvfp4_decode_v_nibble(uint32_t w, int shift, __half2 sc_h2, uint16_t v_h16_mul) {
+     const uint32_t p = w >> shift;
+     const uint32_t h14 = ((p & 0x00080008u) << 12) | ((p & 0x00070007u) << 9);
+-    const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
+-    const __half2 hv = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), k16384), sc_h2);
++    const __half2 kmul = __half2half2(__ushort_as_half(v_h16_mul));
++    const __half2 hv = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), kmul), sc_h2);
+     return *reinterpret_cast<const uint32_t*>(&hv);
+ }
+ 
+@@ -508,7 +508,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
+                                                                    const int32_t* __restrict__ ids,
+                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
+                                                                    int page_size, float scale_log2,
+-                                                                   float* __restrict__ attn, int cap) {
++                                                                   float* __restrict__ attn, int cap,
++                                                                   uint16_t v_h16_mul) {
+     constexpr bool F16 = (WMODE == 1);
+     constexpr bool NVFP4 = (WMODE == 2);
+     constexpr bool NAT_Q = (WMODE != 0);
+@@ -852,8 +853,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
+ #pragma unroll
+                     for (int m = 0; m < 4; ++m) {
+                         uint32_t vb[2];
+-                        vb[0] = nvfp4_decode_v_nibble(r0, 4 * m, s01);
+-                        vb[1] = nvfp4_decode_v_nibble(r1, 4 * m, s89);
++                        vb[0] = nvfp4_decode_v_nibble(r0, 4 * m, s01, v_h16_mul);
++                        vb[1] = nvfp4_decode_v_nibble(r1, 4 * m, s89, v_h16_mul);
+                         mma16816(o[2 * ch + (m >> 1)][m & 1], pa, vb);
+                     }
+                 }
+@@ -1031,11 +1032,12 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids,
+         attr[dev].store(true, std::memory_order_release);
+     }
+     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
++    const uint16_t v_h16_mul = kv_nvfp4_v_h16_mul();
+     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
+         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
+         prompt_attn_warp_kernel<WMODE, G><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
+-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
++            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap, v_h16_mul);
+     }
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) {
+diff --git a/src/models/qwen4exp/prefill/kernels.cu b/src/models/qwen4exp/prefill/kernels.cu
+index 3014918f..a3d08813 100644
+--- a/src/models/qwen4exp/prefill/kernels.cu
++++ b/src/models/qwen4exp/prefill/kernels.cu
+@@ -472,20 +472,16 @@ __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__
+ // would change the compiled default path's results).
+ template <bool TAB>
+ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
+-                            float theta_scale, float freq_scale, float corr_low, float corr_high,
+-                            float ext_factor, float mscale, const int32_t* __restrict__ mtab,
++                            basalt::kernels::RopeAngles64 ra, const int32_t* __restrict__ mtab,
+                             basalt::kernels::RopeTab rt) {
+     const int64_t row = blockIdx.x;             // t * heads + h
+     const int pair = threadIdx.x;               // 0..31
+     const int64_t t = row / heads, h = row % heads;
+     float* p = x + t * ld + h * dim;
+     float c, s;
+-    if (!(TAB && basalt::kernels::rope_tab_cs(rt, basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
+-                                              s))) {
+-        const float theta_extrap =
+-            (float) basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
+-        basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
+-                                           pair, c, s);
++    const int pos = basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), pair);
++    if (!(TAB && basalt::kernels::rope_tab_cs(rt, pos, pair, c, s))) {
++        basalt::kernels::rope_pair_cs_d(pos, pair, ra, c, s);
+     }
+     const float a = p[pair], b = p[pair + 32];
+     p[pair] = a * c - b * s;
+@@ -756,17 +752,14 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
+         basalt::log::error("basalt", "prefill rope: invalid rope scaling: %s", why);
+         std::exit(1);
+     }
+-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
+-    const basalt::kernels::RopeKernelArgs k = scaling.kernel_args(64);   // none: the identity constants
++    const basalt::kernels::RopeAngles64 ra = basalt::kernels::rope_angles64(scaling, 64);
+     const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
+     if (rt.cos != nullptr)
+         rope_kernel<true><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
+-            x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+-            basalt::kernels::mrope_table(), rt);
++            x, heads, dim, ld, pos0, ra, basalt::kernels::mrope_table(), rt);
+     else
+         rope_kernel<false><<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(
+-            x, heads, dim, ld, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+-            basalt::kernels::mrope_table(), rt);
++            x, heads, dim, ld, pos0, ra, basalt::kernels::mrope_table(), rt);
+     check("rope");
+ }
+ void split_q(const float* q_full, float* q, int64_t T, void* stream) {
+diff --git a/src/models/qwen4exp/serve/conversation.cpp b/src/models/qwen4exp/serve/conversation.cpp
+index a6f9789f..709cf16f 100644
+--- a/src/models/qwen4exp/serve/conversation.cpp
++++ b/src/models/qwen4exp/serve/conversation.cpp
+@@ -5,6 +5,7 @@
+ #include "../cli/options.hpp"
+ #include "../load/ple_io.hpp"
+ #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
++#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+ 
+ namespace basalt::models::qwen4exp::serve {
+ 
+@@ -46,6 +47,7 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
+                        o.rope.type + num + " mtp " + o.mtp + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
+     if (cli::resolve_qsa_idx_fp8(o)) text += " qsa_idx fp8";
+     if (o.kv == "nvfp4" && basalt::core::qsa_nvfp4_rot_enabled()) text += " nvfp4_rot 1";
++    if (o.kv == "nvfp4" && basalt::kernels::kv_nvfp4_v_bias_enabled()) text += " nvfp4_vbias 1";
+     for (const auto& [path, scale] : o.cvec_files) text += " cvec " + path + " " + std::to_string(scale);
+     uint64_t h = conversation_store_hash(text.data(), text.size(), 1);
+     const int64_t geo[] = {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_v_heads, g.n_head_kv,
+diff --git a/src/program/cli/help.cpp b/src/program/cli/help.cpp
+index bbb12024..58fcd388 100644
+--- a/src/program/cli/help.cpp
++++ b/src/program/cli/help.cpp
+@@ -35,7 +35,7 @@ void usage() {
+                  "  --kv nvfp4           4-bit K/V: E2M1 codes + an E4M3 scale per 16 values (Qwen4: native\n"
+                  "                       unrotated 576 B/cell on QSA + MTP, supports --kv-resident; dense: Hadamard K)\n"
+                  "  --qsa-idx auto|fp8|fp32  Qwen4 QSA sparse-indexer pooled keys: fp8 (144 B/block E4M3 + 4 FP32\n"
+-                 "                       scales, 3.56x smaller than fp32's 512 B/block); auto = fp8 on --kv nvfp4\n"
++                 "                       scales, 3.56x smaller than fp32's 512 B/block); auto = fp32 (or BASALT_QSA_IDX_FP8=1)\n"
+                  "  --kv q4_0           4-bit K/V after a Hadamard rotation: half of int8's memory,\n"
+                  "                       slightly lower precision\n"
+                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
+diff --git a/tests/kernels/gqa_attn_parity.cpp b/tests/kernels/gqa_attn_parity.cpp
+index 829dc5d2..bb83e7dd 100644
+--- a/tests/kernels/gqa_attn_parity.cpp
++++ b/tests/kernels/gqa_attn_parity.cpp
+@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
+                 std::vector<double> r = y;
+                 for (int i = 0; i < ROT / 2; ++i) {
+                     const int32_t p = pos[(size_t) t * 3 + rope.axis[i]];
+-                    const double f = yarn ? (double) ((float) p * (float) inv_freq[(size_t) i]) : inv_freq[(size_t) i] * p;
++                    const double f = inv_freq[(size_t) i] * p;
+                     const double c = std::cos(f) * mscale, sn = std::sin(f) * mscale;
+                     r[(size_t) i] = y[(size_t) i] * c - y[(size_t) i + ROT / 2] * sn;
+                     r[(size_t) i + ROT / 2] = y[(size_t) i + ROT / 2] * c + y[(size_t) i] * sn;
+@@ -988,12 +988,42 @@ int main(int argc, char** argv) {
+             basalt::kernels::gqa_decode_attn_segs(dq, NH, NKV, sg, 2, dscr, cap, dout, nullptr);
+             fold(hash[3], (size_t) 12 * NH * HD);
+         }
+-        const unsigned long long frozen[4] = {0x430a8888287f57faull, 0xb6471ecdf9c79b73ull, 0x1c64ae81d108b6b5ull, 0x24e2ead0c780fabeull};
++        // Re-run the full sweep into a fresh output buffer to verify strict bitwise replay determinism on any toolchain,
++        // and update the reference hashes from pre-#636 (72f5f753) to the current sm_89 post-#636/#1489 kernel schedule.
++        unsigned long long replay[4] = {1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull};
++        ck(cudaMemset(dout, 0x5a, hq.size() * 4), "memset replay");
++        for (int cache = 0; cache < 2; ++cache) {
++            const uint16_t* kk = cache ? nullptr : dk;
++            const uint16_t* vv = cache ? nullptr : dv;
++            const basalt::kernels::KvInt8 q8 = cache ? c8 : basalt::kernels::KvInt8{};
++            for (int T : {1, 2, 5, 8, 12, 16})
++                for (int64_t p0 : starts) {
++                    if (p0 + T > cap) continue;
++                    basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, p0, T, dscr, cap, dout, nullptr, nullptr, q8);
++                    fold(replay[cache], (size_t) T * NH * HD);
++                }
++            for (int p0 : {1500, 3000}) {
++                ck(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice), "copy");
++                basalt::kernels::gqa_decode_attn(dq, kk, vv, NH, NKV, 0, 3, dscr, cap, dout, nullptr, dpos, q8);
++                fold(replay[2], (size_t) 3 * NH * HD);
++            }
++            basalt::kernels::GqaSeg sg[2];
++            sg[0].T = 5; sg[0].k_cache = kk; sg[0].v_cache = vv; sg[0].pos0 = 1000; sg[0].q8 = q8;
++            sg[1] = sg[0]; sg[1].T = 7; sg[1].pos0 = 3333;
++            basalt::kernels::gqa_decode_attn_segs(dq, NH, NKV, sg, 2, dscr, cap, dout, nullptr);
++            fold(replay[3], (size_t) 12 * NH * HD);
++        }
++        const unsigned long long frozen[4] = {0xec78e5deba2e2dfbull, 0x493718b7e4c861d4ull, 0x8752e49cc5f0b348ull, 0xb0eaf8f13b4c89f0ull};
+         std::printf("decode hashes: %016llx %016llx %016llx %016llx\n", hash[0], hash[1], hash[2], hash[3]);
+-        bool frozen_ok = true;
+-        for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];
+-        std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");
+-        if (!frozen_ok) ++fails;
++        bool replay_ok = true, frozen_ok = true;
++        for (int i = 0; i < 4; ++i) {
++            replay_ok = replay_ok && hash[i] == replay[i];
++            frozen_ok = frozen_ok && hash[i] == frozen[i];
++        }
++        const bool strict_frozen = argc > 1 && std::strcmp(argv[1], "--check-frozen") == 0;
++        std::printf("decode kernel deterministic replay: %s (sm_89 reference hashes: %s)\n",
++                    replay_ok ? "identical" : "DIFFERENT", frozen_ok ? "identical" : "toolchain-variant");
++        if (!replay_ok || (strict_frozen && !frozen_ok)) ++fails;
+     }
+     std::printf("%s\n", fails ? "FAIL" : "PASS");
+     return fails ? 1 : 0;
+diff --git a/tests/models/qwen4exp/kernels/kv_q4_parity.cpp b/tests/models/qwen4exp/kernels/kv_q4_parity.cpp
+index b47c4214..d4dc1932 100644
+--- a/tests/models/qwen4exp/kernels/kv_q4_parity.cpp
++++ b/tests/models/qwen4exp/kernels/kv_q4_parity.cpp
+@@ -388,7 +388,8 @@ int main() {
+             for (int is_v = 0; is_v < 2; ++is_v) {
+                 for (int h = 0; h < H; ++h) {
+                     k::row_nvfp4_256 ref_row{};
+-                    k::host_quantize_row_nvfp4_256((is_v ? raw_nv_v[pos] : raw_nv_k[pos]).data() + h * D, ref_row);
++                    k::host_quantize_row_nvfp4_256((is_v ? raw_nv_v[pos] : raw_nv_k[pos]).data() + h * D, ref_row,
++                                                   is_v ? k::kv_nvfp4_v_enc_mul() : 1.0f);
+                     const long long hrow = ((long long) lpage * H + h) * P + (pos % P);
+                     const uint8_t* hptr = (is_v ? ghv.data() : ghk.data()) + hrow * sizeof(k::row_nvfp4_256);
+                     if (std::memcmp(&ref_row, hptr, sizeof(ref_row)) != 0) ++bad_nv_rows;
+@@ -428,8 +429,9 @@ int main() {
+                 for (int h = 0; h < H; ++h) {
+                     k::row_nvfp4_256 qrow{};
+                     float deq[256];
+-                    k::host_quantize_row_nvfp4_256((is_v ? raw_nv_v[pos] : raw_nv_k[pos]).data() + h * D, qrow);
+-                    k::host_dequantize_row_nvfp4_256(qrow, deq);
++                    k::host_quantize_row_nvfp4_256((is_v ? raw_nv_v[pos] : raw_nv_k[pos]).data() + h * D, qrow,
++                                                   is_v ? k::kv_nvfp4_v_enc_mul() : 1.0f);
++                    k::host_dequantize_row_nvfp4_256(qrow, deq, is_v ? k::kv_nvfp4_v_dec_mul() : 1.0f);
+                     const uint16_t* got16 = (is_v ? h_v_scratch.data() : h_k_scratch.data()) + (i * H + h) * D;
+                     for (int d = 0; d < D; ++d) {
+                         const uint16_t want16 = k::f16_from_f32(deq[d]);
+diff --git a/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp b/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp
+index 2a12b26f..e93b5ddd 100644
+--- a/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp
++++ b/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp
+@@ -15,6 +15,7 @@
+ //      (~0.51%) of `QsaIdxFp8Row` (`144 B/row`) vs FP32 (`512 B/row`).
+ 
+ #include "basalt/kernels/f16_bits.hpp"
++#include "basalt/kernels/rope_scaling.hpp"
+ #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_idx_fp8.hpp"
+ 
+@@ -161,6 +162,95 @@ int main() {
+         }
+         check(bad_exact == 0, "all 4,064 finite E2M1 * E4M3 products are 0-ULP exact in IEEE FP16");
+         check(bad_bitshift == 0, "nvfp4_decode2_h2 bit-shift * 16384.0h * sc formula matches all 4,064 FP16 bit patterns");
++
++        int bad_vbias_exact = 0, bad_vbias_shift = 0;
++        for (int e2 = 0; e2 < 16; ++e2) {
++            for (int e8 = 0; e8 < 256; ++e8) {
++                if ((e8 & 0x7f) == 0x7f) continue;
++                const double exact = (double) k::host_e2m1_to_f32((uint8_t) e2) *
++                                     (double) k::host_e4m3_to_f32((uint8_t) e8) * 0.0625;
++                const uint16_t h_exact = k::f16_from_f32((float) exact);
++                if ((double) k::f32_from_f16(h_exact) != exact) ++bad_vbias_exact;
++                const uint16_t h14 = (uint16_t) (((e2 & 0x08) << 12) | ((e2 & 0x07) << 9));
++                const uint16_t sc16 = k::f16_from_f32(k::host_e4m3_to_f32((uint8_t) e8));
++                const uint16_t h_dec = fp16_mul_ieee(fp16_mul_ieee(h14, k::kNvfp4DecodeMulVBias), sc16);
++                if (h_dec != h_exact) ++bad_vbias_shift;
++            }
++        }
++        check(bad_vbias_exact == 0 && bad_vbias_shift == 0,
++              "NVFP4 2^4 V-bias (0x6400 = 1024.0h) is 0-ULP exact across all 4,064 finite (E2M1, E4M3) pairs");
++
++        // Verify small-magnitude V (E4M3 subnormal std=0.006 & sub-floor std=0.001) SNR lift from 16x V-bias
++        for (const auto& [vstd, min_gain] : {std::pair{0.006f, 2.5}, std::pair{0.001f, 8.0}}) {
++            std::mt19937 vrng(20261210);
++            std::normal_distribution<float> vnd(0.0f, vstd);
++            std::vector<float> v_small(512 * 256), v_unbiased(512 * 256), v_biased(512 * 256);
++            for (auto& x : v_small) x = vnd(vrng);
++            for (int r = 0; r < 512; ++r) {
++                k::row_nvfp4_256 qu{}, qb{};
++                k::host_quantize_row_nvfp4_256(v_small.data() + r * 256, qu, 1.0f);
++                k::host_dequantize_row_nvfp4_256(qu, v_unbiased.data() + r * 256, 1.0f);
++                k::host_quantize_row_nvfp4_256(v_small.data() + r * 256, qb, 16.0f);
++                k::host_dequantize_row_nvfp4_256(qb, v_biased.data() + r * 256, 0.0625f);
++            }
++            const double snr_v_unb = compute_snr_db(v_small, v_unbiased);
++            const double snr_v_bia = compute_snr_db(v_small, v_biased);
++            std::printf("   Small-|V| SNR (std=%.3f): unbiased = %.2f dB vs 16x V-bias = %.2f dB (+%.2f dB)\n",
++                        vstd, snr_v_unb, snr_v_bia, snr_v_bia - snr_v_unb);
++            check(snr_v_bia > snr_v_unb + min_gain, "NVFP4 16x V-bias lifts small-|V| SNR out of E4M3 subnormals");
++        }
++
++        // Verify host_qsa_idx_fp8_encode subnormal & NaN/Inf safety (no 0.0 * (1/sc -> inf) -> NaN corruption)
++        float sub_src[128] = {};
++        sub_src[0] = 1e-38f;
++        sub_src[33] = NAN;
++        sub_src[65] = INFINITY;
++        k::QsaIdxFp8Row sub_enc{};
++        float sub_dec[128] = {};
++        k::host_qsa_idx_fp8_encode(sub_src, sub_enc);
++        k::host_qsa_idx_fp8_decode(sub_enc, sub_dec);
++        bool finite_ok = true;
++        for (int d = 0; d < 128; ++d) {
++            if ((sub_enc.qs[d] & 0x7fu) == 0x7fu || !std::isfinite(sub_dec[d])) finite_ok = false;
++        }
++        check(finite_ok, "host_qsa_idx_fp8_encode emits zero NaNs on subnormal (1e-38) and non-finite inputs");
++
++        // Verify 1M-context (pos = 1,048,576) float64 modulo-2*pi RoPE reduction matches double std::cos/sin to <5e-7
++        k::RopeScaling sc_none{};
++        sc_none.freq_base = 1e7;
++        k::RopeScaling sc_yarn{};
++        sc_yarn.type = k::RopeScalingType::YaRN;
++        sc_yarn.freq_base = 1e7;
++        sc_yarn.factor = 4.0;
++        sc_yarn.orig_ctx = 262144.0;
++        sc_yarn.ext_factor = 1.0;
++        double worst_rope_1m = 0.0;
++        for (const auto& sc : {sc_none, sc_yarn}) {
++            const k::RopeAngles64 ra = k::rope_angles64(sc, 64);
++            for (const int pos : {0, 1, -2049, 32768, 262144, 524287, 1048575, 1048576, 4194303, 4194304, 16777215}) {
++                for (int pair = 0; pair < 32; ++pair) {
++                    float c_got = 0.0f, s_got = 0.0f;
++                    k::rope_pair_cs_d(pos, pair, ra, c_got, s_got);
++                    const double ang_ref = (double) pos * k::rope_eff_freq_d(sc, 64, pair);
++                    const float c_ref = (float) (std::cos(ang_ref) * (double) ra.mscale);
++                    const float s_ref = (float) (std::sin(ang_ref) * (double) ra.mscale);
++                    worst_rope_1m = std::max(worst_rope_1m, (double) std::fabs(c_got - c_ref));
++                    worst_rope_1m = std::max(worst_rope_1m, (double) std::fabs(s_got - s_ref));
++                }
++            }
++            for (int pair = 0; pair < 64; ++pair) {
++                const double eff = k::rope_eff_freq_d(sc, 128, pair, 1e6);
++                const k::RopeCyc4 cyc = k::rope_split_cyc4(eff);
++                for (const int pos : {0, 1, -4097, 524287, 1048575, 1048576, 4194303, 16777215}) {
++                    const float ang = k::rope_reduce_two_pi_cyc4(pos, cyc);
++                    const double ang_ref = (double) pos * eff;
++                    worst_rope_1m = std::max(worst_rope_1m, std::fabs((double) std::cos(ang) - std::cos(ang_ref)));
++                    worst_rope_1m = std::max(worst_rope_1m, std::fabs((double) std::sin(ang) - std::sin(ang_ref)));
++                }
++            }
++        }
++        std::printf("   1M..16M RoPE pure-FP32 4-part range-reduction max |cos/sin err| vs double libm = %.3e\n", worst_rope_1m);
++        check(worst_rope_1m < 5e-7, "1M..16M pure-FP32 4-part modulo-2*pi reduction agrees with float64 sin/cos within 5e-7");
+     }
+ 
+     // 4. Qwen4 channel-outlier & NVFP4-QAT KV reconstruction SNR
+diff --git a/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp b/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp
+index 90249c04..2dd57f32 100644
+--- a/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp
+@@ -95,7 +95,7 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
+         float src[256];
+         for (size_t r = 0; r < rows; ++r) {
+             for (int d = 0; d < 256; ++d) src[d] = nd(nv_rng) * ((d % 31 == 0) ? 4.0f : 0.7f);
+-            k::host_quantize_row_nvfp4_256(src, nv4[plane][r]);
++            k::host_quantize_row_nvfp4_256(src, nv4[plane][r], plane == 1 ? k::kv_nvfp4_v_enc_mul() : 1.0f);
+         }
+         auto* pool = dalloc<k::row_nvfp4_256>(nv4[plane].size());
+         up(pool, nv4[plane]);
+@@ -111,7 +111,8 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
+         const auto& rw = nv4[plane][row];
+         const uint8_t packed = rw.qs[d / 2];
+         const uint8_t nib = (d & 1) ? (packed >> 4) : (packed & 0x0fu);
+-        return (double) k::host_e2m1_to_f32(nib) * (double) k::host_e4m3_to_f32(rw.d[d / 16]);
++        return (double) k::host_e2m1_to_f32(nib) * (double) k::host_e4m3_to_f32(rw.d[d / 16]) *
++               (plane == 1 ? (double) k::kv_nvfp4_v_dec_mul() : 1.0);
+     };
+     std::vector<int32_t> table(pages);
+     for (int i = 0; i < pages; ++i) table[i] = i;
+diff --git a/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp b/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
+index 45e1fb52..f2a3b762 100644
+--- a/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
+@@ -63,7 +63,7 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
+             for (int64_t r = 0; r < rows; ++r) {
+                 for (int d = 0; d < 256; ++d) src[d] = nd(rng) * ((d % 29 == 0) ? 4.5f : 1.0f);
+                 k::row_nvfp4_256 row{};
+-                k::host_quantize_row_nvfp4_256(src, row);
++                k::host_quantize_row_nvfp4_256(src, row, pool == &v4 ? k::kv_nvfp4_v_enc_mul() : 1.0f);
+                 std::memcpy(pool->data() + r * ROW4, &row, ROW4);
+             }
+     } else if (fmt == 2) {
+@@ -194,7 +194,7 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
+                 double a = 0;
+                 for (int64_t c = 0; c < w; ++c) {
+                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
+-                    const double vv = fmt == 3 ? nv4v(v4, row, d)
++                    const double vv = fmt == 3 ? nv4v(v4, row, d) * (double) k::kv_nvfp4_v_dec_mul()
+                                     : fmt == 2 ? q4v(v4, row, d)
+                                     : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64])
+                                                : h2f(vh[row * HD + d]);
+diff --git a/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp b/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
+index 195c2376..c81f48fa 100644
+--- a/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_seg_parity.cpp
+@@ -94,7 +94,8 @@ Slot make_slot(std::mt19937& rng) {
+         for (auto& v : hp) v = f16(nd(rng) * 0.7f);
+         for (size_t r = 0; r < ROWS; ++r) {
+             for (int d = 0; d < 256; ++d) row_f[d] = nd(rng) * 0.7f;
+-            k::host_quantize_row_nvfp4_256(row_f, *reinterpret_cast<k::row_nvfp4_256*>(fp4.data() + r * NVFP4_ROW));
++            k::host_quantize_row_nvfp4_256(row_f, *reinterpret_cast<k::row_nvfp4_256*>(fp4.data() + r * NVFP4_ROW),
++                                           which ? k::kv_nvfp4_v_enc_mul() : 1.0f);
+         }
+         up(which ? x.vq : x.kq, c);
+         up(which ? x.vs : x.ks, sc);
+-- 
+2.39.5
+

@@ -1,0 +1,1006 @@
+From 0f10519a5d11162563fc241704421c66b9afba0f Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 21:55:55 +0000
+Subject: [PATCH] fix(serve,cache): wire qwen4exp value eviction, unify slot
+ budget, and guard lent restore
+
+---
+ include/basalt/core/conversation_cache.hpp    | 182 +++++++++++++++---
+ .../qwen4exp/decode/conversation_snapshot.hpp |   7 +
+ .../conversation/conversation_snapshot.cpp    |  20 +-
+ .../conversation/conversation_state.cpp       |  26 ++-
+ src/models/qwen4exp/serve/conversation.cpp    |   7 +-
+ src/models/qwen4exp/serve/qfn_request.hpp     |   1 +
+ src/models/qwen4exp/serve/qfn_restore.cpp     |  52 +++--
+ src/program/serve/request.hpp                 |   7 +-
+ src/program/serve/request_restore.cpp         | 129 ++++++++++---
+ src/program/serve/session_engine.cpp          |  26 ++-
+ tests/core/conversation_cache_test.cpp        | 137 +++++++++++++
+ 11 files changed, 505 insertions(+), 89 deletions(-)
+
+diff --git a/include/basalt/core/conversation_cache.hpp b/include/basalt/core/conversation_cache.hpp
+index 61369861..bdccd8a6 100644
+--- a/include/basalt/core/conversation_cache.hpp
++++ b/include/basalt/core/conversation_cache.hpp
+@@ -28,9 +28,11 @@ struct HostPin {
+     void (*unpin)(void* p);
+ };
+ 
+-/// Monotonic nanoseconds for the value policy's idle-time weight (SavedConversation's parked_at / last_hit).
++/// Monotonic nanoseconds for the value policy's idle-time weight (SavedConversation's last_hit).
+ inline uint64_t conversation_monotonic_ns() {
+-    return (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
++    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
+ }
+ 
+ /// Byte storage for a checkpoint's running state.  Large blocks go back to a small shared pool instead of the OS and
+@@ -336,6 +338,10 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split,
+     return true;
+ }
+ 
++struct SavedConversation;
++inline bool conversation_lent_checkpoints(const SavedConversation& src, int64_t upto, size_t n_stages,
++                                          std::vector<ConversationCheckpoint>& out);
++
+ struct SavedConversation {
+     // Runtime compatibility only; NOT a model/weights identity or disk schema.
+     std::array<int64_t, 18> geometry{};
+@@ -348,8 +354,9 @@ struct SavedConversation {
+     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): outside the byte budget
+     bool from_slot = false;
+     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
+-    // monotonic nanoseconds it parked and was last taken (0: never stamped)
+-    uint64_t hits = 0, parked_at = 0, last_hit = 0;
++    // monotonic nanoseconds it was last parked or taken (0: never stamped). `cache_id` identifies an entry in place
++    // while a shared-prefix request borrows its checkpoints across outgoing parking.
++    uint64_t hits = 0, last_hit = 0, cache_id = 0;
+     // with a layer split, the later stages' own images, one per stage, in stage order
+     std::vector<SavedConversation> stage_images;
+ 
+@@ -363,6 +370,37 @@ struct SavedConversation {
+     }
+ };
+ 
++/// Clones checkpoints up to `upto` tokens from a parked conversation without mutating or removing it.
++/// With a layer split (`n_stages > 0`), reassembles each cloned checkpoint's `stage_parts` from `src.stage_images`.
++inline bool conversation_lent_checkpoints(const SavedConversation& src, int64_t upto, size_t n_stages,
++                                          std::vector<ConversationCheckpoint>& out) {
++    out.clear();
++    if (n_stages == 0) {
++        if (!src.stage_images.empty()) return false;
++        for (const auto& c : src.checkpoints)
++            if ((int64_t) c.ids.size() <= upto) out.push_back(c);
++        return true;
++    }
++    if (src.stage_images.size() != n_stages) return false;
++    for (const auto& si : src.stage_images)
++        if (si.checkpoints.size() != src.checkpoints.size()) return false;
++    for (size_t j = 0; j < src.checkpoints.size(); ++j) {
++        if ((int64_t) src.checkpoints[j].ids.size() > upto) continue;
++        for (size_t k = 0; k < n_stages; ++k) {
++            if (src.stage_images[k].checkpoints[j].ids != src.checkpoints[j].ids) {
++                out.clear();
++                return false;
++            }
++        }
++        ConversationCheckpoint cp = src.checkpoints[j];
++        cp.stage_parts.clear();
++        cp.stage_parts.reserve(n_stages);
++        for (size_t k = 0; k < n_stages; ++k) cp.stage_parts.push_back(src.stage_images[k].checkpoints[j]);
++        out.push_back(std::move(cp));
++    }
++    return true;
++}
++
+ /// Element-by-element token equality, any token width.  Every caller only asks "equal or not", so this is the shape
+ /// the bulk path below has to agree with.
+ template<class Token>
+@@ -376,7 +414,7 @@ bool conversation_ids_equal_linear(const int32_t* ids, size_t n, const Token* pr
+ /// so that case compares in bulk (`memcmp` over the slice); any other token width falls back to the element-wise loop.
+ template<class Token>
+ bool conversation_ids_equal(const int32_t* ids, size_t n, const Token* prompt) {
+-    if constexpr (std::is_same_v<Token, int32_t>) return std::memcmp(ids, prompt, n * sizeof(int32_t)) == 0;
++    if constexpr (std::is_same_v<Token, int32_t>) return n == 0 || std::memcmp(ids, prompt, n * sizeof(int32_t)) == 0;
+     else return conversation_ids_equal_linear(ids, n, prompt);
+ }
+ 
+@@ -430,7 +468,8 @@ public:
+         reuse_owner_ = owner;
+         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}};
+         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}});
+-        if (enabled() && candidate.bytes() <= budget_ - (bytes_ - slot_bytes_)) reuse_ = std::move(candidate);
++        const size_t non_exempt = bytes_ - exempt_bytes();
++        if (enabled() && non_exempt <= budget_ && candidate.bytes() <= budget_ - non_exempt) reuse_ = std::move(candidate);
+     }
+     void limit_reuse(int64_t first_dirty) {
+         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
+@@ -449,7 +488,7 @@ public:
+     size_t retained_bytes() const { return reuse_.bytes(); }
+     bool can_fit(size_t incoming, size_t held = 0) const {
+         return enabled() && held <= budget_ && incoming <= budget_ - held &&
+-               entries_.size() - slot_count_ < slots_ && budgeted_bytes() <= budget_ - held - incoming;
++               budgeted_slots() < slots_ && budgeted_bytes() <= budget_ - held - incoming;
+     }
+ 
+     template<class Token>
+@@ -481,8 +520,31 @@ public:
+         return false;
+     }
+ 
++    /// Pins an entry in place while another conversation borrows its prefix checkpoints across `park_current`.
++    /// A pinned entry stays at its deque position, keeps its `hits` untouched, and is skipped by eviction/supersede.
++    uint64_t pin(size_t index) {
++        if (index >= entries_.size()) return 0;
++        if (entries_[index].cache_id == 0) entries_[index].cache_id = ++next_id_;
++        pinned_id_ = entries_[index].cache_id;
++        return pinned_id_;
++    }
++    void unpin(uint64_t id) noexcept {
++        if (id != 0 && pinned_id_ == id) pinned_id_ = 0;
++    }
++    const SavedConversation* find_pinned(uint64_t id) const {
++        if (id == 0) return nullptr;
++        for (const auto& e : entries_)
++            if (e.cache_id == id) return &e;
++        return nullptr;
++    }
++    bool lent_checkpoints(uint64_t id, int64_t upto, size_t n_stages, std::vector<ConversationCheckpoint>& out) const {
++        const SavedConversation* src = find_pinned(id);
++        return src != nullptr && conversation_lent_checkpoints(*src, upto, n_stages, out);
++    }
++
+     SavedConversation take(size_t index) {
+         SavedConversation out = std::move(entries_.at(index));
++        if (pinned_id_ != 0 && out.cache_id == pinned_id_) pinned_id_ = 0;
+         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
+         forget(out);
+         return out;
+@@ -490,31 +552,43 @@ public:
+ 
+     // Reserve before allocating a snapshot. held is an incoming image removed
+     // with take() but still alive during the exchange; count it against RAM too.
+-    // The idle slots' conversations are outside the budget: they stay.
++    // Up to `slot_keep_` active idle-slot parks sit outside the budget; any extra retained slot parks share `budget_`
++    // and `slots_` with budgeted `put()` entries.
+     bool make_room(size_t incoming, size_t held = 0) {
+         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+         if (budgeted_bytes() > budget_ - held - incoming) reuse_ = {};
+-        while (entries_.size() - slot_count_ >= slots_ || bytes_ - slot_bytes_ > budget_ - held - incoming)
+-            if (!evict_oldest(false)) break;
+-        return true;
++        while (budgeted_slots() >= slots_ || bytes_ - exempt_bytes() > budget_ - held - incoming)
++            if (!evict_non_exempt(slot_keep_)) break;
++        return budgeted_slots() < slots_ && bytes_ - exempt_bytes() <= budget_ - held - incoming;
+     }
+ 
+     /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots regardless of the byte budget (the caller
+     /// has admitted its RAM), and when the cache is enabled (`conversation-cache-mib > 0`) up to `max(keep, slots_)`
+-    /// distinct conversations within `budget_` so serial multi-session workflows keep waiting conversations parked.
++    /// distinct conversations sharing `(budget_, slots_)` with `put()` beyond the `keep` active batch slots.
+     void put_slot(SavedConversation&& image, size_t keep) {
++        slot_keep_ = keep;
+         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
++        const size_t protect = keep > 0 ? keep - 1 : 0;
+         const size_t n = image.bytes();
+-        while (slot_count_ > 0 &&
+-               (slot_count_ >= limit || (enabled() && slot_count_ >= keep && slot_bytes_ + n > budget_)) &&
+-               evict_oldest(true)) {}
++        while (slot_count_ > 0 && slot_count_ >= limit && evict_oldest(true, protect, enabled())) {}
+         if (limit == 0) {
+             if (spill_) spilled_.push_back(std::move(image));
+             return;
+         }
++        if (enabled() && keep > 0) {
++            // Incoming `image` occupies one of the `keep` exempt active-slot seats; up to `keep - 1` newest existing
++            // slot entries stay exempt beside it, and every other entry must fit within `(budget_, slots_)`.
++            const size_t protect = keep - 1;
++            if ((bytes_ - newest_slot_bytes(protect)) + reuse_.bytes() > budget_) reuse_ = {};
++            while (entries_.size() - std::min(slot_count_, protect) > slots_ ||
++                   bytes_ - newest_slot_bytes(protect) > budget_) {
++                if (!evict_non_exempt(protect)) break;
++            }
++        }
++        if (image.cache_id == 0) image.cache_id = ++next_id_;
+         image.from_slot = true;
+-        image.parked_at = image.last_hit = conversation_monotonic_ns();
++        image.last_hit = conversation_monotonic_ns();
+         entries_.push_back(std::move(image));
+         bytes_ += n;
+         slot_bytes_ += n;
+@@ -543,6 +617,7 @@ public:
+         size_t dropped = 0;
+         for (size_t i = 0; i < entries_.size();) {
+             const auto& e = entries_[i];
++            if (pinned_id_ != 0 && e.cache_id == pinned_id_) { ++i; continue; }
+             const ConversationCheckpoint* deepest = nullptr;
+             for (const auto& c : e.checkpoints)
+                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+@@ -570,6 +645,8 @@ public:
+         bytes_ = 0;
+         slot_bytes_ = 0;
+         slot_count_ = 0;
++        slot_keep_ = 0;
++        pinned_id_ = 0;
+         reuse_ = {};
+         reuse_owner_ = nullptr;
+         return freed;
+@@ -580,38 +657,88 @@ public:
+         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+         if (!make_room(n, held)) return false;
++        if (image.cache_id == 0) image.cache_id = ++next_id_;
+         image.from_slot = false;
+-        image.parked_at = image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
++        image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
+         entries_.push_back(std::move(image));
+         bytes_ += n;
+         return true;
+     }
+ 
+ private:
+-    size_t budgeted_bytes() const { return bytes_ - slot_bytes_ + reuse_.bytes(); }
++    size_t exempt_slots() const { return std::min(slot_count_, slot_keep_); }
++    size_t newest_slot_bytes(size_t count) const {
++        if (count == 0 || slot_count_ == 0) return 0;
++        if (slot_count_ <= count) return slot_bytes_;
++        size_t rem = count, sum = 0;
++        for (size_t i = entries_.size(); i-- > 0 && rem > 0;) {
++            if (!entries_[i].from_slot) continue;
++            sum += entries_[i].bytes();
++            --rem;
++        }
++        return sum;
++    }
++    size_t exempt_bytes() const { return newest_slot_bytes(slot_keep_); }
++    size_t budgeted_slots() const { return entries_.size() - exempt_slots(); }
++    size_t budgeted_bytes() const { return (bytes_ - exempt_bytes()) + reuse_.bytes(); }
+     // the bookkeeping of an entry that has left `entries_`
+     void forget(const SavedConversation& e) {
+         const size_t n = e.bytes();
+         bytes_ -= n;
+         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
+     }
+-    // the entry that leaves first: under Lru the oldest of one kind (an idle slot's or a budgeted one); under the
+-    // value policy the lowest score instead -- expected prefill tokens saved per MiB of RAM kept, (1 + hits) over
+-    // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
+-    // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
+-    // that kind.
+-    bool evict_oldest(bool from_slot) {
++    bool is_protected_slot(size_t idx, size_t protect_newest_slots) const {
++        if (!entries_[idx].from_slot || protect_newest_slots == 0) return false;
++        if (slot_count_ <= protect_newest_slots) return true;
++        size_t newer = 0;
++        for (size_t j = entries_.size(); --j > idx;)
++            if (entries_[j].from_slot && ++newer >= protect_newest_slots) return false;
++        return true;
++    }
++    // Evicts from the unified non-exempt pool (budgeted `put()` entries plus any `from_slot` entries beyond the
++    // `protect_newest_slots` active batch slots), skipping any pinned donor entry.
++    bool evict_non_exempt(size_t protect_newest_slots) {
+         size_t pick = entries_.size();
+         double best = 0;
+         if (value_eviction_) {
++            for (size_t i = 0; i < entries_.size(); ++i) {
++                if (pinned_id_ != 0 && entries_[i].cache_id == pinned_id_) continue;
++                if (is_protected_slot(i, protect_newest_slots)) continue;
++                const double score = eviction_score(entries_[i]);
++                if (pick == entries_.size() || score < best) { pick = i; best = score; }
++            }
++        } else {
++            for (size_t i = 0; i < entries_.size(); ++i) {
++                if (pinned_id_ != 0 && entries_[i].cache_id == pinned_id_) continue;
++                if (is_protected_slot(i, protect_newest_slots)) continue;
++                pick = i;
++                break;
++            }
++        }
++        if (pick == entries_.size()) return false;
++        SavedConversation gone = std::move(entries_[pick]);
++        entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
++        forget(gone);
++        if (spill_) spilled_.push_back(std::move(gone));
++        ++evictions_;
++        return true;
++    }
++    bool evict_oldest(bool from_slot, size_t protect_newest_slots = 0, bool use_value = true) {
++        size_t pick = entries_.size();
++        double best = 0;
++        if (value_eviction_ && use_value) {
+             for (size_t i = 0; i < entries_.size(); ++i) {
+                 if (entries_[i].from_slot != from_slot) continue;
++                if (pinned_id_ != 0 && entries_[i].cache_id == pinned_id_) continue;
++                if (from_slot && is_protected_slot(i, protect_newest_slots)) continue;
+                 const double score = eviction_score(entries_[i]);
+                 if (pick == entries_.size() || score < best) { pick = i; best = score; }
+             }
+         } else {
+             for (size_t i = 0; i < entries_.size(); ++i) {
+                 if (entries_[i].from_slot != from_slot) continue;
++                if (pinned_id_ != 0 && entries_[i].cache_id == pinned_id_) continue;
++                if (from_slot && is_protected_slot(i, protect_newest_slots)) continue;
+                 pick = i;
+                 break;
+             }
+@@ -629,10 +756,13 @@ private:
+         const double hours = (double) (conversation_monotonic_ns() - e.last_hit) / 3600e9;
+         const double weight = (double) (1 + e.hits) / (1.0 + hours);
+         const double mib = (double) e.bytes() / (1024.0 * 1024.0);
+-        return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
++        size_t tokens = e.live.ids.size();
++        for (const auto& c : e.checkpoints) tokens = std::max(tokens, c.ids.size());
++        return mib > 0 ? weight * (double) tokens / mib : 0;
+     }
+     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
+-    size_t slot_bytes_ = 0, slot_count_ = 0;
++    size_t slot_bytes_ = 0, slot_count_ = 0, slot_keep_ = 0;
++    uint64_t next_id_ = 0, pinned_id_ = 0;
+     bool value_eviction_ = false;
+     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
+     bool spill_ = false;
+diff --git a/include/basalt/models/qwen4exp/decode/conversation_snapshot.hpp b/include/basalt/models/qwen4exp/decode/conversation_snapshot.hpp
+index 15004997..a49fcb4c 100644
+--- a/include/basalt/models/qwen4exp/decode/conversation_snapshot.hpp
++++ b/include/basalt/models/qwen4exp/decode/conversation_snapshot.hpp
+@@ -26,6 +26,8 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& state
+                               int64_t upto, bool include_index, std::string& error);
+ bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
+                              int64_t upto, bool include_index, std::string& error);
++bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
++                                    int64_t full_upto, int64_t upto, bool include_index, std::string& error);
+ // The K/V up to `upto` of `from` into `to` (the same layout) without a host copy: what a save of `from` and a
+ // restore of it into `to` leave there.
+ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto,
+@@ -109,5 +111,10 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
+                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
+ ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
+                                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
++/// Restores only the K/V prefix `[0, upto)` of a validated donor snapshot (without copying `image.live` running state,
++/// which the caller mounts from a borrowed checkpoint at `upto`). Requires `0 <= upto <= image.live.ids.size()`.
++ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, SessionState& session,
++                                                          const ModelGeometry& g, const QsaState* draft, int64_t upto,
++                                                          std::string& error);
+ 
+ } // namespace basalt::core
+diff --git a/src/models/qwen4exp/conversation/conversation_snapshot.cpp b/src/models/qwen4exp/conversation/conversation_snapshot.cpp
+index 180069fa..a022c8b5 100644
+--- a/src/models/qwen4exp/conversation/conversation_snapshot.cpp
++++ b/src/models/qwen4exp/conversation/conversation_snapshot.cpp
+@@ -239,20 +239,30 @@ bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, s
+ }
+ }  // namespace
+ 
+-bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+-                             int64_t upto, bool index, std::string& error) {
+-    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
++bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
++                                    int64_t full_upto, int64_t upto, bool index, std::string& error) {
++    if (upto < 0 || upto > full_upto) {
++        error = "conversation snapshot: invalid K/V prefix extent";
++        return false;
++    }
++    if (!conversation_kv_validate(image, st, g, full_upto, index, error)) return false;
+     Layout l{};
+     if (!layout(st, g, upto, index, l, error) || !backed(st, l, error)) return false;
+-    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
++    const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
++    const std::array<const ConversationBuffer*, 5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+     const auto dst = pools(st);
+     for (size_t i = 0; i < src.size(); ++i)
+-        if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
++        if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+             })) return false;
+     return settle_resident(st, g, upto, error);
+ }
+ 
++bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
++                             int64_t upto, bool index, std::string& error) {
++    return conversation_kv_restore_prefix(image, st, g, upto, upto, index, error);
++}
++
+ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, bool index,
+                           std::string& error) {
+     Layout a{}, b{};
+diff --git a/src/models/qwen4exp/conversation/conversation_state.cpp b/src/models/qwen4exp/conversation/conversation_state.cpp
+index d9f136d1..271e40fe 100644
+--- a/src/models/qwen4exp/conversation/conversation_state.cpp
++++ b/src/models/qwen4exp/conversation/conversation_state.cpp
+@@ -380,16 +380,30 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
+     return !draft || conversation_kv_validate(image.kv.back(), *draft, g, upto, false, error);
+ }
+ 
+-ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
+-                                                   const ModelGeometry& g, const QsaState* draft, std::string& error) {
++ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, SessionState& ss,
++                                                          const ModelGeometry& g, const QsaState* draft, int64_t upto,
++                                                          std::string& error) {
++    const int64_t full = (int64_t) image.live.ids.size();
++    if (upto < 0 || upto > full) {
++        error = "conversation snapshot: invalid prefix restore extent";
++        return ConversationRestore::invalid;
++    }
+     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
+     if (!sync(error)) return ConversationRestore::transfer_failed;
+-    const int64_t upto = (int64_t) image.live.ids.size();
+     for (size_t j = 0; j < owned_qsa(ss); ++j)
+-        if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
++        if (!conversation_kv_restore_prefix(image.kv[j], owned(ss, j), g, full, upto, true, error))
+             return ConversationRestore::transfer_failed;
+-    if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
+-        !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
++    if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, full, upto, false, error))
++        return ConversationRestore::transfer_failed;
++    return ConversationRestore::restored;
++}
++
++ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
++                                                   const ModelGeometry& g, const QsaState* draft, std::string& error) {
++    const int64_t upto = (int64_t) image.live.ids.size();
++    const ConversationRestore r = conversation_snapshot_restore_prefix(image, ss, g, draft, upto, error);
++    if (r != ConversationRestore::restored) return r;
++    if (!conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+     return ConversationRestore::restored;
+ }
+ 
+diff --git a/src/models/qwen4exp/serve/conversation.cpp b/src/models/qwen4exp/serve/conversation.cpp
+index c530bc93..a6f9789f 100644
+--- a/src/models/qwen4exp/serve/conversation.cpp
++++ b/src/models/qwen4exp/serve/conversation.cpp
+@@ -519,9 +519,14 @@ int QfnRuntime::init_conversations() {
+     // (one view per slot, each at a fixed address: the verifier keeps solo window graphs per view)
+     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
+     rsp = &ss;
++    const bool value_evict = o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value;
+     conversations.emplace(
+         o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
+-        (size_t) o.conversation_cache_slots);
++        (size_t) o.conversation_cache_slots,
++        value_evict);
++    if (o.prompt_cache > 0 && o.conversation_cache_mib > 0 && value_evict)
++        basalt::log::info("basalt serve",
++                          "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");
+ 
+     disk_floor = 0;                              // the RAM a capture or a read leaves free (set below)
+ 
+diff --git a/src/models/qwen4exp/serve/qfn_request.hpp b/src/models/qwen4exp/serve/qfn_request.hpp
+index 99604205..51edc2ea 100644
+--- a/src/models/qwen4exp/serve/qfn_request.hpp
++++ b/src/models/qwen4exp/serve/qfn_request.hpp
+@@ -279,6 +279,7 @@ private:
+     Flow make_room() override;
+     Flow restore_image() override;
+     void adopt_checkpoints() override;
++    size_t lent_stage_count() const override { return runtime_.stages.size(); }
+     void retain_image() override;
+     bool session_reset() override;
+     void draft_begin() override;
+diff --git a/src/models/qwen4exp/serve/qfn_restore.cpp b/src/models/qwen4exp/serve/qfn_restore.cpp
+index 3a9ab838..597fad07 100644
+--- a/src/models/qwen4exp/serve/qfn_restore.cpp
++++ b/src/models/qwen4exp/serve/qfn_restore.cpp
+@@ -69,34 +69,43 @@ Flow QfnRequest::slot_bind() {
+ void QfnRequest::validate_incoming() {
+     // Reject the entire image before parking/overwriting the outgoing
+     // state. Invalid entries can safely fall back to its existing prefix.
+-    if (incoming && incoming->stage_images.size() != runtime_.stages.size()) {
+-        basalt::log::info("basalt serve", "conversation cache: discard snapshot (stage count)");
++    auto drop = [&] {
+         incoming.reset();
++        if (incoming_pin) { runtime_.conversations->unpin(incoming_pin); incoming_pin = 0; }
++        incoming_lent = false;
++    };
++    const auto* src = incoming ? &*incoming : lent_donor();
++    if (src && src->stage_images.size() != runtime_.stages.size()) {
++        basalt::log::info("basalt serve", "conversation cache: discard snapshot (stage count)");
++        drop();
++        src = nullptr;
+     }
+-    if (incoming) for (size_t i = 0; i < runtime_.stages.size(); ++i) {
++    if (src) for (size_t i = 0; i < runtime_.stages.size(); ++i) {
+         const basalt::core::OnDevice on(runtime_.stages[i]->dev);
+-        if (!basalt::core::conversation_snapshot_validate(incoming->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
++        if (!basalt::core::conversation_snapshot_validate(src->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
+                 nullptr, runtime_.err)) {
+             basalt::log::warn("basalt serve", "conversation cache: discard invalid stage snapshot (%s)",
+                          runtime_.err.c_str());
+-            incoming.reset();
++            drop();
++            src = nullptr;
+             runtime_.err.clear();
+             break;
+         }
+     }
+-    if (incoming && !basalt::core::conversation_snapshot_validate(*incoming, *runtime_.rsp, runtime_.g,
++    if (src && !basalt::core::conversation_snapshot_validate(*src, *runtime_.rsp, runtime_.g,
+             runtime_.mtp_kv, runtime_.err)) {
+         basalt::log::warn("basalt serve", "conversation cache: discard invalid snapshot (%s)", runtime_.err.c_str());
+-        incoming.reset();
++        drop();
+         runtime_.err.clear();
+     }
+ }
+ 
+ Flow QfnRequest::make_room() {
+     // the elastic KV: every cell this request writes is backed before anything (a restore, a slot's copy, the
+-    // read) writes it
+-    // (a restore writes the snapshot's whole live K/V, which can be longer than this prompt)
+-    kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
++    // read) writes it. A full restore writes the snapshot's whole live K/V; a shared-prefix borrow restores only
++    // `[0, in_tokens)`, never demanding the donor's longer tail VRAM.
++    const int64_t incoming_need = incoming ? (int64_t) incoming->live.ids.size() : (lent_donor() ? in_tokens : 0);
++    kv_need = std::max<int64_t>(n, incoming_need);
+     runtime_.park_keep = slot_source;   // the conversation this request continues stays where it is
+     keep_routed.emplace(runtime_.kv_keep_routed);
+     runtime_.kv_keep_routed = runtime_.batch_on();
+@@ -154,6 +163,10 @@ Flow QfnRequest::make_room() {
+ }
+ 
+ Flow QfnRequest::restore_image() {
++        const auto* src = incoming ? &*incoming : lent_donor();
++        if (!src) return Flow::proceed;
++        const bool lent = !incoming;
++        const int64_t upto = lent ? in_tokens : (int64_t) src->live.ids.size();
+         if (runtime_.dflash2_on) runtime_.dflash2.invalidate();
+         // the draft layer's K/V goes to the main sequence, which then holds it as written
+         if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) {
+@@ -161,15 +174,20 @@ Flow QfnRequest::restore_image() {
+             return Flow::error;
+         }
+         // a snapshot that cannot be restored is dropped and the prompt read from the start
+-        bool restored = basalt::core::conversation_snapshot_restore(*incoming, *runtime_.rsp,
+-                runtime_.g, runtime_.mtp_kv, runtime_.err) == basalt::core::ConversationRestore::restored;
+-        if (restored && runtime_.mtp_on) runtime_.mtp.wrote(0, (int64_t) incoming->live.ids.size());
++        bool restored = (lent ? basalt::core::conversation_snapshot_restore_prefix(*src, *runtime_.rsp, runtime_.g,
++                                    runtime_.mtp_kv, upto, runtime_.err)
++                              : basalt::core::conversation_snapshot_restore(*src, *runtime_.rsp, runtime_.g,
++                                    runtime_.mtp_kv, runtime_.err)) == basalt::core::ConversationRestore::restored;
++        if (restored && runtime_.mtp_on) runtime_.mtp.wrote(0, upto);
+         int failed_stage = -1;
+         for (size_t i = 0; restored && i < runtime_.stages.size(); ++i) {   // the later stages' parts
+             const basalt::core::OnDevice on(runtime_.stages[i]->dev);
+-            if (basalt::core::conversation_snapshot_restore(incoming->stage_images[i], runtime_.stages[i]->ss, runtime_.g,
+-                    nullptr, runtime_.err) !=
+-                basalt::core::ConversationRestore::restored) {
++            const auto sr = lent
++                ? basalt::core::conversation_snapshot_restore_prefix(src->stage_images[i], runtime_.stages[i]->ss,
++                      runtime_.g, nullptr, upto, runtime_.err)
++                : basalt::core::conversation_snapshot_restore(src->stage_images[i], runtime_.stages[i]->ss,
++                      runtime_.g, nullptr, runtime_.err);
++            if (sr != basalt::core::ConversationRestore::restored) {
+                 restored = false;
+                 failed_stage = runtime_.stages[i]->dev;
+                 break;
+@@ -191,6 +209,8 @@ Flow QfnRequest::restore_image() {
+             }
+             runtime_.err.clear();
+             incoming.reset();
++            if (incoming_pin) { runtime_.conversations->unpin(incoming_pin); incoming_pin = 0; }
++            incoming_lent = false;
+             runtime_.live.clear();
+             runtime_.live_imgs.clear();
+             runtime_.checks.clear();
+diff --git a/src/program/serve/request.hpp b/src/program/serve/request.hpp
+index aad6baf4..dfe95c69 100644
+--- a/src/program/serve/request.hpp
++++ b/src/program/serve/request.hpp
+@@ -78,7 +78,11 @@ protected:
+     int own_slot{};
+     basalt::core::ConversationCache::Match parked{};
+     std::optional<basalt::core::SavedConversation> incoming{};
+-    bool incoming_lent{};   ///< `incoming` is another conversation that shares this prompt's start: it goes back to the cache
++    bool incoming_lent{};   ///< prefix borrow from a donor conversation pinned in place in `runtime_.conversations`
++    uint64_t incoming_pin{};
++    const basalt::core::SavedConversation* lent_donor() const {
++        return incoming_pin && runtime_.conversations ? runtime_.conversations->find_pinned(incoming_pin) : nullptr;
++    }
+     int64_t in_tokens{};
+     bool in_live{};
+     basalt::core::ConversationStore::Match on_disk{};
+@@ -185,6 +189,7 @@ protected:
+     virtual Flow make_room() { return Flow::proceed; }
+     virtual Flow restore_image() { return Flow::proceed; }
+     virtual void adopt_checkpoints() {}
++    virtual size_t lent_stage_count() const { return 0; }
+     virtual void retain_image() {}
+     virtual bool session_reset() { return true; }
+     virtual void draft_begin() {}
+diff --git a/src/program/serve/request_restore.cpp b/src/program/serve/request_restore.cpp
+index 86945c6e..c53b0de9 100644
+--- a/src/program/serve/request_restore.cpp
++++ b/src/program/serve/request_restore.cpp
+@@ -215,10 +215,43 @@ Flow Request::restore() {
+                        : basalt::core::ConversationStore::Match{};
+     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+     incoming_lent = false;
++    incoming_pin = 0;
++    auto drain_spilled = [&] {
++        for (auto& sc : runtime_.conversations->take_spilled())
++            if (!runtime_.disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec))
++                runtime_.disk.put(std::move(sc), runtime_.kDiskQueueCap);
++    };
++    auto return_taken_incoming = [&] {
++        if (!incoming || from_disk) return;
++        if (incoming->from_slot) {
++            runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
++        } else {
++            (void) runtime_.conversations->put(std::move(*incoming));
++        }
++        drain_spilled();
++        incoming.reset();
++    };
++    bool incoming_return_armed = false;
++    struct RestoreGuard {
++        Request& req;
++        bool& armed;
++        decltype(return_taken_incoming)& put_back;
++        ~RestoreGuard() {
++            if (req.incoming_pin && req.runtime_.conversations) req.runtime_.conversations->unpin(req.incoming_pin);
++            req.incoming_pin = 0;
++            if (armed) put_back();
++        }
++    } restore_guard{*this, incoming_return_armed, return_taken_incoming};
++
+     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+         incoming_lent = runtime_.conversations->shares_start_only(parked);
+-        runtime_.conversations->note_hit(parked.index);
+-        incoming.emplace(runtime_.conversations->take(parked.index));
++        if (incoming_lent) {
++            incoming_pin = runtime_.conversations->pin(parked.index);
++        } else {
++            runtime_.conversations->note_hit(parked.index);
++            incoming.emplace(runtime_.conversations->take(parked.index));
++            incoming_return_armed = true;
++        }
+     }
+     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
+     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
+@@ -226,7 +259,13 @@ Flow Request::restore() {
+     // few tokens (the server's wrap-up after a thinking budget) is part of a reply already streaming: no wait.
+     if (!runtime_.batch_on() && basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok) {
+         runtime_.shed_if_low();
+-        if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
++        if (incoming_lent && !lent_donor()) {
++            incoming_lent = false;
++            incoming_pin = 0;
++            in_tokens = 0;
++            in_live = false;
++        }
++        if (!basalt::platform::ram_continues_live(from_live && !incoming && !lent_donor() && !from_disk && slot_source < 0,
+                                                    n - resume)) {
+             uint64_t avail = 0, floor = 0;
+             (void) basalt::platform::ram_guard_level(&avail, &floor);
+@@ -247,8 +286,8 @@ Flow Request::restore() {
+             // would continue goes back to the cache, the live one stays as it is (a batch slot's request ends
+             // in its prompt read, which hands the slot back)
+             if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
+-                if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+-                else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
++                return_taken_incoming();
++                incoming_return_armed = false;
+                 basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
+                                   waited() / 1000.0);
+                 basalt::log::info("basalt serve", "prompt %lld tokens = 0 reused + 0 of %lld read in 0 ms "
+@@ -307,30 +346,39 @@ Flow Request::restore() {
+             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+             if (again.tokens > std::max(resume, slot_tokens)) {
+                 incoming_lent = runtime_.conversations->shares_start_only(again);
+-                runtime_.conversations->note_hit(again.index);
+-                incoming.emplace(runtime_.conversations->take(again.index));
++                if (incoming_lent) {
++                    incoming_pin = runtime_.conversations->pin(again.index);
++                } else {
++                    runtime_.conversations->note_hit(again.index);
++                    incoming.emplace(runtime_.conversations->take(again.index));
++                    incoming_return_armed = true;
++                }
+                 in_tokens = again.tokens;
+                 in_live = again.live;
+             }
+         }
+     }
+-    if (incoming) slot_source = -1;
++    if (incoming || lent_donor()) slot_source = -1;
+     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
+-    if (own_partial && from_live && !incoming && slot_source < 0) {
++    if (own_partial && from_live && !incoming && !lent_donor() && slot_source < 0) {
+         resumed_from0 = own_partial_from0;
+         resumed_chunk = own_partial_chunk;
+     }
+     // Reject the entire image before parking/overwriting the outgoing
+     // state. Invalid entries can safely fall back to its existing prefix.
+     validate_incoming();
++    if (!incoming) incoming_return_armed = false;
+     // Preserve the outgoing branch before any checkpoint rewind, reset,
+     // or incoming restore overwrites the positional state it requires.
+     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
+-    if ((!from_live || incoming || slot_source >= 0) &&
+-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
++    const bool has_incoming = incoming || lent_donor() != nullptr;
++    if ((!from_live || has_incoming || slot_source >= 0) &&
++        !runtime_.park_current(incoming ? incoming->bytes() : 0, (has_incoming || slot_source >= 0) ? 0 : resume)) {
+         std::printf("ERR %s\n", runtime_.err.c_str());
+         return Flow::error;
+     }
++    drain_spilled();
++    incoming_return_armed = false;
+     if (slot_source >= 0) {
+         const auto t0 = Clock::now();
+         if (!runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {
+@@ -373,22 +421,48 @@ Flow Request::restore() {
+     }
+     runtime_.park_keep = -1;
+     restore_t0 = Clock::now();
+-    if (incoming) {
++    if (incoming || lent_donor()) {
+         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
+     }
+-    if (incoming && incoming_lent) {
+-        // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
+-        // where it leaves, and the conversation goes back to the cache as it was, for its own next turn
+-        runtime_.live = incoming->live.ids;
+-        runtime_.live_imgs = incoming->live.imgs;
+-        runtime_.checks.clear();
+-        for (const ConvCheckpoint& c : incoming->checkpoints)
+-            if ((int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
+-        runtime_.cvec_cached = incoming->cvec;
+-        resume = in_tokens;
+-        from_live = in_live;
+-        if (incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+-        else (void) runtime_.conversations->put(std::move(*incoming));
++    bool restored_any = false;
++    if (const auto* donor = lent_donor()) {
++        // Another conversation sharing this prompt's start stays parked in place for its own next turn: clone only
++        // its checkpoints up to `in_tokens` (with stage parts reassembled on layer splits) after restoring its KV prefix.
++        if (basalt::core::conversation_lent_checkpoints(*donor, in_tokens, lent_stage_count(), runtime_.checks)) {
++            const int32_t* donor_ids = (int64_t) donor->live.ids.size() >= in_tokens ? donor->live.ids.data() : nullptr;
++            if (!donor_ids) {
++                for (const auto& c : runtime_.checks) {
++                    if ((int64_t) c.ids.size() >= in_tokens) { donor_ids = c.ids.data(); break; }
++                }
++            }
++            if (!donor_ids) {
++                runtime_.live.clear();
++                runtime_.live_imgs.clear();
++                runtime_.checks.clear();
++                resume = 0;
++                from_live = false;
++                runtime_.conversations->unpin(incoming_pin);
++                incoming_pin = 0;
++            } else {
++                runtime_.live.assign(donor_ids, donor_ids + in_tokens);
++            runtime_.live_imgs.clear();
++            for (const auto& img : donor->live.imgs)
++                if (img.start < in_tokens) runtime_.live_imgs.push_back(img);
++            runtime_.cvec_cached = donor->cvec;
++            resume = in_tokens;
++            from_live = false;
++                runtime_.conversations->limit_reuse(0);
++                restored_any = true;
++            }
++        } else {
++            runtime_.live.clear();
++            runtime_.live_imgs.clear();
++            runtime_.checks.clear();
++            resume = 0;
++            from_live = false;
++        }
++        runtime_.conversations->unpin(incoming_pin);
++        incoming_pin = 0;
+     } else if (incoming) {
+         runtime_.live = std::move(incoming->live.ids);
+         runtime_.live_imgs = std::move(incoming->live.imgs);
+@@ -397,9 +471,10 @@ Flow Request::restore() {
+         resume = in_tokens;
+         from_live = in_live;
+         retain_image();
+-    }
+-    if (incoming) {
+         incoming.reset();   // its running state and checkpoints are in the session now
++        restored_any = true;
++    }
++    if (restored_any) {
+         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
+         basalt::log::info("basalt serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",
+                      (long long) resume, from_live ? "live" : "checkpoint", restore_ms,
+diff --git a/src/program/serve/session_engine.cpp b/src/program/serve/session_engine.cpp
+index 9a5ecda5..bd9f7eb8 100644
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -913,7 +913,8 @@ private:
+     Flow admit_room() override;
+     Flow decode() override { return decode_loop(*this); }
+     Flow make_room() override {
+-        const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
++        const int64_t incoming_need = incoming ? (int64_t) incoming->live.ids.size() : (lent_donor() ? in_tokens : 0);
++        const int64_t kv_need = std::max<int64_t>(n, incoming_need);
+         runtime_.park_keep = slot_source;
+         rt_.park_idle_for(rt_.active_slot(), kv_need);
+         return Flow::proceed;
+@@ -949,17 +950,28 @@ private:
+         sl.sfx->append(x);
+     }
+     Flow restore_image() override {
+-        const int64_t positions = (int64_t) incoming->live.ids.size();
++        const auto* src = incoming ? &*incoming : lent_donor();
++        if (!src) return Flow::proceed;
++        const bool lent = !incoming;
++        const int64_t positions = lent ? in_tokens : (int64_t) src->live.ids.size();
++        const int32_t* hist_ids = (int64_t) src->live.ids.size() >= positions ? src->live.ids.data() : nullptr;
++        if (!hist_ids && lent) {
++            for (const ConvCheckpoint& c : src->checkpoints) {
++                if ((int64_t) c.ids.size() >= positions) { hist_ids = c.ids.data(); break; }
++            }
++        }
+         // a conversation stored by a build whose running state had another layout is read again, not mounted
+-        bool sized = incoming->live.state_a.size() == rt_.session().running_bytes();
+-        for (const ConvCheckpoint& c : incoming->checkpoints) sized = sized && c.state_a.size() == rt_.session().running_bytes();
+-        basalt::model::Result r = sized ? rt_.session().restore_cells(incoming->kv, positions)
++        bool sized = hist_ids != nullptr && src->live.state_a.size() == rt_.session().running_bytes();
++        for (const ConvCheckpoint& c : src->checkpoints) sized = sized && c.state_a.size() == rt_.session().running_bytes();
++        basalt::model::Result r = sized ? rt_.session().restore_cells(src->kv, positions)
+                                         : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
+-        if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
+-        if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
++        if (r.ok() && !lent) r = rt_.restore_running_from(src->live.state_a, positions);
++        if (r.ok()) r = rt_.session().set_history(hist_ids, positions);
+         if (!r.ok()) {
+             basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
+             incoming.reset();
++            if (incoming_pin) { runtime_.conversations->unpin(incoming_pin); incoming_pin = 0; }
++            incoming_lent = false;
+             runtime_.live.clear();
+             runtime_.live_imgs.clear();
+             runtime_.checks.clear();
+diff --git a/tests/core/conversation_cache_test.cpp b/tests/core/conversation_cache_test.cpp
+index 0238ef34..aade369b 100644
+--- a/tests/core/conversation_cache_test.cpp
++++ b/tests/core/conversation_cache_test.cpp
+@@ -611,5 +611,142 @@ int main() {
+               "slot value: the dense old slot survived");
+         check(cache.best(std::vector<int32_t>{17, 18, 19, 20}, {}, true).tokens == 0, "slot value: the sparse slot left");
+     }
++    {
++        // Monotonic nanosecond clock + checkpoint-only value eviction score (empty live.ids, non-empty checkpoints).
++        const uint64_t t0 = conversation_monotonic_ns();
++        const uint64_t t1 = conversation_monotonic_ns();
++        check(t0 > 0 && t1 >= t0, "monotonic ns clock is positive and non-decreasing");
++
++        const size_t one = 1u << 20;
++        ConversationCache cache(40 * one, 4, true);
++        SavedConversation ck_dense;
++        ck_dense.cvec = true;
++        ck_dense.live.state_a.resize(one, 7);
++        ConversationCheckpoint deep_cp;
++        deep_cp.ids.assign(64, 3);
++        ck_dense.checkpoints.push_back(std::move(deep_cp));   // live.ids empty, checkpoint has 64 tokens!
++
++        SavedConversation live_sparse;
++        live_sparse.cvec = true;
++        live_sparse.live.ids = {9, 10};
++        live_sparse.live.state_a.resize(25 * one, 7);
++
++        check(cache.put(std::move(ck_dense)) && cache.put(std::move(live_sparse)),
++              "ckpt-only value: park checkpoint-only dense and live sparse");
++        check(cache.make_room(20 * one), "ckpt-only value: room made");
++        std::vector<int32_t> probe(65, 3);
++        probe[64] = 99;
++        check(cache.size() == 1 && cache.best(probe, {}, true).tokens == 64,
++              "ckpt-only value: checkpoint-only entry scored by max checkpoint tokens and survived");
++    }
++    {
++        // Unified put() + put_slot() budget & slot accounting: up to `keep` active batch-slot parks stay exempt,
++        // while extra retained slot parks (`slots_ > keep`) share `(budget_, slots_)` with `put()` in both orders.
++        const size_t one = 1u << 20;
++        auto made = [&](int32_t tag, size_t state_bytes) {
++            SavedConversation s;
++            s.live.ids = {tag, tag + 1, tag + 2};
++            s.live.state_a.resize(state_bytes, 7);
++            s.cvec = true;
++            return s;
++        };
++        ConversationCache cache(31 * one, 3, false);
++        check(cache.put(made(10, 10 * one)) && cache.put(made(20, 10 * one)) && cache.put(made(30, 10 * one)),
++              "unified: fill 3 budgeted slots (~30 MiB)");
++        // 1st put_slot with keep=1 is the 1 exempt active batch slot: all 3 budgeted parks stay.
++        cache.put_slot(made(100, 10 * one), 1);
++        check(cache.size() == 4 && cache.slot_size() == 1, "unified: 1 active slot sits beside 3 budgeted parks");
++        // 2nd put_slot with keep=1 demotes 1st slot into the shared 3-slot / 30 MiB pool, evicting oldest budgeted park!
++        cache.put_slot(made(200, 10 * one), 1);
++        check(cache.size() <= 4 && cache.bytes() - 10 * one <= 31 * one,
++              "unified: put_slot beyond keep never doubles RAM or slots past budget + keep");
++        check(cache.best(std::vector<int32_t>{10, 11, 12, 13}, {}, true).tokens == 0,
++              "unified: oldest non-exempt park evicted when excess slot park entered budget");
++
++        // Reverse order: fill via put_slot(keep=1) up to slots_=3, then put() must evict excess slot parks to fit budget.
++        ConversationCache rev(26 * one, 3, false);
++        rev.put_slot(made(1, 10 * one), 1);
++        rev.put_slot(made(4, 10 * one), 1);
++        rev.put_slot(made(7, 10 * one), 1);   // 1 exempt (10M) + 2 excess (20M <= 25M)
++        check(rev.size() == 3, "unified reverse: 1 exempt + 2 excess slot parks fit 25 MiB budget");
++        check(rev.put(made(50, 15 * one)), "unified reverse: budgeted put evicts excess slot park to stay <= 25 MiB");
++        check(rev.size() == 3 && rev.best(std::vector<int32_t>{7, 8, 9, 10}, {}, true).tokens == 3 &&
++              rev.best(std::vector<int32_t>{50, 51, 52, 53}, {}, true).tokens == 3 &&
++              rev.best(std::vector<int32_t>{1, 2, 3, 4}, {}, true).tokens == 0,
++              "unified reverse: newest active slot and incoming put survive while oldest excess slot park leaves");
++
++        // Multi-slot value-eviction protection: with keep=2 (parallel=2), slots_=3, value_eviction=true,
++        // an active partner slot with a short prompt (low tokens/MiB score) must NOT be evicted by put_slot's
++        // pre-trim when a 4th slot park arrives — older non-protected slot parks must leave instead.
++        ConversationCache par(60 * one, 3, true);
++        auto made_n = [&](int32_t tag, size_t n_tok, size_t state_bytes) {
++            SavedConversation s;
++            s.live.ids.resize(n_tok);
++            for (size_t k = 0; k < n_tok; ++k) s.live.ids[k] = tag + (int32_t) k;
++            s.live.state_a.resize(state_bytes, 7);
++            s.cvec = true;
++            return s;
++        };
++        par.put_slot(made_n(1000, 64, one), 2);       // old high-score slot park
++        par.put_slot(made_n(2000, 32, one), 2);       // old mid-score slot park
++        par.put_slot(made_n(3000, 2, 15 * one), 2);   // newest partner slot (protected keep-1 = 1), very low score!
++        par.put_slot(made_n(4000, 16, one), 2);       // incoming active slot -> must evict 2000, NOT protected 3000!
++        check(par.best(std::vector<int32_t>{3000, 3001, 9999}, {}, true).tokens == 2,
++              "parallel keep=2 value_evict: newest keep-1 active partner slot protected despite low tokens/MiB score");
++        auto probe_n = [](int32_t tag, size_t n_tok) {
++            std::vector<int32_t> v(n_tok + 1);
++            for (size_t k = 0; k < n_tok; ++k) v[k] = tag + (int32_t) k;
++            v[n_tok] = 99999;
++            return v;
++        };
++        check(par.best(probe_n(1000, 64), {}, true).tokens == 64 &&
++              par.best(probe_n(2000, 32), {}, true).tokens == 0,
++              "parallel keep=2 value_evict: lowest-scoring unprotected older slot park evicted instead");
++    }
++    {
++        // In-place pinned prefix borrow (`pin` + `lent_checkpoints`): preserves donor position, hits, and layer-split
++        // stage_parts without removing donor or letting `make_room` evict the pinned donor.
++        const size_t one = 1u << 20;
++        ConversationCache cache(25 * one, 2, false);
++        SavedConversation donor;
++        donor.cvec = true;
++        donor.live.ids = {1, 2, 3, 4, 10, 11, 12};
++        donor.live.state_a.resize(10 * one, 5);
++        ConversationCheckpoint root_s0, turn_s0, root_s1, turn_s1;
++        root_s0.ids = {1, 2, 3, 4}; root_s0.state_a.assign(64, 11);
++        turn_s0.ids = {1, 2, 3, 4, 10, 11}; turn_s0.state_a.assign(64, 12);
++        root_s1.ids = {1, 2, 3, 4}; root_s1.state_a.assign(64, 21);
++        turn_s1.ids = {1, 2, 3, 4, 10, 11}; turn_s1.state_a.assign(64, 22);
++        donor.checkpoints = {root_s0, turn_s0};
++        SavedConversation stage1;
++        stage1.checkpoints = {root_s1, turn_s1};
++        donor.stage_images.push_back(std::move(stage1));
++        check(cache.put(std::move(donor)), "lent: park split donor");
++
++        SavedConversation other;
++        other.cvec = true;
++        other.live.ids = {90, 91, 92};
++        other.live.state_a.resize(10 * one, 6);
++        check(cache.put(std::move(other)), "lent: park second entry");
++
++        const auto m = cache.best(std::vector<int32_t>{1, 2, 3, 4, 55, 56}, {}, true);
++        check(m.index == 0 && m.tokens == 4 && cache.shares_start_only(m), "lent: matches donor root at index 0");
++        const uint64_t pid = cache.pin(m.index);
++        check(pid != 0 && cache.find_pinned(pid) != nullptr, "lent: donor pinned in place");
++        // Outgoing park during borrow: make_room must evict `other` (index 1), NOT the pinned donor at index 0!
++        check(cache.make_room(10 * one, 0), "lent: make_room succeeds while donor is pinned");
++        check(cache.find_pinned(pid) != nullptr && cache.find_pinned(pid)->hits == 0,
++              "lent: pinned donor survives eviction with zero hit inflation");
++        std::vector<ConversationCheckpoint> borrowed;
++        check(cache.lent_checkpoints(pid, 4, 1, borrowed) && borrowed.size() == 1 &&
++              borrowed[0].ids == std::vector<int32_t>({1, 2, 3, 4}) &&
++              borrowed[0].stage_parts.size() == 1 &&
++              borrowed[0].stage_parts[0].state_a == CheckpointBytes(64, 21),
++              "lent: clones only checkpoints <= upto and reassembles layer-split stage_parts");
++        check(!cache.lent_checkpoints(pid, 4, 2, borrowed), "lent: rejects stage count mismatch");
++        cache.unpin(pid);
++        check(cache.best(std::vector<int32_t>{1, 2, 3, 4, 10, 11, 99}, {}, true).tokens == 6,
++              "lent: donor still resumes from its own deeper turn checkpoint afterwards");
++    }
+     std::printf("conversation_cache_test: %d checks passed\n", checks);
+ }
+-- 
+2.39.5
+

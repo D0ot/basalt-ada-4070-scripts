@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CFG_DIR="$ROOT/configs"
-BASALT_DIR="$ROOT/Basalt-Ada"
+BASALT_DIR="${BASALT_DIR:-$ROOT/Basalt-Ada}"
 PY="$BASALT_DIR/.venv/bin/python"
 [[ -x "$PY" ]] || PY="python3"
 
@@ -79,6 +79,8 @@ Environment variables:
   BASALT_HC_FFN=0|1             Toggle Half-1 FFN `hc_fused_a3b` IEEE `q8_1` (`1` = default on with 40-layer `dec_moe_glue`)
   BASALT_ASYNC_LOAN_RETURN=0|1  Toggle async TTFT loan return (`1` = default async, `0` = sync refill before decode)
   BASALT_QSA_PREFILL_FP32=MODE  FP32 QSA prefill scorer threshold (`auto`=256K/4096 blocks default, `1`=always 3xTF32, `0`=always BF16, `<blocks>`=custom)
+  BASALT_QSA_DEC_TC=0|1         Opt-in sm_89 FP32-acc MMA on decode/verify QSA (`1` = enable, default `0` = bitwise CUDA-core)
+  BASALT_BF16_MMA=0|1           Opt-in sm_89 2xBF16 FP32-acc MMA on BF16 projections (`1` = enable, default `0` = bitwise GEMV)
   LOG_FILE=/path/to.log         Tee stdout/stderr to a log file
 
 Examples:
@@ -131,6 +133,8 @@ resolve_bin_dir() {
   br="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
   if [[ "$br" =~ ^iter/(v[0-9A-Za-z._-]+)$ ]] && [[ -x "$BASALT_DIR/build-${BASH_REMATCH[1]}/basalt" ]]; then
     echo "$BASALT_DIR/build-${BASH_REMATCH[1]}"
+  elif [[ -x "$BASALT_DIR/build-v20-fix2/basalt" ]]; then
+    echo "$BASALT_DIR/build-v20-fix2"
   elif [[ -x "$BASALT_DIR/build-v20-fix1/basalt" ]]; then
     echo "$BASALT_DIR/build-v20-fix1"
   elif [[ -x "$BASALT_DIR/build-v20/basalt" ]]; then
@@ -361,11 +365,6 @@ case "$MODE" in
     ;;
 esac
 
-if [[ ! -f "$CFG" ]]; then
-  echo "Config file not found: $CFG" >&2
-  exit 1
-fi
-
 EXTRA_ARGS=("${MODE_OVERRIDES[@]}")
 [[ -n "${HOST:-}" ]] && EXTRA_ARGS+=(--host "$HOST")
 [[ -n "${PORT:-}" ]] && EXTRA_ARGS+=(--port "$PORT")
@@ -474,6 +473,36 @@ on_signal() {
   fi
 }
 
+RAW_ARGS=("$@")
+FILTERED_ARGS=()
+idx=0
+while (( idx < ${#RAW_ARGS[@]} )); do
+  case "${RAW_ARGS[$idx]}" in
+    --config)
+      if (( idx + 1 >= ${#RAW_ARGS[@]} )); then
+        echo "--config requires a file path" >&2
+        exit 2
+      fi
+      CFG="${RAW_ARGS[$((idx + 1))]}"
+      idx=$((idx + 2))
+      ;;
+    --config=*)
+      CFG="${RAW_ARGS[$idx]#--config=}"
+      idx=$((idx + 1))
+      ;;
+    *)
+      FILTERED_ARGS+=("${RAW_ARGS[$idx]}")
+      idx=$((idx + 1))
+      ;;
+  esac
+done
+set -- ${FILTERED_ARGS[@]+"${FILTERED_ARGS[@]}"}
+
+if [[ ! -f "$CFG" ]]; then
+  echo "Config file not found: $CFG" >&2
+  exit 1
+fi
+
 if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" || -n "${LOG_FILE:-}" ]]; then
   trap cleanup EXIT
   trap 'on_signal INT' INT
@@ -491,27 +520,101 @@ if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
     exit 1
   fi
   TMP_CFG="$(mktemp /tmp/basalt-config-XXXXXX.json)"
-  "$PY" - "$CFG" "$TMP_CFG" "${BASALT_MODEL:-}" "${BASALT_PLE_MODEL:-}" <<'PYEOF'
+  "$PY" - "$CFG" "$TMP_CFG" "${BASALT_MODEL:-}" "${BASALT_PLE_MODEL:-}" "$BASALT_DIR" <<'PYEOF'
 import json, os, pathlib, sys
-src, dst, model, ple_model = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+src, dst, model, ple_model, basalt_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+sys.path.insert(0, basalt_dir)
+base_paths = {
+    "api-key-file", "tls-cert", "tls-key", "totals-file",
+    "model", "mmproj", "draft-model", "ple-model",
+    "expert-profile", "expert-profile-save", "conversation-cache-dir", "control-vector",
+}
+try:
+    from serve.config import CONFIG_PATHS, ENGINE_CONFIG_PATHS
+    path_keys = base_paths | set(CONFIG_PATHS) | set(ENGINE_CONFIG_PATHS)
+except Exception:
+    path_keys = base_paths
+src_dir = os.path.dirname(os.path.abspath(src))
+
+def norm_one(v: str) -> str:
+    if not v:
+        return v
+    exp = os.path.expanduser(v)
+    if os.path.isabs(exp):
+        return exp
+    return os.path.normpath(os.path.join(src_dir, exp))
+
+def norm_scaled(item):
+    if not isinstance(item, str) or not item:
+        return item
+    p, sep, scale = item.rpartition(":")
+    if sep and p:
+        return f"{norm_one(p)}:{scale}"
+    return item
+
+def norm_section(sec):
+    if not isinstance(sec, dict):
+        return
+    for raw_k, val in list(sec.items()):
+        if not isinstance(raw_k, str):
+            continue
+        canon = raw_k.strip().lower().replace("_", "-")
+        if canon == "control-vector":
+            if isinstance(val, str) and val:
+                sec[raw_k] = norm_one(val)
+            elif isinstance(val, list):
+                sec[raw_k] = [norm_one(x) if isinstance(x, str) and x else x for x in val]
+        elif canon == "control-vector-scaled":
+            if isinstance(val, str) and val:
+                sec[raw_k] = norm_scaled(val)
+            elif isinstance(val, list):
+                sec[raw_k] = [norm_scaled(x) for x in val]
+        elif canon in path_keys:
+            if isinstance(val, str) and val:
+                sec[raw_k] = norm_one(val)
+            elif isinstance(val, list):
+                sec[raw_k] = [norm_one(x) if isinstance(x, str) and x else x for x in val]
+
 with open(src, "r", encoding="utf-8") as f:
     data = json.load(f)
-m = data["models"][0]
+norm_section(data)
+norm_section(data.get("server"))
+norm_section(data.get("engine"))
+for entry in (data.get("models") or []):
+    norm_section(entry)
+
+if isinstance(data.get("models"), list) and data["models"] and isinstance(data["models"][0], dict):
+    m = data["models"][0]
+elif isinstance(data.get("engine"), dict):
+    m = data["engine"]
+else:
+    m = data
+
+def find_key(sec, target_canon):
+    for k in list(sec.keys()):
+        if isinstance(k, str) and k.strip().lower().replace("_", "-") == target_canon:
+            return k
+    return None
+
 if model:
-    m["model"] = os.path.abspath(model)
-    if "expert-profile-save" in m:
-        m["expert-profile-save"] = m["model"] + ".prof"
-    # If default shared ple-model is missing on an alternate host, check sibling GSQ pack or fall back to trunk
-    if not ple_model and "ple-model" in m and not os.path.isfile(m["ple-model"]):
-        sib = pathlib.Path(m["model"]).parent / os.path.basename(m["ple-model"])
+    mk = find_key(m, "model") or "model"
+    m[mk] = os.path.abspath(model)
+    eps_k = find_key(m, "expert-profile-save")
+    if eps_k is not None:
+        m[eps_k] = m[mk] + ".prof"
+    ple_k = find_key(m, "ple-model")
+    if not ple_model and ple_k is not None and isinstance(m.get(ple_k), str) and not os.path.isfile(m[ple_k]):
+        sib = pathlib.Path(m[mk]).parent / os.path.basename(m[ple_k])
         if sib.is_file():
-            m["ple-model"] = str(sib)
+            m[ple_k] = str(sib)
         else:
-            m.pop("ple-model", None)
+            m.pop(ple_k, None)
+ple_k = find_key(m, "ple-model")
 if ple_model == "self":
-    m.pop("ple-model", None)
+    if ple_k is not None:
+        m.pop(ple_k, None)
 elif ple_model:
-    m["ple-model"] = os.path.abspath(ple_model)
+    m[ple_k or "ple-model"] = os.path.abspath(ple_model)
 with open(dst, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2, ensure_ascii=False)
 PYEOF

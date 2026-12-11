@@ -405,7 +405,7 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
 BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
 if [[ "$TESTING_FLAG" == "ON" ]]; then
   BUILD_TARGETS+=(
-    model_file_test conversation_cache_test conversation_store_test
+    model_file_test conversation_cache_test conversation_memory_test conv_cache_test shipped_profiles_test conversation_store_test
     conversation_validation_test
     reply_rows_test conversation_transfer_test loan_moves_test
     conversation_snapshot_test prompt_split_state_test
@@ -419,8 +419,8 @@ if [[ "$TESTING_FLAG" == "ON" ]]; then
     prefill_mmq_kq_test prefill_mmq_iq1s_test
     qsa_parity qsa_scores_parity dual_dflash2_plan_test v20_fix1_host_test qsa_topk_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
     kv_stream_parity qsa_dec_fused_parity qsa_prompt_attn_parity qsa_seg_parity qsa_mid_parity
-    gdn_seg_split_parity dense_ops_parity dense_tc_parity shared_expert_parity
-    route_window_parity dec_gdn_parity gr_parity hc8_parity hc_fused_parity q6k_head_parity q6k_vhead_parity q80_vhead_parity
+    gdn_seg_split_parity dense_ops_parity dense_tc_parity bf16_gemv_parity gqa_attn_parity shared_expert_parity
+    rope_parity route_window_parity dec_gdn_parity gr_parity hc8_parity hc_fused_parity q6k_head_parity q6k_vhead_parity q80_vhead_parity
     native_grouped_parity qsa_dec_attn_parity dec_moe_parity
   )
 fi
