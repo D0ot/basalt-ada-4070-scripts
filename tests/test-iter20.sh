@@ -18,7 +18,7 @@
 #            - Dual structured code (code + code), dual conversation (conv + conv), asymmetric mixed (code + prose)
 #            - ov_active overlapped background ~12K-token prefill while partner slot decodes (deferred DFlash2 commit test)
 #            - /v1/vram dynamic resize, /v1/trim .bcs flush, and --idle-sleep 4 SLEEP -> WAKE lifecycle
-#   Stage 4: Synthesizes docs/basalt_ada_test_results_iteration20.md
+#   Stage 4: Synthesizes docs/reports/basalt_ada_test_results_iteration20_<scripts_sha12>_<basalt_sha12>.md
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,7 +74,11 @@ BUILD_IF_MISSING=0
 ALLOW_STALE_BUILD=0
 USER_OUT_MD=0
 REPARSE_DIR=""
-OUT_MD="$ROOT/docs/basalt_ada_test_results_iteration20.md"
+ENGINE_BR="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)"
+ENGINE_SHA="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+SCRIPTS_BR="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)"
+SCRIPTS_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+OUT_MD="$ROOT/docs/reports/basalt_ada_test_results_iteration20_${SCRIPTS_SHA}_${ENGINE_SHA}.md"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/tmp/basalt-iter20-results-$STAMP"
 
@@ -127,7 +131,7 @@ Options:
   --skip-http               Skip Stage 3 live HTTP *-dual concurrent matrix, ov_active & lifecycle suite
   --port <PORT>             Temporary local port for HTTP benchmarks (default: 18099)
   --reparse <DIR>           Re-generate Markdown report from an existing /tmp/basalt-iter20-results-* dir
-  --out <FILE.md>           Output Markdown report path (default: docs/basalt_ada_test_results_iteration20.md)
+  --out <FILE.md>           Output Markdown report path (default: docs/reports/basalt_ada_test_results_iteration20_<scripts12>_<engine12>.md)
   -h, --help                Show this help
 EOF
 }
@@ -421,6 +425,7 @@ if http_jsonl.exists() and http_jsonl.read_text(encoding="utf-8").strip():
         )
     lines.append("")
 
+dst.parent.mkdir(parents=True, exist_ok=True)
 dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
 print(f"Synthesized report: {dst}")
 PYEOF
@@ -430,6 +435,17 @@ if [[ -n "$REPARSE_DIR" ]]; then
   if [[ ! -d "$REPARSE_DIR" ]]; then
     echo "ERROR: --reparse directory not found: $REPARSE_DIR" >&2
     exit 1
+  fi
+  if [[ "$USER_OUT_MD" -eq 0 && -f "$REPARSE_DIR/meta.json" ]]; then
+    _rep_pair="$("$PY" - "$REPARSE_DIR/meta.json" "$SCRIPTS_SHA" "$ENGINE_SHA" <<'PYMETA'
+import json, pathlib, sys
+m = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+s = (m.get("scripts_sha") or sys.argv[2])[:12]
+e = (m.get("engine_sha") or sys.argv[3])[:12]
+print(f"{s}_{e}")
+PYMETA
+)"
+    OUT_MD="$ROOT/docs/reports/basalt_ada_test_results_iteration20_${_rep_pair}.md"
   fi
   synthesize_report "$REPARSE_DIR" "$OUT_MD" "$RUNNER"
   exit 0
@@ -456,10 +472,7 @@ kill_active_server() {
   sleep 1
 }
 
-ENGINE_BR="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)"
-ENGINE_SHA="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
-SCRIPTS_BR="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)"
-SCRIPTS_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+
 
 if [[ "$STAGE0_ONLY" -eq 0 ]]; then
   _built_sha=""

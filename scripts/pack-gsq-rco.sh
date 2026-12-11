@@ -21,8 +21,10 @@ WORKERS="${WORKERS:-16}"
 DRY_RUN=0
 FORCE=0
 SKIP_UNIT_TESTS=0
-REPORT_MD="$ROOT/docs/basalt_ada_gsq_model_prep_report.md"
-MANIFEST_JSON="$ROOT/docs/basalt_ada_gsq_model_prep_manifest.json"
+_PACK_SCRIPTS_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+_PACK_ENGINE_SHA="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+REPORT_MD="$ROOT/docs/reports/basalt_ada_gsq_model_prep_report_${_PACK_SCRIPTS_SHA}_${_PACK_ENGINE_SHA}.md"
+MANIFEST_JSON="$ROOT/docs/reports/basalt_ada_gsq_model_prep_manifest_${_PACK_SCRIPTS_SHA}_${_PACK_ENGINE_SHA}.json"
 
 usage() {
   cat <<'EOF'

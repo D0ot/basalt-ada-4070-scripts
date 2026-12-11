@@ -30,7 +30,9 @@ DRY_RUN_ONLY=0
 SKIP_BENCH=0
 SKIP_DUAL=0
 WITH_IQ4_BENCH=0
-OUT_MD="$ROOT/docs/basalt_ada_mtp_v2_eval_report.md"
+SCRIPTS_SHA_DEF="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+ENGINE_SHA_DEF="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+OUT_MD="$ROOT/docs/reports/basalt_ada_mtp_v2_eval_report_${SCRIPTS_SHA_DEF}_${ENGINE_SHA_DEF}.md"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/tmp/basalt-mtp-v2-$STAMP"
 ACTIVE_SRV_PID=""
@@ -85,6 +87,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+mkdir -p "$(dirname "$OUT_MD")"
 export LD_LIBRARY_PATH="/opt/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$WORK_DIR" "$(dirname "$OUT_MD")"
 

@@ -1,6 +1,6 @@
 # Basalt-Ada Local Workspace (`Qwen4-35B-A3B` · `iter/v20`)
 
-本目录为本地工作站（**NVIDIA GeForce RTX 4070 12 GB [`sm_89`, 46 SMs, `11,901 MHz` GDDR6X] + AMD Ryzen 9 9950X + 64 GB DDR5-6000**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（CUDA 13.2 / GCC 15.3，基于 `KurrynDev13/Basalt-Ada@620095845f86` + **Iteration 20 收敛的 51 枚正交纯文本主题补丁栈** `patch/0001..0051`）统一启动脚本、确定性验收套件与 **12 套正交场景化预设配置**（`256K / 512K / 1M / dual`）。全线默认锁定 `"vision": "off"`、**100% 严格无损 `relaxed-drafting = 0.0`**，以及统一外部共享 `Q8_0` Engram 表（`"ple-io": "direct"` + `"ple-row-cache": 4194304` 约 `544 MiB` 行缓存，单包省 `~14–20 GiB` 主机内存且零解码退化）：
+本目录为本地工作站（**NVIDIA GeForce RTX 4070 12 GB [`sm_89`, 46 SMs, `11,901 MHz` GDDR6X] + AMD Ryzen 9 9950X + 64 GB DDR5-6000**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（CUDA 13.2 / GCC 15.3，基于 `KurrynDev13/Basalt-Ada@620095845f86` + **Iteration 20 收敛的 58 枚正交纯文本主题补丁栈** `patch/0001..0058`）统一启动脚本、确定性验收套件与 **12 套正交场景化预设配置**（`256K / 512K / 1M / dual`）。全线默认锁定 `"vision": "off"`、**100% 严格无损 `relaxed-drafting = 0.0`**，以及统一外部共享 `Q8_0` Engram 表（`"ple-io": "direct"` + `"ple-row-cache": 4194304` 约 `544 MiB` 行缓存，单包省 `~14–20 GiB` 主机内存且零解码退化）：
 
 - **`GSQ-RCO-IQ3_XXS + 共享 Q8_0 Engram`**（API 别名 `qwen4-35b-a3b-gsq-rco-iq3_xxs`）：高驻留超长上下文、开放思考与双并发主力包（3.25-bpw RCO 异构专家）。
   - 单流 `512K`（`nvfp4 + fp32` 索引）：常驻 **`7,549` 个显存热专家槽**，`pp16384 = 7,161 tok/s`，严格无损 `tg struct = 529.2` / `conv = 277.4` / `prose = 225.8 tok/s`。
@@ -13,19 +13,20 @@
 
 相关文档索引：
 - 开发构建、双仓版本对齐规范与维护红线：[AGENT.md](./AGENT.md)
-- 从零读懂 Qwen4-35B-A3B 架构、Basalt-Ada 与 `0001..0051` CUDA 补丁栈学习手册：[docs/qwen4_basalt_from_zero_guide.md](./docs/qwen4_basalt_from_zero_guide.md)
+- 从零读懂 Qwen4-35B-A3B 架构、Basalt-Ada 与 `0001..0058` CUDA 补丁栈学习手册：[docs/qwen4_basalt_from_zero_guide.md](./docs/qwen4_basalt_from_zero_guide.md)
 - 能力防退化与最初上游根基线（`620095845f86`）跨代 KLD/PPL 回溯验收指南：[docs/basalt_ada_capability_and_historical_guard.md](./docs/basalt_ada_capability_and_historical_guard.md)
 - 无根 Podman 双容器隔离开发与访客 GPU 共享指南：[container/README.md](./container/README.md)
-- **Iteration 20 (`iter/v20`) `sm_89` 原生单拍 16 行验证核与微架构深调**：[方案规划](./docs/basalt_ada_deployment_plan_iteration20.md) · [实施与缺陷闭环报告](./docs/basalt_ada_implementation_report_iteration20.md) · [官测结果账本](./docs/basalt_ada_test_results_iteration20.md)
+- **Iteration 20 (`iter/v20`) `sm_89` 原生单拍 16 行验证核与微架构深调**：[方案规划](./docs/basalt_ada_deployment_plan_iteration20.md) · [实施与缺陷闭环报告](./docs/basalt_ada_implementation_report_iteration20.md) · [最新 `69/69` 实测账本 (`f99cab019227_483a7d59daed`)](./docs/reports/basalt_ada_test_results_iteration20_f99cab019227_483a7d59daed.md) · [初版官测账本](./docs/basalt_ada_test_results_iteration20.md)
 - 近期核心迭代归档：
   - **Iter 19**（双槽 16 行无损 `DFlash2` 并发解码）：[方案](./docs/basalt_ada_deployment_plan_iteration19.md) · [报告](./docs/basalt_ada_implementation_report_iteration19.md) · [结果](./docs/basalt_ada_test_results_iteration19.md)
   - **Iter 18**（单趟 BF16 MMA 稀疏打分 + 2048×512 v2 融合 MoE 预填充）：[方案](./docs/basalt_ada_deployment_plan_iteration18.md) · [结果](./docs/basalt_ada_test_results_iteration18.md)
   - **Iter 17**（原生 `1M` 双层流式 KV + 128K 热窗）：[方案](./docs/basalt_ada_deployment_plan_iteration17.md) · [结果](./docs/basalt_ada_test_results_iteration17.md)
   - **Iter 16**（多槽未旋转 NVFP4 批窗口 + 异步 TTFT 归还）：[方案](./docs/basalt_ada_deployment_plan_iteration16.md) · [报告](./docs/basalt_ada_implementation_report_iteration16.md) · [结果](./docs/basalt_ada_test_results_iteration16.md)
   - **Iter 15**（原生未旋转 NVFP4 KV + `cp.async` 预填充 + 能力守卫）：[方案](./docs/basalt_ada_deployment_plan_iteration15.md) · [报告](./docs/basalt_ada_implementation_report_iteration15.md) · [能力报告](./docs/basalt_ada_capability_guard_report_iteration15.md)
-  - **Iter 14**（独立共享 `Q8_0` Engram 表 + `4M` Direct 行缓存）：[方案](./docs/basalt_ada_deployment_plan_iteration14.md) · [报告](./docs/basalt_ada_implementation_report_iteration14.md)
-  - **Iter 13**（窄窗 `gu2/sub8` 预取 + Monolithic DFlash2 Graph）：[方案](./docs/basalt_ada_deployment_plan_iteration13.md) · [报告](./docs/basalt_ada_implementation_report_iteration13.md)
-  - **早期归档**：[Iter 12](./docs/basalt_ada_implementation_report_iteration12.md) · [MTP v2 实测](./docs/basalt_ada_mtp_v2_eval_report.md) · [Iter 11](./docs/basalt_ada_implementation_report_iteration11.md) · [Iter 10-GSQ](./docs/basalt_ada_implementation_report_iteration10_gsq.md) · [Iter 10](./docs/basalt_ada_implementation_report_iteration10.md) · [Iter 9](./docs/basalt_ada_implementation_report_iteration9.md) · [Iter 8](./docs/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/basalt_ada_implementation_report_iteration7.md) · [上游 PR 路线图](./docs/upstream_pr_roadmap_v12.md)
+  - **`v15` 前历史归档（`./docs/archive/`）**：
+    - **Iter 14**（独立共享 `Q8_0` Engram 表 + `4M` Direct 行缓存）：[方案](./docs/archive/basalt_ada_deployment_plan_iteration14.md) · [报告](./docs/archive/basalt_ada_implementation_report_iteration14.md)
+    - **Iter 13**（窄窗 `gu2/sub8` 预取 + Monolithic DFlash2 Graph）：[方案](./docs/archive/basalt_ada_deployment_plan_iteration13.md) · [报告](./docs/archive/basalt_ada_implementation_report_iteration13.md)
+    - **早期归档（`v1`–`v12`）**：[Iter 12](./docs/archive/basalt_ada_implementation_report_iteration12.md) · [MTP v2 实测](./docs/archive/basalt_ada_mtp_v2_eval_report.md) · [Iter 11](./docs/archive/basalt_ada_implementation_report_iteration11.md) · [Iter 10-GSQ](./docs/archive/basalt_ada_implementation_report_iteration10_gsq.md) · [Iter 10](./docs/archive/basalt_ada_implementation_report_iteration10.md) · [Iter 9](./docs/archive/basalt_ada_implementation_report_iteration9.md) · [Iter 8](./docs/archive/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/archive/basalt_ada_implementation_report_iteration7.md) · [上游 PR 路线图](./docs/archive/upstream_pr_roadmap_v12.md)
 
 ## 1. 快速开始
 
@@ -89,8 +90,8 @@ curl -s http://127.0.0.1:8080/v1/status
 ./build-basalt.sh v20 --testing
 
 # 2. 运行 Iteration 20 四阶段确定性门禁（23 项单测/0B 栈审计 + 10 组双槽贪心逐位 + 单流 512K + 实盘 HTTP 双并发）
-./tests/test-iter20.sh --stage0-only   # 仅跑离线配置、40 补丁审计与 Python 自检（<20 秒，不占 GPU）
-./tests/test-iter20.sh                 # 完整四阶段硬件验收（自动合成 docs/basalt_ada_test_results_iteration20.md）
+./tests/test-iter20.sh --stage0-only   # 仅跑离线配置、58 补丁审计、静态门禁与单测自检（不占 GPU）
+./tests/test-iter20.sh                 # 完整四阶段硬件验收（自动合成 docs/reports/basalt_ada_test_results_iteration20_<scripts12>_<engine12>.md）
 
 # 3. 跨代能力防退化与全词表 KLD/PPL 验收 / 有损 relaxed-drafting 独立精度评测
 ./tests/test-capability-guard.py --self-test

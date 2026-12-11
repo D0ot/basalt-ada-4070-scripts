@@ -1672,11 +1672,25 @@ def main() -> int:
     work_dir = Path(args.work_dir).resolve() if args.work_dir else Path(f"/tmp/basalt-cap-guard-{args.build}-{args.tier}-{ts_tag}")
     work_dir.mkdir(parents=True, exist_ok=True)
 
+    def _git_sha12(repo: Path) -> str:
+        r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True)
+        return r.stdout.strip()[:12] if r.returncode == 0 and r.stdout.strip() else "unknown"
+
+    scripts_sha12 = _git_sha12(root_dir)
+    engine_sha12 = ""
+    binfo = engine_bin.parent / "BUILD_INFO.txt"
+    if binfo.is_file():
+        m_ec = re.search(r"^engine_commit=([0-9a-fA-F]{12})", binfo.read_text(encoding="utf-8", errors="replace"), flags=re.M)
+        if m_ec:
+            engine_sha12 = m_ec.group(1)[:12]
+    if not engine_sha12:
+        engine_sha12 = _git_sha12(basalt_dir if basalt_dir.exists() else root_dir.parent / "Basalt-Ada")
+
     ref_suffix = f"_vs_{ref_engine_bin.parent.name}_{args.ref_kv}" if ref_engine_bin else ""
     out_md = (
         Path(args.out_md).resolve()
         if args.out_md
-        else (root_dir / "docs" / f"basalt_ada_capability_guard_{args.build}_{args.tier}{ref_suffix}.md")
+        else (root_dir / "docs" / "reports" / f"basalt_ada_capability_guard_{args.build}_{args.tier}{ref_suffix}_{scripts_sha12}_{engine_sha12}.md")
     )
     out_json = (
         Path(args.out_json).resolve()

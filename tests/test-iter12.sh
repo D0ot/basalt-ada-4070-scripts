@@ -42,7 +42,9 @@ WITH_LONGCTX=0
 TEST_DUAL=1
 BUILD_IF_MISSING=0
 REPARSE_DIR=""
-OUT_MD="$ROOT/docs/basalt_ada_test_results_iteration12.md"
+SCRIPTS_SHA_DEF="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+ENGINE_SHA_DEF="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+OUT_MD="$ROOT/docs/reports/basalt_ada_test_results_iteration12_${SCRIPTS_SHA_DEF}_${ENGINE_SHA_DEF}.md"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/tmp/basalt-iter12-results-$STAMP"
 

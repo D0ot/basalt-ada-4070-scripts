@@ -1445,9 +1445,28 @@ def main() -> int:
     ap.add_argument("--ledger-tokens", type=int, default=32768, help="Approximate prompt length for multi-hop ledger tasks (default: 32768)")
     ap.add_argument("--quick", action="store_true", help="Fast smoke evaluation (rds=0.0,0.35,0.20, 2 seeds, 4 C++ tasks, 2 ledgers)")
     ap.add_argument("--compiler", default="", help="C++20 compiler binary (auto-detects g++-15 or g++)")
-    ap.add_argument("--out-md", default=str(ROOT_DIR / "docs" / "basalt_ada_relaxed_drafting_eval_v12.md"))
-    ap.add_argument("--out-json", default=str(ROOT_DIR / "docs" / "basalt_ada_relaxed_drafting_eval_v12.json"))
+    ap.add_argument("--out-md", default="", help="Output Markdown report path (default: docs/reports/basalt_ada_relaxed_drafting_eval_<build>_<mode>_<scripts12>_<engine12>.md)")
+    ap.add_argument("--out-json", default="", help="Output JSON report path (default: matching .json in docs/reports/)")
     args = ap.parse_args()
+
+    def _git_sha12(repo: Path) -> str:
+        r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True)
+        return r.stdout.strip()[:12] if r.returncode == 0 and r.stdout.strip() else "unknown"
+
+    _bdir_repo = ROOT_DIR / "Basalt-Ada"
+    if not (_bdir_repo / ".git").exists() and (ROOT_DIR.parent / "Basalt-Ada" / ".git").exists():
+        _bdir_repo = ROOT_DIR.parent / "Basalt-Ada"
+    _s_sha12 = _git_sha12(ROOT_DIR)
+    _e_sha12 = _git_sha12(_bdir_repo)
+    _binfo = _bdir_repo / f"build-{args.build.removeprefix('build-')}" / "BUILD_INFO.txt"
+    if _binfo.is_file():
+        _m = re.search(r"^engine_commit=([0-9a-fA-F]{12})", _binfo.read_text(encoding="utf-8", errors="replace"), flags=re.M)
+        if _m:
+            _e_sha12 = _m.group(1)[:12]
+    if not args.out_md:
+        args.out_md = str(ROOT_DIR / "docs" / "reports" / f"basalt_ada_relaxed_drafting_eval_{args.build}_{args.mode}_{_s_sha12}_{_e_sha12}.md")
+    if not args.out_json:
+        args.out_json = str(Path(args.out_md).with_suffix(".json"))
 
     gxx = args.compiler or shutil.which("g++-15") or shutil.which("g++")
     if not gxx:
