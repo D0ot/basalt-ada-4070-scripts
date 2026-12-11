@@ -1,0 +1,148 @@
+From cc8ebcaab528b2e4b45317e82e71826b2d016a5d Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 18:24:04 +0000
+Subject: [PATCH] fix(convert,qwen4exp): merge mtp dense conversion records,
+ drop dead IQ3_S guards, and align q80_vhead comments
+
+- tools/convert: append `mtp_gguf[0].records` to `meta.conversions.tensors`
+  in `convert.py` to close the container contract between `S.Dense(only=in_mtp)`
+  and `verify_pack.py` (`mtp/dense` conversion verification), and lock it with
+  an end-to-end `form_table` unit test in `test_convert_hy4flash.py`.
+- tests/qwen4exp: remove all three always-true `c.type == 21`
+  `dense_tc_supported` branches from `parity()`, `edge_scale_parity()`, and
+  `pair_parity()` in `dense_tc_parity.cpp`.
+- include/qwen4exp: update `q80_vhead.hpp` doc comments on `q80p_mmvq` and
+  `q80p_vhead` to state `1..16` single-GPU (no link) vs `1..8` 2-GPU split-link
+  column bounds consistently with `q80p_supported`.
+---
+ .../models/qwen4exp/kernels/q80_vhead.hpp     |  7 ++--
+ .../qwen4exp/kernels/dense_tc_parity.cpp      | 12 +------
+ tools/convert/convert.py                      |  2 +-
+ tools/convert/test_convert_hy4flash.py        | 32 +++++++++++++++++++
+ 4 files changed, 38 insertions(+), 15 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp b/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
+index 39a23c5..6ed8618 100644
+--- a/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
++++ b/include/basalt/models/qwen4exp/kernels/q80_vhead.hpp
+@@ -1,4 +1,4 @@
+-// include/basalt/models/qwen4exp/kernels/q80_vhead.hpp - a Q8_0 output head (n_in 2560) held as bit planes, its exact kernels and its
++// include/basalt/models/qwen4exp/kernels/q80_vhead.hpp - a Q8_0 output head (n_in 2048 or 2560) held as bit planes, its exact kernels and its
+ // two-stage verify head.
+ //
+ // The planes: a row keeps its 2720 bytes, laid out as the 80 block scales (fp16), then for every code u = q + 128 its
+@@ -25,7 +25,7 @@ bool q80p_supported(int n_in, int ncols);
+ void q80p_pack(void* rows, int64_t n, void* stream, int n_in = 2560);
+ /// Planes back to Q8_0 rows, in place.
+ void q80p_unpack(void* rows, int64_t n, void* stream, int n_in = 2560);
+-/// Every row exact: y[j * n_out + r] = row r . column j, the bits of native_mmvq on the Q8_0 rows.
++/// Every row exact (1..16 columns): y[j * n_out + r] = row r . column j, the bits of native_mmvq on the Q8_0 rows.
+ void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+ /// One column: y[r] = row rows[r] . x, the same bits; a negative entry reads row 0.
+ void q80p_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
+@@ -35,7 +35,8 @@ void q80p_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1
+ bool q80p_mmvq_rows_multi(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in,
+                           int n_rows, int ncols, void* stream);
+ 
+-/// The two-stage head over 1..8 columns.  `k` (device): the exact list's length, 1..64; 0 runs every row exactly.
++/// The two-stage head over 1..16 columns (single-GPU, no link) or 1..8 columns (2-GPU split with `link_pub`/`link_sub`).
++/// `k` (device): the exact list's length, 1..64; 0 runs every row exactly.
+ /// `scratch`: q80p_vhead_scratch_bytes(), zeroed once before first use (each call leaves it zeroed).
+ /// `n_screen` (two-stage only): the rows [0, n_screen) are screened and scored as above; the entries of rows
+ /// [n_screen, n_out) are set to -inf, for another card's share of the head.  `link_pub` / `link_sub`: the split's link
+diff --git a/tests/models/qwen4exp/kernels/dense_tc_parity.cpp b/tests/models/qwen4exp/kernels/dense_tc_parity.cpp
+index 637e4b4..1e117b4 100644
+--- a/tests/models/qwen4exp/kernels/dense_tc_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dense_tc_parity.cpp
+@@ -256,11 +256,6 @@ bool parity(const Case& c, cudaStream_t s) {
+         return false;
+     cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+     cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+-    if (c.type == 21 && !basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, dw)) {
+-        std::printf("%-12s %5d x %5d  skipped: shape outside the one-tile path on this device\n", c.name, c.n_in, c.n_out);
+-        cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(yt);
+-        return true;
+-    }
+     cudaDeviceSynchronize();
+     basalt::kernels::native_quantize_q8_1(dx, xq, c.n_in, TM, s);
+     for (int j = 0; j < TM; ++j)
+@@ -350,10 +345,6 @@ bool edge_scale_parity(cudaStream_t s) {
+             return false;
+         cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+-        if (c.type == 21 && !basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, dw)) {
+-            cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(yt);
+-            continue;
+-        }
+         cudaDeviceSynchronize();
+         basalt::kernels::native_quantize_q8_1(dx, xq, c.n_in, TM, s);
+         for (int j = 0; j < TM; ++j)
+@@ -443,8 +434,7 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
+         }
+         const double rms = std::sqrt(sd / std::max(sr, 1e-300));
+         bool k = bits == 0 && rms < 1e-3;
+-        if (c.type != 21 || basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, m == 0 ? dwa : dwb))
+-            k = check_against_fp64(c, wc, xq, qcol, got.data(), g16, ref.data(), TM, "pair") && k;
++        k = check_against_fp64(c, wc, xq, qcol, got.data(), g16, ref.data(), TM, "pair") && k;
+         uint64_t h = 1469598103934665603ull;   // FNV-1a of the 16-column output
+         const uint8_t* hb = reinterpret_cast<const uint8_t*>(g16);
+         for (std::size_t i = 0; i < (std::size_t) TM * c.n_out * 4; ++i) h = (h ^ hb[i]) * 1099511628211ull;
+diff --git a/tools/convert/convert.py b/tools/convert/convert.py
+index d816d84..df32faa 100644
+--- a/tools/convert/convert.py
++++ b/tools/convert/convert.py
+@@ -695,7 +695,7 @@ def convert(a) -> None:
+                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
+                                    "bytes": nb, "offset": tensor_offsets[n]}
+                                for n, _, _, nb, t in tensors}, **own_entries},
+-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
++                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records + (mtp_gguf[0].records if mtp_gguf is not None else [])},
+                 "license": arch.license(kv),
+                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
+                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
+diff --git a/tools/convert/test_convert_hy4flash.py b/tools/convert/test_convert_hy4flash.py
+index 075003f..6d64927 100644
+--- a/tools/convert/test_convert_hy4flash.py
++++ b/tools/convert/test_convert_hy4flash.py
+@@ -317,6 +317,38 @@ class Hy4FlashTest(unittest.TestCase):
+         mw.close()
+         self.assertFalse(verify_pack.verify(str(bad_pack), str(q_gguf)))
+ 
++    def test_mtp_dense_conversion_records_close_container_contract(self):
++        from unittest import mock
++        import arch as A
++        from gguf_reader import GGUFFile
++        g0 = GGUFFile(self.gguf)
++        raw = self.gguf.read_bytes()
++        gw = GGUFWriter()
++        for k, v in g0.metadata.items():
++            if isinstance(v, int) and not isinstance(v, bool):
++                gw.add(k, v, "u32")
++            elif isinstance(v, list) and v and isinstance(v[0], int):
++                ty = "array:u64" if any(k.endswith(s) for s in ("multipliers", "offsets", "sizes")) else "array:u32"
++                gw.add(k, v, ty)
++            else:
++                gw.add(k, v)
++        f16_eh = np.linspace(-0.5, 0.5, 64, dtype="<f2").tobytes()
++        for t in g0.tensors:
++            if t.name == "blk.3.nextn.eh_proj.weight":
++                gw.add_raw(t.name, [16, 4], "F16", f16_eh)
++            else:
++                nb = t.expected_bytes()
++                gw.add_raw(t.name, t.shape, t.type_name, raw[g0.data_start + t.offset:g0.data_start + t.offset + nb])
++        f16_gguf = gw.write(self.t / "hy-mtp-f16.gguf")
++        out_pack = self.t / "out-mtp-conv.basalt"
++        hy_arch = A.for_architecture("hy_v4_flash")
++        with mock.patch.object(hy_arch, "form_table", {"nextn.eh_proj.weight": "BF16"}):
++            convert.convert(self.args(gguf=[str(f16_gguf)], out=str(out_pack), compat_bf16=True))
++            m = ModelFile(str(out_pack))
++            conv_names = {r["name"] for r in json.loads(m.read("meta"))["conversions"]["tensors"]}
++            self.assertIn("blk.3.nextn.eh_proj.weight", conv_names)
++            self.assertTrue(verify_pack.verify(str(out_pack), str(f16_gguf)))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+-- 
+2.39.5
+
