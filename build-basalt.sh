@@ -397,11 +397,10 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   -DBUILD_TESTING="$TESTING_FLAG" \
   "-DBASALT_MODELS=${MODELS}"
 
-# When BUILD_TESTING=ON, upstream CMakeLists.txt omits model_qwen4exp_engine on 2560-dim-only
-# targets (prefill_fused_moe_test, mid_chain_parity) under Linux GNU ld
-# (unresolved basalt::core::active_geometry()). Build shipped binaries + Qwen4-35B-A3B's complete
-# linkable unit, PLE/Direct-IO, NVFP4/FP8-Indexer, BF16-MMA/Partitioned-TopK, v2 2048x512 Fused-IQ,
-# and CUDA prefill/decode parity suite explicitly.
+# Build shipped binaries + the complete Qwen4-35B-A3B / Flash-Next unit, CPU SIMD, PLE/Direct-IO,
+# NVFP4/FP8-Indexer, BF16-MMA, Fused-IQ/MoE, and sm_89 CUDA prefill/decode/head parity suite
+# (patch/0052 fixes model_qwen4exp_engine linkage across mid_chain_parity/prefill_fused_moe_test/etc.
+# and enforces maximum_single <= 288 B kernel stack at build time).
 BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
 if [[ "$TESTING_FLAG" == "ON" ]]; then
   BUILD_TARGETS+=(
@@ -412,15 +411,18 @@ if [[ "$TESTING_FLAG" == "ON" ]]; then
     nvfp4_idx_fp8_host_test
     qwen4exp_ple_io_test qwen4exp_pin_plan_test qwen4exp_kv_batch_test qwen4exp_tier_rank_test
     expert_cache_seg_start_test expert_cache_segmented_test
-    prefill_layout_test prefill_fused_iq_test sampler_parity quantize_act_parity iq_parity iq_multi_parity
+    prefill_layout_test prefill_fused_iq_test prefill_fused_moe_test
+    sampler_parity logprobs_parity elementwise_parity dequant_f16_parity quantize_act_parity iq_parity iq_multi_parity
     grammar_guard_test iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
     draft_policy_test platform_system_test tokenizer_test
-    ple_reader_test ple_q5_1_parity ple_bf16_parity
+    ple_reader_test ple_reader_ram_test ple_q5_1_parity ple_bf16_parity ple_win_parity ple_key_rows_parity
     prefill_mmq_kq_test prefill_mmq_iq1s_test
     qsa_parity qsa_scores_parity dual_dflash2_plan_test v20_fix1_host_test qsa_topk_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
     kv_stream_parity qsa_dec_fused_parity qsa_prompt_attn_parity qsa_seg_parity qsa_mid_parity
     gdn_seg_split_parity dense_ops_parity dense_tc_parity bf16_gemv_parity gqa_attn_parity shared_expert_parity
-    rope_parity route_window_parity dec_gdn_parity gr_parity hc8_parity hc_fused_parity q6k_head_parity q6k_vhead_parity q80_vhead_parity
+    rope_parity route_window_parity dec_gdn_parity gr_parity hc8_parity hc_fused_parity
+    mid_chain_parity mid_chain_hold cvec_parity s2_expert_grouped_parity
+    q5k_head_parity q6k_head_parity q6k_vhead_parity q80_vhead_parity
     native_grouped_parity qsa_dec_attn_parity dec_moe_parity
   )
 fi

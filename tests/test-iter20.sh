@@ -64,6 +64,7 @@ RUNNER="${RUNNER:-manual}"
 TEST_PORT="${TEST_PORT:-18099}"
 QUICK=0
 WITH_Q5=1
+SKIP_STAGE0=0
 SKIP_PARITY=0
 SKIP_BENCH=0
 SKIP_SOLO=0
@@ -79,12 +80,15 @@ WORK_DIR="/tmp/basalt-iter20-results-$STAMP"
 if [[ "${STAGE:-}" == "0" || "${STAGE:-}" == "stage0" ]]; then
   STAGE0_ONLY=1
 elif [[ "${STAGE:-}" == "1" || "${STAGE:-}" == "stage1" ]]; then
+  SKIP_STAGE0=1
   SKIP_BENCH=1
   SKIP_HTTP=1
 elif [[ "${STAGE:-}" == "2" || "${STAGE:-}" == "stage2" ]]; then
+  SKIP_STAGE0=1
   SKIP_PARITY=1
   SKIP_HTTP=1
 elif [[ "${STAGE:-}" == "3" || "${STAGE:-}" == "stage3" ]]; then
+  SKIP_STAGE0=1
   SKIP_PARITY=1
   SKIP_BENCH=1
 fi
@@ -112,7 +116,8 @@ Options:
   -r, --reps <N>            basalt-bench repetitions per run (default: 2; 1st=cold, 2nd=warm)
   --runner <WHO>            Record execution actor: manual (default) or agent
   --min-vram <MiB>          Minimum free GPU VRAM required before touching GPU (default: 11000)
-  --stage0-only             Run offline Stage 0 config/patch/unit checks only and exit
+  --stage0-only             Run offline Stage 0 config/patch/static/unit checks only and exit
+  --skip-stage0             Skip Stage 0 offline config/patch/static/unit checks
   --skip-parity             Skip Stage 1 unit, CUDA parity & cuobjdump stack-frame gates
   --skip-bench              Skip Stage 2 batch_identity & solo basalt-bench suite
   --skip-solo               Skip only the solo 512K basalt-bench arm inside Stage 2
@@ -139,6 +144,7 @@ while [[ $# -gt 0 ]]; do
     --runner) RUNNER="${2:?--runner requires manual or agent}"; shift 2 ;;
     --min-vram) MIN_FREE_MIB="${2:?--min-vram requires MiB}"; shift 2 ;;
     --stage0-only) STAGE0_ONLY=1; shift ;;
+    --skip-stage0) SKIP_STAGE0=1; shift ;;
     --skip-parity) SKIP_PARITY=1; shift ;;
     --skip-bench) SKIP_BENCH=1; shift ;;
     --skip-solo) SKIP_SOLO=1; shift ;;
@@ -208,6 +214,17 @@ find_test_bin() {
   if [[ -d "$BUILD_DIR" ]]; then
     find "$BUILD_DIR" -maxdepth 4 -type f -executable -name "$name" 2>/dev/null | head -n 1 || true
   fi
+}
+
+require_test_bin() {
+  local name="$1"
+  local bin
+  bin="$(find_test_bin "$name")"
+  if [[ -z "$bin" ]]; then
+    echo "ERROR: Required Stage 1 test binary '$name' missing in $BUILD_DIR (fail-closed)" >&2
+    exit 1
+  fi
+  echo "$bin"
 }
 
 CUDA_ROOT="$(detect_cuda_root)"
@@ -513,6 +530,32 @@ run_gate() {
   fi
 }
 
+run_gate_skip77() {
+  local name="$1"
+  shift
+  local safe t0 t1 dur rc log_f
+  safe="$(printf '%s' "$name" | tr -cs 'A-Za-z0-9._-' '_')"
+  log_f="$WORK_DIR/gate_${safe}.log"
+  echo "  -> [GATE] $name"
+  t0="$(date +%s.%N)"
+  set +e
+  "$@" >"$log_f" 2>&1
+  rc=$?
+  set -e
+  t1="$(date +%s.%N)"
+  dur="$("$PY" -c "print(f'{float($t1)-float($t0):.2f}')")"
+  if [[ "$rc" -eq 0 ]]; then
+    printf "%s\tPASS\t%s\tOK\n" "$name" "$dur" >> "$GATES_TSV"
+  elif [[ "$rc" -eq 77 ]]; then
+    printf "%s\tPASS\t%s\tSKIP_77 (arch/feature guarded)\n" "$name" "$dur" >> "$GATES_TSV"
+  else
+    printf "%s\tFAIL(rc=%d)\t%s\tSee %s\n" "$name" "$rc" "$dur" "$log_f" >> "$GATES_TSV"
+    echo "ERROR: Gate '$name' failed (rc=$rc). Tail of $log_f:" >&2
+    tail -n 45 "$log_f" >&2 || true
+    exit 1
+  fi
+}
+
 wait_vram_free() {
   local need_mib="$1"
   if ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -548,11 +591,12 @@ wait_http_ready() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: 12-Config Validation, 51-Patch Plain-Text Audit & Offline Self-Tests
+# Stage 0: 12-Config Validation, 52-Patch Plain-Text Audit, Static Architecture Gates & Offline Unit Suites
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 51 patches (0001..0051), and offline tests..."
+if [[ "$SKIP_STAGE0" -eq 0 ]]; then
+echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 52 patches (0001..0052), static architecture gates, and offline unit suites..."
 
-run_gate "12-config serve.config + dual parallel=2 + 51-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "12-config serve.config + dual parallel=2 + 52-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, os, pathlib, subprocess, sys
 
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
@@ -595,7 +639,7 @@ assert count_1m == 3, f"Expected 3 *-1m.json presets, got {count_1m}"
 
 patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
 tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
-assert len(patches) == 51, f"Expected 51 orthogonal topic patches (0001..0051) in patch/, found {len(patches)}"
+assert len(patches) == 52, f"Expected 52 orthogonal topic patches (0001..0052) in patch/, found {len(patches)}"
 if (basalt_dir / ".git").exists():
     rev = subprocess.run(
         ["git", "-C", str(basalt_dir), "rev-list", "--count", "620095845f868e4cb618fd3e092905a35fe31ecb..HEAD"],
@@ -612,13 +656,38 @@ PYEOF
 
 run_gate "bench-longctx.py --self-test" "$PY" "$ROOT/tests/bench-longctx.py" --self-test
 run_gate "test-capability-guard.py --self-test" "$PY" "$ROOT/tests/test-capability-guard.py" --self-test
+gate_static_arch_suite() {
+  (
+    cd "$BASALT_DIR"
+    "$BASALT_DIR/tools/check_model_layering.sh"
+    "$BASALT_DIR/tools/check_cu_includes.sh"
+    "$BASALT_DIR/tools/check_platform_boundary.sh"
+    "$BASALT_DIR/tools/check_stderr_logging.sh"
+    "$PY" "$BASALT_DIR/tools/check_benchmarks.py"
+    if command -v node >/dev/null 2>&1 && [[ -f "$BASALT_DIR/serve/tests/test_web_logs.cjs" ]]; then
+      node "$BASALT_DIR/serve/tests/test_web_logs.cjs"
+    fi
+  )
+}
+
+run_gate "Basalt-Ada static architecture & hygiene gates (model_layering + cu_includes + platform_boundary + stderr_logging + benchmarks + web_logs)" gate_static_arch_suite
+
 gate_python_unit_suite() {
-  PYTHONPATH="$BASALT_DIR:$BASALT_DIR/tools/convert" "$PY" -m unittest tools.convert.test_convert tools.test_tools_fixes
   "$PY" - "$BASALT_DIR" "$PY" <<'PYPAR'
 import concurrent.futures, glob, os, pathlib, re, subprocess, sys
 bdir, py = sys.argv[1], sys.argv[2]
-mods = sorted(f"serve.tests.{pathlib.Path(p).stem}" for p in glob.glob(os.path.join(bdir, "serve", "tests", "test_*.py")))
-env = dict(os.environ, PYTHONPATH=bdir)
+bpath = pathlib.Path(bdir)
+mods = (
+    sorted(f"migrations.tests.{p.stem}" for p in (bpath / "migrations" / "tests").glob("test_*.py"))
+    + sorted(str(p.relative_to(bpath).with_suffix("")).replace(os.sep, ".") for p in (bpath / "tools").rglob("test_*.py"))
+    + sorted(f"serve.tests.{pathlib.Path(p).stem}" for p in glob.glob(os.path.join(bdir, "serve", "tests", "test_*.py")))
+)
+env = dict(
+    os.environ,
+    PYTHONPATH=f"{bdir}{os.pathsep}{os.path.join(bdir, 'tools', 'convert')}",
+    NO_PROXY="127.0.0.1,localhost",
+    no_proxy="127.0.0.1,localhost",
+)
 def run_one(m):
     p = subprocess.run([py, "-m", "unittest", m], cwd=bdir, env=env, capture_output=True, text=True, timeout=240)
     return m, p.returncode, p.stdout + p.stderr
@@ -646,11 +715,11 @@ if fails:
         for m, tail in still_bad:
             print(f"=== FAILED: {m} ===\n{tail}", file=sys.stderr)
         sys.exit(1)
-print(f"OK: {len(mods)} serve.tests modules passed ({total_tests} unit tests total).")
+print(f"OK: {len(mods)} Python test modules (migrations + tools + serve) passed ({total_tests} unit tests total).")
 PYPAR
 }
 
-run_gate "tools/convert & serve Python unit tests (all modules isolated)" gate_python_unit_suite
+run_gate "migrations, tools & serve Python unit tests (all 125 modules isolated)" gate_python_unit_suite
 
 run_gate "run-qwen4.sh SIGTERM forwarding + TMP_CFG/LOG_FILE cleanup self-test" "$PY" - "$ROOT" <<'PYEOF'
 import os, pathlib, signal, subprocess, tempfile, time
@@ -857,12 +926,17 @@ PYRUN
     "$tdir/nvfp4_idx_fp8_host_test"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/load/ple_io_test.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/ple_io_test"
     "$tdir/ple_io_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/shipped_profiles_test.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/shipped_profiles_test"
-    "$tdir/shipped_profiles_test"
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/shipped_profiles_test.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/shipped_profiles_test"
+    "$tdir/shipped_profiles_test" "$BASALT_DIR/data/profiles"
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/ngram/ple_reader_ram_test.cpp" "$BASALT_DIR/src/ngram/ple_reader.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/ple_reader_ram_test"
+    "$tdir/ple_reader_ram_test"
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/kernels/ple_q5_1_parity.cpp" "$BASALT_DIR/src/models/qwen4exp/kernels/ngram.cpp" "$BASALT_DIR/src/ngram/ple_reader.cpp" "$BASALT_DIR/src/core/model_file.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/ple_q5_1_parity"
+    "$tdir/ple_q5_1_parity"
   fi
 }
 
-run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/AVX-512 unit suite (9 binaries)" gate_host_cpp_unit_suite
+run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/PLE-Q8_0 unit suite (11 binaries)" gate_host_cpp_unit_suite
+fi
 
 if [[ "$STAGE0_ONLY" -eq 1 ]]; then
   synthesize_report "$WORK_DIR" "$OUT_MD" "$RUNNER"
@@ -871,102 +945,119 @@ if [[ "$STAGE0_ONLY" -eq 1 ]]; then
 fi
 
 # ------------------------------------------------------------------------------
-# Stage 1: Host & sm_89 CUDA Parity Gates + cuobjdump <= 384 B Stack-Frame Audit
+# Stage 1: Host/CPU SIMD & Fail-Closed sm_89 CUDA Parity Gates + <= 288 B Stack Audit
 # ------------------------------------------------------------------------------
 if [[ "$SKIP_PARITY" -eq 0 ]]; then
-  echo "[Stage 1] Running dual_dflash2_plan_test, CUDA parity binaries & sm_89 stack-frame audit..."
+  echo "[Stage 1] Running fail-closed host/SIMD/ISA gates, 1..16-row CUDA operator parity binaries & sm_89 stack-frame audit..."
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
+
+  REQ_STAGE1_BINS=(
+    dual_dflash2_plan_test v20_fix1_host_test nvfp4_idx_fp8_host_test ple_q5_1_parity ple_bf16_parity
+    iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
+    dequant_f16_parity elementwise_parity quantize_act_parity dense_ops_parity dense_tc_parity bf16_gemv_parity
+    gqa_attn_parity rope_parity
+    qsa_scores_parity qsa_topk_parity qsa_seg_parity qsa_dec_attn_parity qsa_dec_fused_parity qsa_mid_parity qsa_prompt_attn_parity
+    kv_q8_parity kv_q4_parity kv_hybrid_parity kv_stream_parity
+    dec_gdn_parity gdn_seg_split_parity gr_parity hc8_parity hc_fused_parity mid_chain_parity
+    ple_win_parity ple_key_rows_parity
+    route_window_parity shared_expert_parity iq_multi_parity native_grouped_parity
+    prefill_fused_iq_test prefill_fused_moe_test prefill_mmq_kq_test prefill_mmq_iq1s_test
+    dec_moe_parity
+    q5k_head_parity q6k_head_parity q6k_vhead_parity q80_vhead_parity
+    sampler_parity logprobs_parity
+  )
 
   if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     MISSING_V20_BINS=()
-    for req_t in dual_dflash2_plan_test v20_fix1_host_test dense_tc_parity bf16_gemv_parity gqa_attn_parity q6k_vhead_parity q6k_head_parity hc8_parity gr_parity rope_parity route_window_parity qsa_scores_parity qsa_seg_parity qsa_dec_attn_parity qsa_prompt_attn_parity nvfp4_idx_fp8_host_test kv_stream_parity sampler_parity iq_multi_parity dec_moe_parity; do
+    for req_t in "${REQ_STAGE1_BINS[@]}"; do
       [[ -n "$(find_test_bin "$req_t")" ]] || MISSING_V20_BINS+=("$req_t")
     done
     if [[ "${#MISSING_V20_BINS[@]}" -gt 0 ]]; then
-      echo "[Stage 1] Incrementally building v20 test targets in $BUILD_DIR: ${MISSING_V20_BINS[*]}..."
+      echo "[Stage 1] Incrementally building Stage 1 test targets in $BUILD_DIR: ${MISSING_V20_BINS[*]}..."
       cmake --build "$BUILD_DIR" --target "${MISSING_V20_BINS[@]}" -j "$(nproc 2>/dev/null || echo 16)"
     fi
   fi
 
-  PLAN_BIN="$(find_test_bin dual_dflash2_plan_test)"
-  [[ -n "$PLAN_BIN" ]] || { echo "ERROR: dual_dflash2_plan_test missing in $BUILD_DIR" >&2; exit 1; }
-  run_gate "dual_dflash2_plan_test (dual-constant 8/16 + 8+8 & 8+3 batch_round + 3-store ctx_rows + DraftPolicy)" "$PLAN_BIN"
+  # 1A. Host planning, CPU SIMD expert rows & AVX-512 ISA isolation
+  if [[ -d "$BUILD_DIR/CMakeFiles" && -f "$BASALT_DIR/tools/check_isa_isolation.py" ]]; then
+    run_gate "check_isa_isolation.py (zero EVEX/AVX-512 leakage outside isolated AVX-512 TUs)" "$PY" "$BASALT_DIR/tools/check_isa_isolation.py" "$BUILD_DIR"
+  fi
+  run_gate "dual_dflash2_plan_test (dual-constant 8/16 + 8+8 & 8+3 batch_round + 3-store ctx_rows + DraftPolicy)" "$(require_test_bin dual_dflash2_plan_test)"
+  run_gate "v20_fix1_host_test (QSA prefill plan + folded admit_draft + persistent DraftPolicy + wide sampler tail)" "$(require_test_bin v20_fix1_host_test)"
+  run_gate "nvfp4_idx_fp8_host_test (NVFP4/FP8 E4M3 host precision contract)" "$(require_test_bin nvfp4_idx_fp8_host_test)"
+  run_gate "ple_q5_1_parity (Q5_1 160d + Q8_0 128d/160d Direct/Mmap/cache/16-tok batch + subnormal/page-straddle)" "$(require_test_bin ple_q5_1_parity)"
+  run_gate "ple_bf16_parity (BF16 PLE table reader parity)" "$(require_test_bin ple_bf16_parity)"
+  run_gate_skip77 "iq_avx2_test (AVX2/AVX-VNNI i-quant CPU expert rows vs FP64)" "$(require_test_bin iq_avx2_test)"
+  run_gate_skip77 "iq1_avx2_test (AVX2/AVX-VNNI IQ1_S/IQ1_M CPU expert rows vs ggml & FP64)" "$(require_test_bin iq1_avx2_test)"
+  run_gate_skip77 "iq_avx512_test (AVX-512 VNNI+VBMI i-quant CPU expert rows vs FP64)" "$(require_test_bin iq_avx512_test)"
+  run_gate_skip77 "kq_cpu_rows_test (AVX2 K-quant/Q5/Q8 CPU expert rows vs FP64)" "$(require_test_bin kq_cpu_rows_test)"
 
-  FIX1_BIN="$(find_test_bin v20_fix1_host_test)"
-  [[ -n "$FIX1_BIN" ]] || { echo "ERROR: v20_fix1_host_test missing in $BUILD_DIR" >&2; exit 1; }
-  run_gate "v20_fix1_host_test (QSA prefill plan + folded admit_draft + persistent DraftPolicy + wide sampler tail)" "$FIX1_BIN"
+  # 1B. Dequantization, elementwise, activation quantization, dense_tc (default + BASALT_DTC_TILE=1) & BF16 MMA/MMVF
+  run_gate "dequant_f16_parity 1024 2560 5 (IQ4_XS/Q8_0/Q5_K/Q6_K -> FP16 dequantization parity)" "$(require_test_bin dequant_f16_parity)" 1024 2560 5
+  run_gate "elementwise_parity --selftest (GDN gate softplus, RMSNorm & SwiGLU parity)" "$(require_test_bin elementwise_parity)" --selftest
+  run_gate "quantize_act_parity --selftest (Q8_0/Q8_1 activation quantization parity)" "$(require_test_bin quantize_act_parity)" --selftest
+  run_gate "dense_ops_parity (strided RMSNorm & dense helper ops)" "$(require_test_bin dense_ops_parity)"
+  DTC_BIN="$(require_test_bin dense_tc_parity)"
+  run_gate "dense_tc_parity (1..16-col sm_89 MMA across all 9 quant formats vs native_mmvq & CPU FP64 + edge scales)" "$DTC_BIN"
+  run_gate "BASALT_DTC_TILE=1 dense_tc_parity (opt-in 99 KiB whole-tile sm_89 cp.async path across T=1..16)" env BASALT_DTC_TILE=1 "$DTC_BIN"
+  run_gate "bf16_gemv_parity --selftest (2048/2560 BF16 GEMV + bf16_mma_fp32_cols T=1..16 + mmvf_multi NR=2/4)" "$(require_test_bin bf16_gemv_parity)" --selftest
 
-  DTC_BIN="$(find_test_bin dense_tc_parity)"
-  [[ -n "$DTC_BIN" ]] || { echo "ERROR: dense_tc_parity missing in $BUILD_DIR" >&2; exit 1; }
-  run_gate "dense_tc_parity (native single-beat 1..16-col sm_89 MMA across 9 quant formats + dense_tc_pair)" "$DTC_BIN"
+  # 1C. QSA indexer/attention (G=8 & G=12, T=1..16), KV quantization/streaming, GQA & 1M..4M RoPE
+  run_gate "gqa_attn_parity (DFlash2/GQA pure-FP32 4-part RoPE + Hadamard NVFP4 cache)" "$(require_test_bin gqa_attn_parity)"
+  run_gate "rope_parity --selftest (1M..4M pure-FP32 4-part 2*pi modulo parity)" "$(require_test_bin rope_parity)" --selftest
+  run_gate "qsa_scores_parity 20 (BF16 MMA prompt scorer + idx_fp8 guard)" "$(require_test_bin qsa_scores_parity)" 20
+  run_gate "qsa_topk_parity --selftest (all-depth partitioned radix top-k selection)" "$(require_test_bin qsa_topk_parity)" --selftest
+  run_gate "qsa_seg_parity (G=8 & G=12 nvfp4/int8/fp16 segmented batch attention up to 16 rows)" "$(require_test_bin qsa_seg_parity)"
+  run_gate "qsa_dec_attn_parity 20 (T=1..16 allow_tc=false bitwise + allow_tc=true 4-mode col invariance & FP64)" "$(require_test_bin qsa_dec_attn_parity)" 20
+  QDF_BIN="$(require_test_bin qsa_dec_fused_parity)"
+  run_gate "qsa_dec_fused_parity 20 (G=8 & G=12 INT8 fused decode QSA)" "$QDF_BIN" 20
+  run_gate "qsa_dec_fused_parity 20 0 2 1 (G=8 & G=12 NVFP4 KV + FP8 indexer fused decode QSA)" "$QDF_BIN" 20 0 2 1
+  run_gate_skip77 "qsa_mid_parity (mid-chain QSA parity; skips cleanly with 77 on < sm_90)" "$(require_test_bin qsa_mid_parity)"
+  run_gate "qsa_prompt_attn_parity 4096 256 2 (NVFP4 V-bias + page=-1 & alignment guards)" "$(require_test_bin qsa_prompt_attn_parity)" 4096 256 2
+  run_gate "kv_q8_parity (INT8 KV cache quantization & append parity)" "$(require_test_bin kv_q8_parity)"
+  run_gate "kv_q4_parity (Q4_0 & NVFP4 KV cache quantization & append parity)" "$(require_test_bin kv_q4_parity)"
+  run_gate "kv_hybrid_parity (hybrid KV residency & format parity)" "$(require_test_bin kv_hybrid_parity)"
+  run_gate "kv_stream_parity (G=8 & G=12 INT8/FP16/Q4_0/NVFP4 streamed KV up to NQ=16 + 16-row segments)" "$(require_test_bin kv_stream_parity)"
 
-  Q6V_BIN="$(find_test_bin q6k_vhead_parity)"
-  [[ -n "$Q6V_BIN" ]] || { echo "ERROR: q6k_vhead_parity missing in $BUILD_DIR" >&2; exit 1; }
-  run_gate "q6k_vhead_parity 65536 5 (native single-beat 1..16-col TC vscore + vrescore + col_from invariance)" "$Q6V_BIN" 65536 5
+  # 1D. GDN (T=1..16 + Ada sm_89 seg_split), GR, HC8, HC-Fused (35B & 122B), Mid-Chain & PLE Windows
+  run_gate "dec_gdn_parity (2048 & 2560 GDN T=1..16 + Ada sm_89 dec_gdn_gates & dec_gdn_rec_seg_split)" "$(require_test_bin dec_gdn_parity)"
+  run_gate "gdn_seg_split_parity (2048/2560/5120 multi-segment GDN split kernel parity)" "$(require_test_bin gdn_seg_split_parity)"
+  run_gate "gr_parity --selftest (kFusedGrMaxT=16 single-beat fused_gr_read_multi + CUDA Graph replay)" "$(require_test_bin gr_parity)" --selftest
+  run_gate "hc8_parity --bench (native single-beat 1..16-row hc8_gr + inline FTZ/IEEE q8_1 + L2 microbench)" "$(require_test_bin hc8_parity)" --bench
+  HCF_BIN="$(require_test_bin hc_fused_parity)"
+  run_gate "hc_fused_parity 20 1 8 --check-only --a3b (Qwen4-35B-A3B 2048-wide hc_fused_a3b)" "$HCF_BIN" 20 1 8 --check-only --a3b
+  run_gate "hc_fused_parity 20 1 8 --check-only (Flash-Next 2560-wide hc_fused)" "$HCF_BIN" 20 1 8 --check-only
+  run_gate_skip77 "mid_chain_parity 20 (fused mid_chain parity)" "$(require_test_bin mid_chain_parity)" 20
+  run_gate "ple_win_parity 20 (2048/128 & 2560/160 native_ple_window plain & segmented T=1..16 bitwise)" "$(require_test_bin ple_win_parity)" 20
+  run_gate "ple_key_rows_parity 20 (2048/128 & 2560/160 BF16/Q8_0/Q2_0/IQ4_XS key rows & windows T=1..16)" "$(require_test_bin ple_key_rows_parity)" 20
 
-  Q6H_BIN="$(find_test_bin q6k_head_parity)"
-  [[ -n "$Q6H_BIN" ]] || { echo "ERROR: q6k_head_parity missing in $BUILD_DIR" >&2; exit 1; }
-  run_gate "q6k_head_parity 8192 5 (native single-beat 1..16-col q6k_head_mmvq & rows_multi bitwise)" "$Q6H_BIN" 8192 5
-
-  HC8_BIN="$(find_test_bin hc8_parity)"
-  [[ -n "$HC8_BIN" ]] || { echo "ERROR: hc8_parity missing in $BUILD_DIR" >&2; exit 1; }
-  run_gate "hc8_parity --bench (native single-beat 1..16-row hc8_gr + inline FTZ/IEEE q8_1 + L2 microbench)" "$HC8_BIN" --bench
-
-  GRP_BIN="$(find_test_bin gr_parity)"
-  [[ -n "$GRP_BIN" ]] || { echo "ERROR: gr_parity missing in $BUILD_DIR" >&2; exit 1; }
-  run_gate "gr_parity --selftest (kFusedGrMaxT=16 single-beat fused_gr_read_multi + CUDA Graph replay)" "$GRP_BIN" --selftest
-
-  RWP_BIN="$(find_test_bin route_window_parity)"
-  [[ -n "$RWP_BIN" ]] && run_gate "route_window_parity (1..16-row bf16_mmvf_multi NR=2/4 + 256-CTA fused router bitwise)" "$RWP_BIN"
-
-  DFL_BIN="$(find_test_bin dflash2_parity)"
-  [[ -n "$DFL_BIN" ]] && run_gate "dflash2_parity" "$DFL_BIN"
-
-  QSC_BIN="$(find_test_bin qsa_scores_parity)"
-  [[ -n "$QSC_BIN" ]] && run_gate "qsa_scores_parity 20 (BF16 MMA prompt scorer + idx_fp8 guard)" "$QSC_BIN" 20
-
-  QSEG_BIN="$(find_test_bin qsa_seg_parity)"
-  [[ -n "$QSEG_BIN" ]] && run_gate "qsa_seg_parity (G=8 & G=12 nvfp4/int8/fp16 segmented batch attention)" "$QSEG_BIN"
-
-  NV4_BIN="$(find_test_bin nvfp4_idx_fp8_host_test)"
-  [[ -n "$NV4_BIN" ]] && run_gate "nvfp4_idx_fp8_host_test (NVFP4/FP8 E4M3 host precision contract)" "$NV4_BIN"
-
-  KVS_BIN="$(find_test_bin kv_stream_parity)"
-  [[ -n "$KVS_BIN" ]] && run_gate "kv_stream_parity" "$KVS_BIN"
-
-  BF16_BIN="$(find_test_bin bf16_gemv_parity)"
-  [[ -n "$BF16_BIN" ]] && run_gate "bf16_gemv_parity --selftest (BF16 GEMV + opt-in 2xBF16 MMA row invariance)" "$BF16_BIN" --selftest
-
-  GQA_BIN="$(find_test_bin gqa_attn_parity)"
-  [[ -n "$GQA_BIN" ]] && run_gate "gqa_attn_parity (DFlash2/GQA pure-FP32 4-part RoPE + Hadamard NVFP4 cache)" "$GQA_BIN"
-
-  ROPE_BIN="$(find_test_bin rope_parity)"
-  [[ -n "$ROPE_BIN" ]] && run_gate "rope_parity --selftest (1M..4M pure-FP32 4-part 2*pi modulo parity)" "$ROPE_BIN" --selftest
-
-  QDA_BIN="$(find_test_bin qsa_dec_attn_parity)"
-  [[ -n "$QDA_BIN" ]] && run_gate "qsa_dec_attn_parity (opt-in sm_89 FP32-acc MMA allow_tc=true & bitwise allow_tc=false)" "$QDA_BIN"
-
-  QPA_BIN="$(find_test_bin qsa_prompt_attn_parity)"
-  [[ -n "$QPA_BIN" ]] && run_gate "qsa_prompt_attn_parity 4096 256 2 (NVFP4 V-bias + page=-1 & alignment guards)" "$QPA_BIN" 4096 256 2
-
-  SAMP_BIN="$(find_test_bin sampler_parity)"
-  if [[ -n "$SAMP_BIN" ]]; then
-    run_gate "sampler_parity --selftest" "$SAMP_BIN" --selftest
-    run_gate "sampler_parity --split" "$SAMP_BIN" --split
-    run_gate "sampler_parity --drawn (wide speculative drawn drafts)" "$SAMP_BIN" --drawn
+  # 1E. Router, Shared Expert, Prefill MMQ/Fused-MoE & Heterogeneous VRAM+CPU (`kernels_cpu`) DEC_MOE (up to T=16 / 128 entries)
+  run_gate "route_window_parity (1..16-row bf16_mmvf_multi NR=2/4 + 256-CTA fused router bitwise)" "$(require_test_bin route_window_parity)"
+  run_gate "shared_expert_parity --selftest (shared expert fused gate & projection parity)" "$(require_test_bin shared_expert_parity)" --selftest
+  run_gate "iq_multi_parity (multi-column i-quant MMVQ parity)" "$(require_test_bin iq_multi_parity)"
+  run_gate "native_grouped_parity (grouped MoE expert kernels parity)" "$(require_test_bin native_grouped_parity)"
+  run_gate_skip77 "prefill_fused_iq_test (2048x512 & 2560x640 v2 fused i-quant MoE prefill vs MMQ & FP64)" "$(require_test_bin prefill_fused_iq_test)"
+  run_gate_skip77 "prefill_fused_moe_test (fused MoE prefill parity)" "$(require_test_bin prefill_fused_moe_test)"
+  run_gate_skip77 "prefill_mmq_kq_test (MMQ K-quant/Q5/Q8 MoE prefill vs FP64)" "$(require_test_bin prefill_mmq_kq_test)"
+  run_gate_skip77 "prefill_mmq_iq1s_test (MMQ IQ1_S/IQ1_M/IQ2_XXS MoE prefill vs FP64)" "$(require_test_bin prefill_mmq_iq1s_test)"
+  DEC_MOE_BIN="$(require_test_bin dec_moe_parity)"
+  run_gate "dec_moe_parity --nvfp4 --35b (NVFP4 35B T=1..16 up to 128 entries + real kernels_cpu tier parity)" "$DEC_MOE_BIN" --nvfp4 --35b
+  run_gate "dec_moe_parity --kq --35b (17 K-quant/i-quant 35B pairs T=1..16 + real kernels_cpu & FP64 ref)" "$DEC_MOE_BIN" --kq --35b
+  run_gate "dec_moe_parity --gsq (27 GSQ-RCO 35B pairs T=1..16 + gu2 + real kernels_cpu & FP64 ref)" "$DEC_MOE_BIN" --gsq
+  if [[ -f "$GSQ_GGUF" ]]; then
+    run_gate "dec_moe_parity (40-layer GSQ-RCO real-weight glue + kernels_cpu tier)" "$DEC_MOE_BIN" "$GSQ_GGUF"
   fi
 
-  IQM_BIN="$(find_test_bin iq_multi_parity)"
-  [[ -n "$IQM_BIN" ]] && run_gate "iq_multi_parity" "$IQM_BIN"
-
-  DEC_MOE_BIN="$(find_test_bin dec_moe_parity)"
-  if [[ -n "$DEC_MOE_BIN" ]]; then
-    run_gate "dec_moe_parity --kq --35b (includes IQ4_XS+Q6_K & CPU double ref)" "$DEC_MOE_BIN" --kq --35b
-    run_gate "dec_moe_parity --gsq (27 GSQ-RCO pairs + CPU double ref)" "$DEC_MOE_BIN" --gsq
-    if [[ -f "$GSQ_GGUF" ]]; then
-      run_gate "dec_moe_parity (40-layer GSQ-RCO real-weight glue)" "$DEC_MOE_BIN" "$GSQ_GGUF"
-    fi
-  fi
+  # 1F. Output Heads (Q5_K, Q6_K, q80p bit-planes across 2048 & 2560, ncols=1..16), Sampler & Logprobs
+  run_gate "q5k_head_parity 8192 5 (2048 & 2560 q5k_head_mmvq ncols=1..16 + top1 + proxy_top1)" "$(require_test_bin q5k_head_parity)" 8192 5
+  run_gate "q6k_vhead_parity 65536 5 (native single-beat 1..16-col TC vscore + vrescore + col_from invariance)" "$(require_test_bin q6k_vhead_parity)" 65536 5
+  run_gate "q6k_head_parity 8192 5 (native single-beat 1..16-col q6k_head_mmvq & rows_multi bitwise)" "$(require_test_bin q6k_head_parity)" 8192 5
+  run_gate "q80_vhead_parity 8192 2 (2048 & 2560 q80p_mmvq, rows_multi & vhead ncols=1..16 + split_head)" "$(require_test_bin q80_vhead_parity)" 8192 2
+  SAMP_BIN="$(require_test_bin sampler_parity)"
+  run_gate "sampler_parity --selftest" "$SAMP_BIN" --selftest
+  run_gate "sampler_parity --split" "$SAMP_BIN" --split
+  run_gate "sampler_parity --drawn (wide speculative drawn drafts)" "$SAMP_BIN" --drawn
+  run_gate "logprobs_parity (multi-vocab logprobs reduction parity)" "$(require_test_bin logprobs_parity)" 
 
   if [[ -x "$CUDA_ROOT/bin/cuobjdump" ]]; then
     run_gate "cuobjdump sm_89 single-GPU stack-frame <= 288 B + 0 B native 16-row v20 kernel audit (basalt)" "$PY" - "$CUDA_ROOT/bin/cuobjdump" "$BUILD_DIR/basalt" <<'PYEOF'
