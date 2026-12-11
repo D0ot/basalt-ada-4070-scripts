@@ -437,7 +437,14 @@ fi
 
 mkdir -p "$WORK_DIR"
 GATES_TSV="$WORK_DIR/gates.tsv"
-: > "$GATES_TSV"
+if [[ "$SKIP_STAGE0" -eq 1 && "$SKIP_PARITY" -eq 1 && -f "$GATES_TSV" ]]; then
+  if [[ "$SKIP_HTTP" -eq 0 ]]; then
+    grep -v '^Dual-slot 16-row DFlash2 SLEEP -> WAKE' "$GATES_TSV" > "$GATES_TSV.tmp" || true
+    mv "$GATES_TSV.tmp" "$GATES_TSV"
+  fi
+else
+  : > "$GATES_TSV"
+fi
 
 ACTIVE_SRV_PID=""
 cleanup() {
@@ -1141,8 +1148,16 @@ fi
 # ------------------------------------------------------------------------------
 BATCH_ID_LIST="$WORK_DIR/batch_identity_list.tsv"
 BENCH_LIST="$WORK_DIR/bench_list.tsv"
-: > "$BATCH_ID_LIST"
-: > "$BENCH_LIST"
+if [[ "$SKIP_BENCH" -eq 0 ]]; then
+  : > "$BATCH_ID_LIST"
+  if [[ "$SKIP_SOLO" -eq 0 ]]; then
+    : > "$BENCH_LIST"
+  else
+    touch "$BENCH_LIST"
+  fi
+else
+  touch "$BATCH_ID_LIST" "$BENCH_LIST"
+fi
 
 pack_has_ple() {
   local pack="$1"
@@ -1313,7 +1328,11 @@ fi
 # Stage 3: Live HTTP *-dual Concurrent Workload Matrix, ov_active & Lifecycle
 # ------------------------------------------------------------------------------
 HTTP_JSONL="$WORK_DIR/http_dual_matrix.jsonl"
-: > "$HTTP_JSONL"
+if [[ "$SKIP_HTTP" -eq 0 ]]; then
+  : > "$HTTP_JSONL"
+else
+  touch "$HTTP_JSONL"
+fi
 
 run_dual_http_matrix() {
   local mode="$1"
@@ -1480,10 +1499,34 @@ def read_full_log() -> str:
     return txt_l
 
 ov_tps, ov_dl, ov_ca, ov_cb = run_pair(code_b, long_prompt_b, 0.0, 0.2, 448, delay_b=0.40)
-m_ov_3d = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", read_full_log()))
-ov_extra = f", ov={m_ov_3d[-1].group(1)}w/{m_ov_3d[-1].group(2)}c" if m_ov_3d else ""
-assert m_ov_3d, f"Expected overlapped prompt read (ov_active) on {mode}, but none logged"
-ov_status = "PASS" if (ov_ca > 64 and ov_cb > 64 and bool(m_ov_3d)) else "FAIL"
+full_log_3d = read_full_log()
+m_ov_3d = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", full_log_3d))
+m_lent_3d = re.search(
+    r"FileExpertSource:\s*(\d+)\s+of the prompt path's\s+(\d+)\s+lendable slots keep their experts in RAM",
+    full_log_3d,
+)
+# On 64 GiB hosts, 5-bit q5-dual (~15+ GiB non-GPU complement + 2 GiB checkpoints + 6 GiB reserve) may leave too few
+# RAM-backed lendable slots after elastic KV growth (`loan_lim < part_slots(kBesideChunkFloor)` in QfnRequest::lend),
+# causing the engine to intentionally fall back to safe exclusive full-ring read (`beside_ = false`) rather than
+# stalling active decode windows on SSD refills. Keep strict ov_active enforcement on gsq-dual, iq4-dual, and any
+# q5-dual run where all complement + lendable slots fit in RAM.
+ram_excl_3d = mode == "q5-dual" and (
+    bool(
+        re.search(
+            r"experts on SSD|the rest are read from the files|the whole complement does not fit in RAM|not enough RAM for them",
+            full_log_3d,
+        )
+    )
+    or (m_lent_3d is not None and int(m_lent_3d.group(1)) < int(m_lent_3d.group(2)))
+)
+if m_ov_3d:
+    ov_extra = f", ov={m_ov_3d[-1].group(1)}w/{m_ov_3d[-1].group(2)}c"
+elif ram_excl_3d:
+    ov_extra = ", excl-read (RAM-guarded beside=false)"
+else:
+    ov_extra = ""
+assert m_ov_3d or ram_excl_3d, f"Expected overlapped prompt read (ov_active) on {mode}, but none logged"
+ov_status = "PASS" if (ov_ca > 64 and ov_cb > 64 and (bool(m_ov_3d) or ram_excl_3d)) else "FAIL"
 
 # 3E: Live /v1/vram (resize if --vram-elastic is enabled; else verify clean HTTP 400 elastic-KV mutual-exclusion guard),
 #     /v1/trim, and optional SLEEP -> WAKE
