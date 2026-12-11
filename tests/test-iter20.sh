@@ -437,15 +437,7 @@ fi
 
 mkdir -p "$WORK_DIR"
 GATES_TSV="$WORK_DIR/gates.tsv"
-if [[ "$SKIP_STAGE0" -eq 1 && "$SKIP_PARITY" -eq 1 && -f "$GATES_TSV" ]]; then
-  if [[ "$SKIP_HTTP" -eq 0 ]]; then
-    grep -v '^Dual-slot 16-row DFlash2 SLEEP -> WAKE' "$GATES_TSV" > "$GATES_TSV.tmp" || true
-    mv "$GATES_TSV.tmp" "$GATES_TSV"
-  fi
-else
-  : > "$GATES_TSV"
-fi
-
+CURRENT_GATE_STAGE="stage0"
 ACTIVE_SRV_PID=""
 cleanup() {
   if [[ -n "$ACTIVE_SRV_PID" ]] && kill -0 "$ACTIVE_SRV_PID" 2>/dev/null; then
@@ -482,18 +474,55 @@ if [[ "$STAGE0_ONLY" -eq 0 ]]; then
       echo "ERROR: $BUILD_DIR/basalt not found. Run './build-basalt.sh $DETECTED_VER --testing' or pass --build (or --stage0-only)." >&2
       exit 1
     fi
-  elif [[ -n "$_built_sha" && "$ENGINE_SHA" != "unknown" && "$_built_sha" != "$ENGINE_SHA" ]]; then
+  elif [[ "$ENGINE_SHA" != "unknown" && ( -z "$_built_sha" || "$_built_sha" != "$ENGINE_SHA" ) ]]; then
+    _sha_desc="${_built_sha:-<missing BUILD_INFO.txt>}"
     if [[ "$BUILD_IF_MISSING" -eq 1 ]]; then
-      echo "[Build] $BUILD_DIR is at $_built_sha (HEAD=$ENGINE_SHA); syncing via build-basalt.sh $DETECTED_VER --testing..."
+      echo "[Build] $BUILD_DIR is at $_sha_desc (HEAD=$ENGINE_SHA); syncing via build-basalt.sh $DETECTED_VER --testing..."
       "$ROOT/build-basalt.sh" "$DETECTED_VER" --testing
       BUILD_DIR="$BASALT_DIR/build-${DETECTED_VER}"
     elif [[ "$ALLOW_STALE_BUILD" -eq 1 ]]; then
-      echo "WARNING: $BUILD_DIR was built from Basalt-Ada@$_built_sha, but current HEAD is $ENGINE_SHA (--allow-stale-build set)." >&2
+      echo "WARNING: $BUILD_DIR provenance is $_sha_desc, while current HEAD is $ENGINE_SHA (--allow-stale-build set)." >&2
     else
-      echo "ERROR: $BUILD_DIR was built from Basalt-Ada@$_built_sha, but current HEAD is $ENGINE_SHA (fail-closed; pass --build to rebuild or --allow-stale-build to override)." >&2
+      echo "ERROR: $BUILD_DIR provenance is $_sha_desc, while current HEAD is $ENGINE_SHA (fail-closed; pass --build to rebuild or --allow-stale-build to override)." >&2
       exit 1
     fi
   fi
+fi
+
+if [[ -f "$GATES_TSV" && ( "$STAGE0_ONLY" -eq 1 || "$SKIP_STAGE0" -eq 1 || "$SKIP_PARITY" -eq 1 || "$SKIP_BENCH" -eq 1 || "$SKIP_HTTP" -eq 1 ) ]]; then
+  "$PY" - "$GATES_TSV" "$STAGE0_ONLY" "$SKIP_STAGE0" "$SKIP_PARITY" "$SKIP_HTTP" <<'PYGATE'
+import pathlib, sys
+tsv = pathlib.Path(sys.argv[1])
+s0_only, skip_s0, skip_s1, skip_s3 = (int(x) for x in sys.argv[2:6])
+run_s0 = (skip_s0 == 0)
+run_s1 = (s0_only == 0 and skip_s1 == 0)
+run_s3 = (s0_only == 0 and skip_s3 == 0)
+S0_PREFIXES = (
+    "12-config serve.config",
+    "bench-longctx.py --self-test",
+    "test-capability-guard.py --self-test",
+    "Basalt-Ada static architecture",
+    "migrations, tools & serve Python unit tests",
+    "run-qwen4.sh SIGTERM forwarding",
+    "ENGINE_CONFIG_PATHS canonicalization",
+)
+kept = []
+for raw in tsv.read_text(encoding="utf-8", errors="replace").splitlines():
+    if not raw.strip():
+        continue
+    cols = raw.split("\t")
+    st = cols[4].strip() if len(cols) >= 5 and cols[4].strip() else (
+        "stage3" if cols[0].startswith("Dual-slot 16-row DFlash2 SLEEP -> WAKE") else
+        "stage0" if cols[0].startswith(S0_PREFIXES) else
+        "stage1"
+    )
+    if (st == "stage0" and run_s0) or (st == "stage1" and run_s1) or (st == "stage3" and run_s3):
+        continue
+    kept.append(raw)
+tsv.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
+PYGATE
+else
+  : > "$GATES_TSV"
 fi
 
 GPU_CSV="$(nvidia-smi --query-gpu=name,driver_version,memory.total,clocks.max.memory,power.limit --format=csv,noheader 2>/dev/null | head -n 1 || echo unknown)"
@@ -535,11 +564,11 @@ run_gate() {
   if [[ "$rc" -eq 0 ]]; then
     t1="$(date +%s.%N)"
     dur="$("$PY" -c "print(f'{float($t1)-float($t0):.2f}')")"
-    printf "%s\tPASS\t%s\tOK\n" "$name" "$dur" >> "$GATES_TSV"
+    printf "%s\tPASS\t%s\tOK\t%s\n" "$name" "$dur" "${CURRENT_GATE_STAGE:-stage1}" >> "$GATES_TSV"
   else
     t1="$(date +%s.%N)"
     dur="$("$PY" -c "print(f'{float($t1)-float($t0):.2f}')")"
-    printf "%s\tFAIL(rc=%d)\t%s\tSee %s\n" "$name" "$rc" "$dur" "$log_f" >> "$GATES_TSV"
+    printf "%s\tFAIL(rc=%d)\t%s\tSee %s\t%s\n" "$name" "$rc" "$dur" "$log_f" "${CURRENT_GATE_STAGE:-stage1}" >> "$GATES_TSV"
     echo "ERROR: Gate '$name' failed (rc=$rc). Tail of $log_f:" >&2
     tail -n 45 "$log_f" >&2 || true
     exit 1
@@ -561,11 +590,11 @@ run_gate_skip77() {
   t1="$(date +%s.%N)"
   dur="$("$PY" -c "print(f'{float($t1)-float($t0):.2f}')")"
   if [[ "$rc" -eq 0 ]]; then
-    printf "%s\tPASS\t%s\tOK\n" "$name" "$dur" >> "$GATES_TSV"
+    printf "%s\tPASS\t%s\tOK\t%s\n" "$name" "$dur" "${CURRENT_GATE_STAGE:-stage1}" >> "$GATES_TSV"
   elif [[ "$rc" -eq 77 ]]; then
-    printf "%s\tPASS\t%s\tSKIP_77 (arch/feature guarded)\n" "$name" "$dur" >> "$GATES_TSV"
+    printf "%s\tPASS\t%s\tSKIP_77 (arch/feature guarded)\t%s\n" "$name" "$dur" "${CURRENT_GATE_STAGE:-stage1}" >> "$GATES_TSV"
   else
-    printf "%s\tFAIL(rc=%d)\t%s\tSee %s\n" "$name" "$rc" "$dur" "$log_f" >> "$GATES_TSV"
+    printf "%s\tFAIL(rc=%d)\t%s\tSee %s\t%s\n" "$name" "$rc" "$dur" "$log_f" "${CURRENT_GATE_STAGE:-stage1}" >> "$GATES_TSV"
     echo "ERROR: Gate '$name' failed (rc=$rc). Tail of $log_f:" >&2
     tail -n 45 "$log_f" >&2 || true
     exit 1
@@ -959,6 +988,7 @@ if [[ "$STAGE0_ONLY" -eq 1 ]]; then
   echo "[Stage 0] Completed cleanly (--stage0-only) -> $WORK_DIR"
   exit 0
 fi
+CURRENT_GATE_STAGE="stage1"
 
 # ------------------------------------------------------------------------------
 # Stage 1: Host/CPU SIMD & Fail-Closed sm_89 CUDA Parity Gates + <= 288 B Stack Audit
@@ -1655,6 +1685,7 @@ run_dual_sleep_wake_probe() {
   ACTIVE_SRV_PID=$!
   wait_http_ready "$TEST_PORT" "$srv_log"
 
+  CURRENT_GATE_STAGE="stage3"
   run_gate "Dual-slot 16-row DFlash2 SLEEP -> WAKE + post-wake concurrent decode" "$PY" - "$TEST_PORT" "$srv_log" <<'PYEOF'
 import concurrent.futures, json, pathlib, re, sys, time, urllib.request
 

@@ -1,0 +1,88 @@
+From 483a7d59daed11d7d8bc852cfb5fe4d58f5103f2 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Fri, 11 Dec 2026 21:55:18 +0000
+Subject: [PATCH] fix(qwen4exp): reject empty MoE layer sets in dec_moe_parity
+ and clarify verify bounds
+
+---
+ include/basalt/models/qwen4exp/kernels/dec_moe.hpp |  5 +++--
+ tests/models/qwen4exp/kernels/dec_gdn_parity.cpp   |  3 ++-
+ tests/models/qwen4exp/kernels/dec_moe_parity.cpp   | 11 ++++++++---
+ 3 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/dec_moe.hpp b/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
+index 47968d8..7f76ad6 100644
+--- a/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
++++ b/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
+@@ -230,8 +230,9 @@ void dec_moe_wait(const DmPlan* plan, const volatile uint32_t* peer_done_m, cons
+ /// entry e's row into row plan->dst[e] of `out`.  `sync`: kDmCap + 1 zeroed device words, left zeroed.
+ size_t dec_moe_vram_scratch_bytes(int n_ff);
+ /// kind 0: one launch (co-resident blocks, group counters); 1: the same with the weight rows through bulk copies into
+-/// shared memory; 2 / 3: gate/up with 1 / 2 rows a warp and each lane's weight parts loaded first, then
+-/// native_expert_grouped's SwiGLU and down launches over `cap` possible groups (the window's entries).
++/// shared memory (kinds 0 and 1 stage up to `kVerifyMaxT = 8` rows per expert group in shared memory; windows with
++/// `n > kVerifyMaxT` use `dec_moe_glue` or `native_expert_grouped`); 2 / 3: gate/up with 1 / 2 rows a warp and each
++/// lane's weight parts loaded first, then native_expert_grouped's SwiGLU and down launches over `cap` possible groups.
+ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* xq, void* scratch, float* out,
+                   unsigned int* sync, void* stream, int kind = 0, int cap = kDmCap);
+ 
+diff --git a/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp b/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
+index 2ba2936..e1bd992 100644
+--- a/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
+@@ -693,7 +693,8 @@ struct GdnSuite {
+             for (int k = 0; k < nseg; ++k) std::printf("%d%s", T[k], k + 1 < nseg ? "," : "");
+             std::printf("} keep={");
+             for (int k = 0; k < nseg; ++k) std::printf("%d%s", keep[k], k + 1 < nseg ? "," : "");
+-            std::printf("}: gates+seg_split %s; CPU max rel err conv %.2g recurrence %.2g commit %.2g\n",
++            std::printf("}: %s %s; CPU max rel err conv %.2g recurrence %.2g commit %.2g\n",
++                        test_seg_split ? "gates+seg_split" : "seg+commit (R>32, gates+seg_split skipped)",
+                         d == 0 ? "bitwise" : "DIFF", ec, ey, es);
+             ok = ok && d == 0 && ec < 1e-4 && ey < 1e-3 && es < 1e-3;
+             for (int k = 0; k < nseg; ++k) { CK(cudaFree(sbase[k])); CK(cudaFree(sref[k])); }
+diff --git a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+index f89b4a4..3f2d4a0 100644
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -26,6 +26,7 @@
+ #include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
+ #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
++#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -651,6 +652,10 @@ int main(int argc, char** argv) {
+         if (!seen) auto_layers.push_back(l);
+     }
+     if (layers.empty()) layers = auto_layers;
++    if (layers.empty()) {
++        std::fprintf(stderr, "dec_moe_parity: no complete MoE layers found\n");
++        return 2;
++    }
+     if (stress_n > 0) {   // the first listed layer only
+         if (!two || fmt[layers[0]].first < 0) { std::fprintf(stderr, "--stress: two cards and a layer with experts\n"); return 2; }
+         stress(gguf_p.get(), layers[0], fmt[layers[0]].first, fmt[layers[0]].second, stress_n, stress_dup, stress_torn, stress_seed,
+@@ -1501,7 +1506,7 @@ int main(int argc, char** argv) {
+                 const auto a3 = down(d_parts2, (size_t) n * H);
+                 std::vector<int> rows;
+                 for (int i = 0; i < n; ++i) if (kind[i] == 0) rows.push_back(i);
+-                if (T <= kPeerMaxT) {
++                if (T <= K::kVerifyMaxT) {
+                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
+                     K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
+                     ck(cudaStreamSynchronize(s0), "vram");
+@@ -1513,8 +1518,8 @@ int main(int argc, char** argv) {
+                 ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "cc_major");
+                 const bool has_tma = cc_major >= 9;
+                 for (int kind : {1, 2, 3}) {
+-                    // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes and up to kDmMaxEnt (8) group entries
+-                    if (kind == 1 && (T > kPeerMaxT || !has_tma || L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
++                    // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes and up to kDmMaxEnt = kVerifyMaxT (8) group entries
++                    if (kind == 1 && (T > K::kVerifyMaxT || !has_tma || L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
+                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
+                     K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
+                     ck(cudaStreamSynchronize(s0), "vram kind");
+-- 
+2.39.5
+

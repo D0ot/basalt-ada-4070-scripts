@@ -302,10 +302,24 @@ if [[ "$ACTION" == "snapshot" ]]; then
   if [[ -x "$BASALT_DIR/$FROM_BUILD/basalt-device" && ! -x "$TARGET_DIR/basalt-device" ]]; then
     cp -fp "$BASALT_DIR/$FROM_BUILD/basalt-device" "$TARGET_DIR/basalt-device"
   fi
+  _snap_src_info=""
+  if [[ -f "$BIN_DIR/BUILD_INFO.txt" ]]; then
+    _snap_src_info="$BIN_DIR/BUILD_INFO.txt"
+  elif [[ -f "$BASALT_DIR/$FROM_BUILD/BUILD_INFO.txt" ]]; then
+    _snap_src_info="$BASALT_DIR/$FROM_BUILD/BUILD_INFO.txt"
+  fi
+  _snap_eng_sha=""
+  _snap_eng_br=""
+  if [[ -n "$_snap_src_info" ]]; then
+    _snap_eng_sha="$(sed -n 's/^engine_commit=//p' "$_snap_src_info" | head -n 1)"
+    _snap_eng_br="$(sed -n 's/^engine_branch=//p' "$_snap_src_info" | head -n 1)"
+  fi
   cat > "$TARGET_DIR/BUILD_INFO.txt" <<EOF
 version=$VER
 source=snapshot-from-bin
-timestamp=$(date -Is)
+${_snap_eng_br:+engine_branch=$_snap_eng_br
+}${_snap_eng_sha:+engine_commit=$_snap_eng_sha
+}timestamp=$(date -Is)
 EOF
   echo "[build-basalt] Snapshotted existing $BIN_DIR/* into $TARGET_DIR/"
   exit 0
