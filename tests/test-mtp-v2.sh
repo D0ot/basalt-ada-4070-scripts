@@ -15,6 +15,8 @@ PY="$BASALT_DIR/.venv/bin/python"
 GSQ_PACK="${GSQ_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt}"
 IQ4_PACK="${IQ4_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-IQ4_XS.basalt}"
 Q5_PACK="${Q5_PACK:-/mnt/storage/doot/models/basalt/Qwen4-35B-A3B-UD-Q5_K_XL.basalt}"
+PLE_Q8_GGUF="${PLE_Q8_GGUF:-/mnt/storage/doot/models/ista-lab-qwen4/Qwen4-35B-A3B-ngram-Q8_0.gguf}"
+PLE_IO="${PLE_IO:-direct}"
 MTP_V2_GGUF="${MTP_V2_GGUF:-/mnt/storage/doot/models/unsloth/mtp-Qwen4-35B-A3B-BF16-v2.gguf}"
 UNDO_BASE="${UNDO_BASE:-/mnt/storage/doot/models/basalt}"
 
@@ -51,11 +53,11 @@ Automated Qwen4-35B-A3B MTP v2 in-place .basalt upgrade & strict A/B evaluation 
            (`GSQ-RCO`, `UD-IQ4_XS`, `UD-Q5_K_XL`) with `--undo-dir` bit-exact rollback backups
   Stage 4: Post-graft MTP v2 A/B benchmark (`--drafter mtp`, `--drafter dflash2` invariance
            check, and `gsq-dual` parallel=2 concurrent HTTP throughput)
-  Stage 5: Writes auditable Markdown report `docs/basalt_ada_mtp_v2_eval_report.md`
+  Stage 5: Writes auditable Markdown report `docs/reports/basalt_ada_mtp_v2_eval_report_<scripts12>_<engine12>.md`
 
 Options:
   --mtp-gguf <FILE.gguf>    Path to MTP v2 BF16 GGUF (default: /mnt/storage/doot/models/unsloth/mtp-Qwen4-35B-A3B-BF16-v2.gguf)
-  --build-ver <VER>         Engine build directory suffix (default: v12)
+  --build-ver <VER>         Engine build directory suffix (default: v20)
   --dry-run                 Run Stage 0 + Stage 1 + Stage 3 `--dry-run` without modifying any .basalt file
   --skip-bench              Graft packs only (skip Stage 2/4 basalt-bench & HTTP evaluations)
   --skip-dual               Skip parallel=2 dual-slot HTTP evaluation
@@ -64,7 +66,7 @@ Options:
   --runner <manual|agent>   Record execution actor in report (default: agent)
   --port <PORT>             Temporary local port for dual-slot HTTP tests (default: 18096)
   --workdir <DIR>           Working directory for logs/JSONs
-  --out <FILE.md>           Markdown report output (default: docs/basalt_ada_mtp_v2_eval_report.md)
+  --out <FILE.md>           Markdown report output (default: docs/reports/basalt_ada_mtp_v2_eval_report_<scripts12>_<engine12>.md)
   -h, --help                Show this help
 EOF
 }
@@ -87,7 +89,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-mkdir -p "$(dirname "$OUT_MD")"
 export LD_LIBRARY_PATH="/opt/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$WORK_DIR" "$(dirname "$OUT_MD")"
 
@@ -206,6 +207,31 @@ GRAFT_JSONL="$WORK_DIR/graft_manifests.jsonl"
 : > "$DUAL_JSONL"
 : > "$GRAFT_JSONL"
 
+pack_has_ple() {
+  local pack="$1"
+  [[ -f "$pack" ]] || return 1
+  "$PY" - "$BASALT_DIR" "$pack" <<'PYEOF'
+import json, sys
+sys.path.insert(0, sys.argv[1] + "/tools")
+from model_file import ModelFile
+meta = json.loads(ModelFile(sys.argv[2]).read("meta"))
+sys.exit(0 if "per_layer_token_embd.weight" in (meta.get("tensors") or {}) else 1)
+PYEOF
+}
+
+resolve_ple_for_pack() {
+  local pack="$1"
+  if [[ -f "$PLE_Q8_GGUF" ]]; then
+    echo "$PLE_Q8_GGUF"
+  elif pack_has_ple "$pack"; then
+    echo ""
+  elif [[ -f "$GSQ_PACK" ]] && pack_has_ple "$GSQ_PACK"; then
+    echo "$GSQ_PACK"
+  else
+    echo ""
+  fi
+}
+
 run_drafter_bench() {
   local tag="$1"
   local label="$2"
@@ -215,9 +241,21 @@ run_drafter_bench() {
   local out_json="$WORK_DIR/${tag}.json"
   local stderr_log="$WORK_DIR/${tag}.stderr.log"
   local log_sub="$WORK_DIR/logs_${tag}"
+  local ple_src
+  ple_src="$(resolve_ple_for_pack "$pack")"
+  local ple_args=(--ple-io "$PLE_IO")
+  if [[ "$PLE_IO" == "direct" ]]; then
+    ple_args+=(--ple-row-cache 4194304)
+  fi
+  if [[ -n "$ple_src" ]]; then
+    ple_args+=(--ple-model "$ple_src")
+  elif ! pack_has_ple "$pack"; then
+    echo "ERROR: $pack has no embedded PLE and PLE_Q8_GGUF not found at $PLE_Q8_GGUF" >&2
+    exit 1
+  fi
   mkdir -p "$log_sub"
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
-  echo "[Bench] $label (drafter=$drafter, spec=8, seed=$SEED, reps=$REPS) ..."
+  echo "[Bench] $label (drafter=$drafter, spec=8, seed=$SEED, reps=$REPS, ple=${ple_src:-embedded}) ..."
   "$BUILD_DIR/basalt-bench" \
     --model "$pack" \
     -o json \
@@ -227,7 +265,7 @@ run_drafter_bench() {
     -r "$REPS" \
     --logs "$log_sub" \
     -- --kv int8 --max-context 262144 --drafter "$drafter" --spec 8 \
-       --resident-experts --ple-io ram --prefill-cpu-share 0.5 \
+       --resident-experts "${ple_args[@]}" --prefill-cpu-share 0.5 \
        --vram-reserve-mib 450 --ram-reserve-mib 6144 \
     > "$out_json" 2> "$stderr_log"
   printf "%s\t%s\t%s\t%s\n" "$tag" "$label" "$drafter" "$out_json" >> "$BENCH_TSV"

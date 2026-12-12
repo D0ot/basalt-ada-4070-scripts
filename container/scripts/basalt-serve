@@ -242,6 +242,31 @@ case "$MODE" in
     ;;
 esac
 
+RAW_ARGS=("$@")
+FILTERED_ARGS=()
+idx=0
+while (( idx < ${#RAW_ARGS[@]} )); do
+  case "${RAW_ARGS[$idx]}" in
+    --config)
+      if (( idx + 1 >= ${#RAW_ARGS[@]} )); then
+        echo "[basalt-serve] --config requires a file path" >&2
+        exit 2
+      fi
+      CFG="${RAW_ARGS[$((idx + 1))]}"
+      idx=$((idx + 2))
+      ;;
+    --config=*)
+      CFG="${RAW_ARGS[$idx]#--config=}"
+      idx=$((idx + 1))
+      ;;
+    *)
+      FILTERED_ARGS+=("${RAW_ARGS[$idx]}")
+      idx=$((idx + 1))
+      ;;
+  esac
+done
+set -- ${FILTERED_ARGS[@]+"${FILTERED_ARGS[@]}"}
+
 if [[ ! -f "$CFG" ]]; then
   echo "[basalt-serve] Config file not found: $CFG" >&2
   exit 1
@@ -268,9 +293,72 @@ mkdir -p "$CONV_CACHE_DIR" "$PROFILE_DIR" "$TOTALS_DIR" "${HOME:-$RUNTIME_DIR/ho
 TOTALS_FILE="$TOTALS_DIR/${CANON_MODE}.totals.json"
 
 TMP_CFG=""
+CHILD_PID=""
+TEE_PID=""
+STOPPING=0
+CLEANED_UP=0
+
 cleanup() {
-  [[ -n "$TMP_CFG" && -f "$TMP_CFG" ]] && rm -f "$TMP_CFG"
+  local rc=$?
+  set +e
+  if [[ "$CLEANED_UP" -eq 1 ]]; then
+    exit "$rc"
+  fi
+  CLEANED_UP=1
+  if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$TMP_CFG" && -f "$TMP_CFG" ]]; then
+    rm -f "$TMP_CFG"
+  fi
+  if [[ -n "$TEE_PID" ]]; then
+    exec >&- 2>&-
+    local i=0 stat_line="" st=""
+    while [[ "$i" -lt 40 ]] && kill -0 "$TEE_PID" 2>/dev/null; do
+      if [[ -r "/proc/$TEE_PID/stat" ]]; then
+        IFS= read -r stat_line < "/proc/$TEE_PID/stat" || stat_line=""
+        st="${stat_line##*) }"
+        st="${st%% *}"
+        [[ "$st" == "Z" ]] && break
+      else
+        break
+      fi
+      sleep 0.05
+      i=$((i + 1))
+    done
+    if [[ "$st" != "Z" ]] && kill -0 "$TEE_PID" 2>/dev/null; then
+      kill -TERM "$TEE_PID" 2>/dev/null || true
+    fi
+    wait "$TEE_PID" 2>/dev/null || true
+  fi
+  exit "$rc"
 }
+
+on_signal() {
+  local sig="$1"
+  local code=143
+  [[ "$sig" == "INT" ]] && code=130
+  [[ "$sig" == "HUP" ]] && code=129
+  if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    if [[ "$STOPPING" -eq 0 ]]; then
+      STOPPING=1
+      # Forward SIGTERM so serve/server.py performs graceful QUIT and flushes caches/profiles in PID 1.
+      kill -TERM "$CHILD_PID" 2>/dev/null || true
+    elif [[ "$sig" == "INT" ]]; then
+      kill -KILL "$CHILD_PID" 2>/dev/null || true
+    fi
+  elif [[ "$STOPPING" -eq 0 ]]; then
+    exit "$code"
+  fi
+}
+
+if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" || -n "${LOG_FILE:-}" ]]; then
+  trap cleanup EXIT
+  trap 'on_signal INT' INT
+  trap 'on_signal TERM' TERM
+  trap 'on_signal HUP' HUP
+fi
 
 if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
   if [[ -n "${BASALT_MODEL:-}" && ! -f "$BASALT_MODEL" ]]; then
@@ -286,27 +374,111 @@ if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
     PROFILE_SAVE="$PROFILE_DIR/${MODEL_BASE}.prof"
   fi
   TMP_CFG="$(mktemp /tmp/basalt-container-config-XXXXXX.json)"
-  trap cleanup EXIT INT TERM
-  "$PY" - "$CFG" "$TMP_CFG" "${BASALT_MODEL:-}" "${BASALT_PLE_MODEL:-}" "$PROFILE_SAVE" <<'PYEOF'
+  "$PY" - "$CFG" "$TMP_CFG" "${BASALT_MODEL:-}" "${BASALT_PLE_MODEL:-}" "$PROFILE_SAVE" "$BASALT_DIR" <<'PYEOF'
 import json, os, pathlib, sys
-src, dst, model, ple_model, prof_save = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+src, dst, model, ple_model, prof_save, basalt_dir = sys.argv[1:7]
+sys.path.insert(0, basalt_dir)
+base_paths = {
+    "api-key-file", "tls-cert", "tls-key", "totals-file",
+    "model", "mmproj", "draft-model", "ple-model",
+    "expert-profile", "expert-profile-save", "conversation-cache-dir", "control-vector",
+}
+try:
+    from serve.config import CONFIG_PATHS, ENGINE_CONFIG_PATHS
+    path_keys = base_paths | set(CONFIG_PATHS) | set(ENGINE_CONFIG_PATHS)
+except Exception:
+    path_keys = base_paths
+src_dir = os.path.dirname(os.path.abspath(src))
+
+def canon_key(raw_k: str) -> str:
+    return raw_k.strip().removeprefix("--").lower().replace("_", "-")
+
+def norm_one(v: str) -> str:
+    if not v:
+        return v
+    exp = os.path.expanduser(v)
+    if os.path.isabs(exp):
+        return exp
+    return os.path.normpath(os.path.join(src_dir, exp))
+
+def norm_scaled(item):
+    if not isinstance(item, str) or not item:
+        return item
+    p, sep, scale = item.rpartition(":")
+    if sep and p:
+        return f"{norm_one(p)}:{scale}"
+    return item
+
+def norm_section(sec):
+    if not isinstance(sec, dict):
+        return
+    for raw_k, val in list(sec.items()):
+        if not isinstance(raw_k, str):
+            continue
+        canon = canon_key(raw_k)
+        if canon == "control-vector":
+            if isinstance(val, str) and val:
+                sec[raw_k] = norm_one(val)
+            elif isinstance(val, list):
+                sec[raw_k] = [norm_one(x) if isinstance(x, str) and x else x for x in val]
+        elif canon == "control-vector-scaled":
+            if isinstance(val, str) and val:
+                sec[raw_k] = norm_scaled(val)
+            elif isinstance(val, list):
+                sec[raw_k] = [norm_scaled(x) for x in val]
+        elif canon in path_keys:
+            if canon == "totals-file" and isinstance(val, str) and val.strip().lower() in ("none", "off"):
+                continue
+            if isinstance(val, str) and val:
+                sec[raw_k] = norm_one(val)
+            elif isinstance(val, list):
+                sec[raw_k] = [norm_one(x) if isinstance(x, str) and x else x for x in val]
+
+def find_key(sec, target_canon):
+    if not isinstance(sec, dict):
+        return None
+    for k in list(sec.keys()):
+        if isinstance(k, str) and canon_key(k) == target_canon:
+            return k
+    return None
+
 with open(src, "r", encoding="utf-8") as f:
     data = json.load(f)
-m = data["models"][0]
+norm_section(data)
+norm_section(data.get("server"))
+norm_section(data.get("engine"))
+for entry in (data.get("models") or []):
+    norm_section(entry)
+
+if isinstance(data.get("models"), list) and data["models"] and isinstance(data["models"][0], dict):
+    m = data["models"][0]
+elif isinstance(data.get("engine"), dict):
+    m = data["engine"]
+else:
+    m = data
+
 if model:
-    m["model"] = os.path.abspath(model)
-    if "expert-profile-save" in m:
-        m["expert-profile-save"] = prof_save
-    if not ple_model and "ple-model" in m and not os.path.isfile(m["ple-model"]):
-        sib = pathlib.Path(m["model"]).parent / os.path.basename(m["ple-model"])
+    mk = find_key(m, "model") or "model"
+    m[mk] = os.path.abspath(model)
+    eps_k = find_key(m, "expert-profile-save")
+    if eps_k is not None:
+        m[eps_k] = prof_save
+    ple_k = find_key(m, "ple-model")
+    if not ple_model and ple_k is not None and isinstance(m.get(ple_k), str) and not os.path.isfile(m[ple_k]):
+        sib = pathlib.Path(m[mk]).parent / os.path.basename(m[ple_k])
         if sib.is_file():
-            m["ple-model"] = str(sib)
+            m[ple_k] = str(sib)
         else:
-            m.pop("ple-model", None)
+            m.pop(ple_k, None)
+ple_k = find_key(m, "ple-model")
 if ple_model == "self":
-    m.pop("ple-model", None)
+    if ple_k is not None:
+        m.pop(ple_k, None)
+    eng_ple = find_key(data.get("engine"), "ple-model")
+    if eng_ple is not None:
+        data["engine"].pop(eng_ple, None)
 elif ple_model:
-    m["ple-model"] = os.path.abspath(ple_model)
+    m[ple_k or "ple-model"] = os.path.abspath(ple_model)
 with open(dst, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2, ensure_ascii=False)
 PYEOF
@@ -330,14 +502,25 @@ CMD=(
 echo "[basalt-serve] mode=$MODE config=$CFG listen=${HOST}:${PORT}" >&2
 echo "[basalt-serve] writable runtime: cache=$CONV_CACHE_DIR profile_save=$PROFILE_SAVE" >&2
 
-if [[ -n "${LOG_FILE:-}" ]]; then
-  mkdir -p "$(dirname "$LOG_FILE")"
-  "${CMD[@]}" 2>&1 | tee -a "$LOG_FILE"
-  exit "${PIPESTATUS[0]}"
-fi
-
-if [[ -n "$TMP_CFG" ]]; then
-  "${CMD[@]}"
-else
+if [[ -z "$TMP_CFG" && -z "${LOG_FILE:-}" ]]; then
   exec "${CMD[@]}"
 fi
+
+if [[ -n "${LOG_FILE:-}" ]]; then
+  mkdir -p "$(dirname "$LOG_FILE")"
+  exec > >(trap '' TERM; exec tee -i -a "$LOG_FILE") 2>&1
+  TEE_PID=$!
+fi
+
+"${CMD[@]}" &
+CHILD_PID=$!
+
+while true; do
+  CHILD_RC=0
+  wait "$CHILD_PID" || CHILD_RC=$?
+  if ! kill -0 "$CHILD_PID" 2>/dev/null; then
+    break
+  fi
+done
+CHILD_PID=""
+exit "$CHILD_RC"

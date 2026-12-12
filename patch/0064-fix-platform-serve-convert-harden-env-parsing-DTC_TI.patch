@@ -1,0 +1,523 @@
+From d5932584ff4a7479e9ea0dc7926adeee8cd0c10e Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 12 Dec 2026 11:59:18 +0800
+Subject: [PATCH 64/64] fix(platform,serve,convert): harden env parsing &
+ DTC_TILE=auto, OutputParser inline calls, and verify_pack MTP checks
+
+- platform/env & serve/engine/env.py: enforce strict ASCII integer/float parsing (rejecting '- -5', '+ 5', '0x 10', Unicode digits, vertical tabs, and hex floats across C++ and Python), make BASALT_DTC_TILE=auto/default preserve hardware default_bytes (0 on 46-SM RTX 4070), sync env_qsa_prefill_fp32 default to 65536, and isolate env_test.cpp from ambient BASALT_* vars.
+- serve/frontend.py: bound OutputParser.finish() inline </tool_call>-less recovery inside <think> to _func_end() and stop parse_tool_call() at </function>, preserving trailing </think>/content and subsequent calls without merging parameters.
+- tools/convert/verify_pack.py: allow quantized MTP dense conversions in both mtp/dense and mtp/gguf under --compat-bf16, and validate copied mtp/gguf offsets/bounds on --sections-from packs instead of requiring source tensors.
+---
+ include/basalt/platform/env.hpp      |  9 ++--
+ serve/engine/env.py                  | 24 +++++-----
+ serve/frontend.py                    | 41 ++++++++++++++++-
+ serve/tests/test_call_in_thinking.py | 37 +++++++++++++++
+ serve/tests/test_env.py              |  9 ++++
+ src/platform/env.cpp                 | 33 ++++++++++----
+ tests/platform/env_test.cpp          | 32 ++++++++++---
+ tools/convert/test_convert.py        | 67 ++++++++++++++++++++++++++++
+ tools/convert/verify_pack.py         | 22 +++++++--
+ 9 files changed, 239 insertions(+), 35 deletions(-)
+
+diff --git a/include/basalt/platform/env.hpp b/include/basalt/platform/env.hpp
+index bda4f9326c05..50ee19b3e6bd 100644
+--- a/include/basalt/platform/env.hpp
++++ b/include/basalt/platform/env.hpp
+@@ -54,14 +54,15 @@ double env_f64_or(std::string_view primary, std::string_view legacy_fallback, do
+ /// Specialized polymorphic parsers shared by kernel call sites and startup validation:
+ ///   BASALT_SUB8_GY:     unset / "auto" -> -1; "0"/false/off/no -> 0; integer in [1, 128] -> N.
+ int env_sub8_gy();
+-///   BASALT_DTC_TILE:    unset -> default_bytes; "a"/"auto" -> 49152; "0"/false/off -> 0;
++///   BASALT_DTC_TILE:    unset / "auto" / "default" -> default_bytes; "a" / "48k" -> 49152; "0"/false/off -> 0;
+ ///                       "1"/true/on/max/99k -> 101376; integer in [1024, 262144] -> bytes.
+ int env_dtc_tile(int default_bytes);
+ ///   BASALT_DUAL_MTP_TH: unset / "auto" -> -1.0f; "0"/false/off -> 0.0f; float in (0.0f, 0.99f] -> floor.
+ float env_dual_mtp_th();
+-///   BASALT_QSA_PREFILL_FP32: unset / "auto" -> default_blocks (4096); "1"/on/true/yes/fp32/tf32x3 -> 0;
+-///                            "0"/off/false/no/bf16 -> INT64_MAX; positive integer <blocks> -> <blocks>.
+-int64_t env_qsa_prefill_fp32(int64_t default_blocks = 4096);
++///   BASALT_QSA_PREFILL_FP32: unset / "auto" -> default_blocks (65536 = 256K tokens at idx_block=4);
++///                            "1"/on/true/yes/fp32/tf32x3 -> 0; "0"/off/false/no/bf16 -> INT64_MAX;
++///                            positive integer <blocks> -> <blocks>.
++int64_t env_qsa_prefill_fp32(int64_t default_blocks = 65536);
+ 
+ template <typename Enum>
+ struct EnvEnumEntry {
+diff --git a/serve/engine/env.py b/serve/engine/env.py
+index 7dd964bcfad9..97462154a7f0 100644
+--- a/serve/engine/env.py
++++ b/serve/engine/env.py
+@@ -7,6 +7,7 @@ from __future__ import annotations
+ 
+ import math
+ import os
++import re
+ import sys
+ from typing import Mapping, Sequence, TypeVar
+ 
+@@ -15,6 +16,8 @@ T = TypeVar("T")
+ _TRUE_TOKENS = frozenset({"1", "true", "yes", "on", "y", "t"})
+ _FALSE_TOKENS = frozenset({"0", "false", "no", "off", "n", "f"})
+ _AUTO_TOKENS = frozenset({"auto", "default", "-1"})
++_INT_RE = re.compile(r"^[+-]?(?:[0-9]+|0[xX][0-9a-fA-F]+)$")
++_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+ _WARNED: set[str] = set()
+ 
+ 
+@@ -85,18 +88,17 @@ def env_int(
+     raw = get_env_trimmed(name, environ)
+     if raw is None:
+         return default
+-    s = raw
+-    neg = False
+-    if s[0] in "+-":
+-        neg = s[0] == "-"
+-        s = s[1:]
+-    base = 10
+-    if s.startswith(("0x", "0X")):
+-        base = 16
+-        s = s[2:]
+-    ok = bool(s) and s[0] not in "+-" and "_" not in s
++    ok = _INT_RE.fullmatch(raw) is not None
+     val = default
+     if ok:
++        s = raw
++        neg = False
++        if s[0] in "+-":
++            neg = s[0] == "-"
++            s = s[1:]
++        base = 16 if s.startswith(("0x", "0X")) else 10
++        if base == 16:
++            s = s[2:]
+         try:
+             mag = int(s, base)
+             val = -mag if neg else mag
+@@ -121,7 +123,7 @@ def env_float(
+     raw = get_env_trimmed(name, environ)
+     if raw is None:
+         return default
+-    ok = "_" not in raw
++    ok = _FLOAT_RE.fullmatch(raw) is not None
+     val = default
+     if ok:
+         try:
+diff --git a/serve/frontend.py b/serve/frontend.py
+index 4661b31dc23c..069c94d65a01 100644
+--- a/serve/frontend.py
++++ b/serve/frontend.py
+@@ -845,6 +845,35 @@ def param_end(text: str, final: bool = False, name: str | None = None) -> int:
+     return fallback if final else (-2 if fallback >= 0 else -1)
+ 
+ 
++def _func_end(text: str) -> int:
++    """End index (immediately after `</function>`) of a `<function=...>` call body, walking parameters with `param_end`
++    so quoted `</function>` inside a parameter value is not split early. Returns -1 if incomplete or malformed."""
++    s = text.lstrip()
++    pos = len(text) - len(s)
++    if not s.startswith("<function="):
++        return -1
++    gt = text.find(">", pos)
++    if gt < 0:
++        return -1
++    pos = gt + 1
++    while True:
++        rest = text[pos:]
++        s = rest.lstrip()
++        pos += len(rest) - len(s)
++        if s.startswith(PARAM_START):
++            gt = text.find(">", pos)
++            if gt < 0:
++                return -1
++            end = param_end(text[gt + 1:], final=True, name=text[pos:gt].split("=", 1)[1].strip())
++            if end < 0:
++                return -1
++            pos = gt + 1 + end + len(PARAM_END)
++        elif s.startswith(FUNC_END):
++            return pos + len(FUNC_END)
++        else:
++            return -1
++
++
+ def call_end(text: str, final: bool = False) -> int:
+     """Where a call body ends: the `</tool_call>` after its own `</function>` (found via param_end); -1: incomplete.
+     A body not in the call format ends at the first `</tool_call>`."""
+@@ -1045,6 +1074,8 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
+     props = _tool_properties(schema)
+     args = {}
+     while "<parameter=" in rest:
++        if rest.lstrip().startswith(FUNC_END):
++            break
+         rest = rest[rest.index("<parameter=") + len("<parameter="):]
+         pname = rest[:rest.index(">")]
+         rest = rest[rest.index(">") + 1:]
+@@ -1680,14 +1711,17 @@ class OutputParser(CodeTracker):
+         out = self.feed("", final=True)
+         if self.state == "call" and self.think_open:
+             raw = self.buf
++            fn_end = _func_end(raw)
+             name = raw.strip()[len("<function="):].split(">", 1)[0] if raw.strip().startswith("<function=") else ""
+-            if "</function>" in raw and name:
++            if fn_end >= 0 and name:
++                body, rest = raw[:fn_end], raw[fn_end:]
+                 try:
+-                    call = parse_tool_call(raw, self.schemas.get(name))
++                    call = parse_tool_call(body, self.schemas.get(name))
+                 except ValueError:
+                     call = None
+                 if call is not None:
+                     if self.stream_tools:
++                        self._buf = body
+                         out += self._scan(final=True)
+                         out += self._close_scan()
+                         if self.scall is not None:
+@@ -1697,6 +1731,9 @@ class OutputParser(CodeTracker):
+                     self.buf = ""
+                     self._reset_scan()
+                     self.state, self.lead = "content", True
++                    if rest:
++                        self.buf = rest
++                        out += self.finish()
+                     return out
+             k_end = raw.find(CALL_END)
+             k_th = raw.find(THINK_END)
+diff --git a/serve/tests/test_call_in_thinking.py b/serve/tests/test_call_in_thinking.py
+index a7d6c3f643f3..89bac969ab7c 100644
+--- a/serve/tests/test_call_in_thinking.py
++++ b/serve/tests/test_call_in_thinking.py
+@@ -128,6 +128,43 @@ class CallInsideTheThinking(unittest.TestCase):
+                 self.assertEqual([c.name for c in calls(evs)], ["bash"])
+                 self.assertEqual(joined(evs, "reasoning"), "I will use <tool_call> here\n")
+ 
++    def test_missing_close_tag_inside_thinking_preserves_answer_and_subsequent_calls(self):
++        # 1) Inline call inside <think> omits </tool_call>, followed by </think> and the final answer.
++        text1 = (
++            f"Let me check.\n{CALL_START}\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
++            "</think>\n\nThe answer is 42."
++        )
++        for stream_tools in (False, True):
++            for width in WIDTHS:
++                with self.subTest(case="answer", stream_tools=stream_tools, width=width):
++                    p, evs = parse(text1, width, stream_tools=stream_tools)
++                    self.assertEqual(joined(evs, "reasoning"), "Let me check.\n")
++                    self.assertEqual([c.name for c in calls(evs)], ["bash"])
++                    self.assertEqual(calls(evs)[0].arguments, {"command": "ls"})
++                    self.assertEqual(joined(evs, "content"), "The answer is 42.")
++                    self.assertFalse(p.think_open)
++
++        # 2) Two </tool_call>-less inline calls inside <think> must remain distinct without merging parameters.
++        tools2 = [
++            {"name": "a", "parameters": {"properties": {"x": {"type": "integer"}}}},
++            {"name": "b", "parameters": {"properties": {"y": {"type": "integer"}}}},
++        ]
++        text2 = (
++            f"plan\n{CALL_START}\n<function=a>\n<parameter=x>1</parameter>\n</function>\n"
++            f"{CALL_START}\n<function=b>\n<parameter=y>2</parameter>\n</function>"
++        )
++        for stream_tools in (False, True):
++            for width in WIDTHS:
++                with self.subTest(case="two_calls", stream_tools=stream_tools, width=width):
++                    p = OutputParser(thinking=True, tools=tools2, stream_tools=stream_tools)
++                    evs = []
++                    for i in range(0, len(text2), width):
++                        evs += p.feed(text2[i:i + width])
++                    evs += p.finish()
++                    cs = calls(evs)
++                    self.assertEqual([(c.name, c.arguments) for c in cs], [("a", {"x": 1}), ("b", {"y": 2})])
++                    self.assertEqual(joined(evs, "reasoning"), "plan\n")
++
+ 
+ class ReplyThatEndsInItsCall(unittest.TestCase):
+     """The reply the log captured: thinking, its call, the turn's end. One pass, one call, no second generation."""
+diff --git a/serve/tests/test_env.py b/serve/tests/test_env.py
+index 442cb8e90087..57d1faaf0997 100644
+--- a/serve/tests/test_env.py
++++ b/serve/tests/test_env.py
+@@ -44,9 +44,18 @@ class EnvParserTests(unittest.TestCase):
+         self.assertEqual(env_tristate("T", -1, {"T": "false"}), 0)
+         self.assertEqual(env_tristate("T", -1, {"T": "on"}), 1)
+         self.assertEqual(env_int("M", 0, 0, 1024, {"M": "0x3f"}), 63)
++        self.assertEqual(env_int("M", 0, -100, 100, {"M": "-0x3f"}), -63)
++        self.assertEqual(env_int("M", 0, 0, 1024, {"M": "007"}), 7)
+         self.assertEqual(env_int("M", 9, 0, 1024, {"M": "12abc"}), 9)
++        for bad_int in ("- -5", "+ -5", "+ 5", "0x 10", "1_000", "\u0661\u0662"):
++            reset_env_warnings_for_testing()
++            self.assertEqual(env_int("BAD_I", -999, -100, 100, {"BAD_I": bad_int}), -999, bad_int)
+         self.assertAlmostEqual(env_float("F", 0.1, 0.0, 1.0, {"F": "0.75"}), 0.75)
++        self.assertAlmostEqual(env_float("F", 0.1, 0.0, 1.0, {"F": "+.5"}), 0.5)
+         self.assertAlmostEqual(env_float("F", 0.1, 0.0, 1.0, {"F": "nan"}), 0.1)
++        for bad_f in ("1.5\x0b", "\x0b1.5", "inf", "-inf", "0x1p2", "1_0.5", "\u0661.\u0665"):
++            reset_env_warnings_for_testing()
++            self.assertAlmostEqual(env_float("BAD_F", -999.0, -100.0, 100.0, {"BAD_F": bad_f}), -999.0, msg=bad_f)
+         self.assertEqual(env_enum("H", "listed", [("listed", "listed"), ("whole", "whole")], {"H": "WHOLE"}), "whole")
+ 
+     def test_child_env_distinguishes_cli_vision_cpu_from_user_env(self) -> None:
+diff --git a/src/platform/env.cpp b/src/platform/env.cpp
+index 921e05c69083..f85a7648c813 100644
+--- a/src/platform/env.cpp
++++ b/src/platform/env.cpp
+@@ -96,10 +96,23 @@ bool parse_i64_strict(std::string_view raw, int64_t& out) {
+ 
+ bool parse_f64_strict(const std::string& raw, double& out) {
+     if (raw.empty()) return false;
+-    errno = 0;
+-    char* end = nullptr;
+-    const double v = std::strtod(raw.c_str(), &end);
+-    if (errno == ERANGE || end != raw.c_str() + raw.size() || !std::isfinite(v)) return false;
++    std::string_view s(raw);
++    if (s[0] == '+') {
++        s.remove_prefix(1);
++        if (s.empty() || s[0] == '+' || s[0] == '-') return false;
++    }
++    // Strict ASCII decimal float only (matching serve/engine/env.py; reject whitespace, hex floats, nan/inf).
++    const unsigned char first = static_cast<unsigned char>(s[0]);
++    if (!((first >= '0' && first <= '9') || first == '.' || first == '-')) return false;
++    for (char ch : s) {
++        const unsigned char uc = static_cast<unsigned char>(ch);
++        if (!((uc >= '0' && uc <= '9') || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-')) {
++            return false;
++        }
++    }
++    double v = 0.0;
++    const auto res = std::from_chars(s.data(), s.data() + s.size(), v, std::chars_format::general);
++    if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || !std::isfinite(v)) return false;
+     out = v;
+     return true;
+ }
+@@ -221,11 +234,12 @@ void validate_knob(const char* name, const EngineKnobSpec& spec) {
+             const std::string lo = lower_ascii(*raw);
+             bool b = false;
+             int64_t v = 0;
+-            const bool ok = lo == "a" || lo == "auto" || lo == "48k" || lo == "max" || lo == "99k" ||
+-                            match_bool_token(lo, b) || (parse_i64_strict(*raw, v) && v >= 1024 && v <= 262144);
++            const bool ok = lo == "auto" || lo == "default" || lo == "a" || lo == "48k" || lo == "max" ||
++                            lo == "99k" || match_bool_token(lo, b) ||
++                            (parse_i64_strict(*raw, v) && v >= 1024 && v <= 262144);
+             if (!ok && warn_once_guard(name)) {
+                 basalt::log::warn("basalt env",
+-                                  "invalid BASALT_DTC_TILE='%s' (expected 0/off, 1/on/max, a/auto, or bytes in [1024, 262144]); using default",
++                                  "invalid BASALT_DTC_TILE='%s' (expected auto/default, 0/off, 1/on/max/99k, a/48k, or bytes in [1024, 262144]); using default",
+                                   raw->c_str());
+             }
+             break;
+@@ -368,7 +382,8 @@ int env_dtc_tile(int default_bytes) {
+     const auto raw = get_env_trimmed(kName);
+     if (!raw) return default_bytes;
+     const std::string lo = lower_ascii(*raw);
+-    if (lo == "a" || lo == "auto" || lo == "48k") return 48 * 1024;
++    if (lo == "auto" || lo == "default") return default_bytes;
++    if (lo == "a" || lo == "48k") return 48 * 1024;
+     if (lo == "max" || lo == "99k") return 99 * 1024;
+     bool b = false;
+     if (match_bool_token(lo, b)) return b ? (99 * 1024) : 0;
+@@ -376,7 +391,7 @@ int env_dtc_tile(int default_bytes) {
+     if (parse_i64_strict(*raw, v) && v >= 1024 && v <= 262144) return static_cast<int>(v);
+     if (warn_once_guard(kName)) {
+         basalt::log::warn("basalt env",
+-                          "invalid BASALT_DTC_TILE='%s' (expected 0/off, 1/on/max, a/auto, or bytes in [1024, 262144]); using default %d",
++                          "invalid BASALT_DTC_TILE='%s' (expected auto/default, 0/off, 1/on/max/99k, a/48k, or bytes in [1024, 262144]); using default %d",
+                           raw->c_str(), default_bytes);
+     }
+     return default_bytes;
+diff --git a/tests/platform/env_test.cpp b/tests/platform/env_test.cpp
+index 9dd50e8aed8f..01758e374cce 100644
+--- a/tests/platform/env_test.cpp
++++ b/tests/platform/env_test.cpp
+@@ -78,9 +78,17 @@ int main() {
+     // 5. Floating-point parsing.
+     set_env(kVar, "0.45");
+     check(std::fabs(env_f64(kVar, 0.1, 0.0, 1.0) - 0.45) < 1e-9, "env_f64 parses finite float");
++    set_env(kVar, "+0.5");
++    check(std::fabs(env_f64(kVar, 0.1, 0.0, 1.0) - 0.5) < 1e-9, "env_f64 accepts leading plus");
+     set_env(kVar, "nan");
+     env_bump_epoch_for_testing();
+     check(std::fabs(env_f64(kVar, 0.25, 0.0, 1.0) - 0.25) < 1e-9, "env_f64 rejects NaN");
++    set_env(kVar, "\x0b" "0.5");
++    env_bump_epoch_for_testing();
++    check(std::fabs(env_f64(kVar, 0.25, 0.0, 1.0) - 0.25) < 1e-9, "env_f64 rejects leading vertical tab");
++    set_env(kVar, "0x1p-1");
++    env_bump_epoch_for_testing();
++    check(std::fabs(env_f64(kVar, 0.25, 0.0, 1.0) - 0.25) < 1e-9, "env_f64 rejects hex float");
+ 
+     // 6. Enum parsing.
+     set_env(kVar, "WHOLE");
+@@ -97,6 +105,12 @@ int main() {
+     check(env_sub8_gy() == 16, "BASALT_SUB8_GY=16 -> 16");
+     unset_env("BASALT_SUB8_GY");
+ 
++    set_env("BASALT_DTC_TILE", "auto");
++    check(env_dtc_tile(0) == 0 && env_dtc_tile(99 * 1024) == 99 * 1024,
++          "BASALT_DTC_TILE=auto preserves hardware default_bytes (0 on 4070, 99 KiB on sm_90+)");
++    set_env("BASALT_DTC_TILE", "default");
++    check(env_dtc_tile(0) == 0 && env_dtc_tile(48 * 1024) == 48 * 1024,
++          "BASALT_DTC_TILE=default preserves hardware default_bytes");
+     set_env("BASALT_DTC_TILE", "a");
+     check(env_dtc_tile(0) == 48 * 1024, "BASALT_DTC_TILE=a -> 48 KiB");
+     set_env("BASALT_DTC_TILE", "1");
+@@ -113,18 +127,20 @@ int main() {
+     check(std::fabs(env_dual_mtp_th() - 0.55f) < 1e-6f, "BASALT_DUAL_MTP_TH=0.55 -> 0.55f");
+     unset_env("BASALT_DUAL_MTP_TH");
+ 
++    unset_env("BASALT_QSA_PREFILL_FP32");
++    check(env_qsa_prefill_fp32() == 65536, "BASALT_QSA_PREFILL_FP32 unset defaults to 65536 blocks (256K)");
+     set_env("BASALT_QSA_PREFILL_FP32", "OFF");
+-    check(env_qsa_prefill_fp32(4096) == std::numeric_limits<int64_t>::max(),
++    check(env_qsa_prefill_fp32() == std::numeric_limits<int64_t>::max(),
+           "BASALT_QSA_PREFILL_FP32=OFF (uppercase) -> INT64_MAX");
+     set_env("BASALT_QSA_PREFILL_FP32", "  BF16 ");
+-    check(env_qsa_prefill_fp32(4096) == std::numeric_limits<int64_t>::max(),
++    check(env_qsa_prefill_fp32() == std::numeric_limits<int64_t>::max(),
+           "BASALT_QSA_PREFILL_FP32='  BF16 ' -> INT64_MAX");
+     set_env("BASALT_QSA_PREFILL_FP32", "FP32");
+-    check(env_qsa_prefill_fp32(4096) == 0, "BASALT_QSA_PREFILL_FP32=FP32 (uppercase) -> 0");
++    check(env_qsa_prefill_fp32() == 0, "BASALT_QSA_PREFILL_FP32=FP32 (uppercase) -> 0");
+     set_env("BASALT_QSA_PREFILL_FP32", "YES");
+-    check(env_qsa_prefill_fp32(4096) == 0, "BASALT_QSA_PREFILL_FP32=YES -> 0");
++    check(env_qsa_prefill_fp32() == 0, "BASALT_QSA_PREFILL_FP32=YES -> 0");
+     set_env("BASALT_QSA_PREFILL_FP32", "2048");
+-    check(env_qsa_prefill_fp32(4096) == 2048, "BASALT_QSA_PREFILL_FP32=2048 -> 2048");
++    check(env_qsa_prefill_fp32() == 2048, "BASALT_QSA_PREFILL_FP32=2048 -> 2048");
+     unset_env("BASALT_QSA_PREFILL_FP32");
+ 
+     // 8. Runtime latching invariance (EnvLatch & PerDeviceEnvLatch) + explicit test epoch refresh.
+@@ -153,6 +169,12 @@ int main() {
+     unset_env(kVar);
+     unset_env("BASALT_DEC_MOE_GLUE");
+     unset_env("BASALT_HC8_FFN_Q8");
++    unset_env("BASALT_BF16_MMA");
++    unset_env("BASALT_QSA_DEC_TC");
++    unset_env("BASALT_NVFP4_VBIAS");
++    unset_env("BASALT_VISION_CPU");
++    unset_env("_BASALT_INTERNAL_VISION_CPU");
++    unset_env("BASALT_API_KEY");
+     env_bump_epoch_for_testing();
+     const std::string clean = active_engine_env_overrides();
+     set_env("BASALT_DEC_MOE_GLUE", "0");
+diff --git a/tools/convert/test_convert.py b/tools/convert/test_convert.py
+index 0057484803d7..817da593e308 100644
+--- a/tools/convert/test_convert.py
++++ b/tools/convert/test_convert.py
+@@ -597,6 +597,73 @@ class ConvertTest(unittest.TestCase):
+         self.assertNotIn("per_layer_token_embd.weight", meta2["tensors"])
+         self.assertTrue(verify_pack.verify(str(out_pack2), [str(full_gguf)], workers=1))
+ 
++    def test_verify_pack_quantized_mtp_dense_and_sections_from_mtp_gguf(self):
++        """verify_pack accepts quantized MTP tensors converted into mtp/dense under --compat-bf16 (present in both
++        mtp/dense and mtp/gguf) as well as --sections-from packs that copy mtp/gguf from a donor."""
++        from unittest import mock
++        import verify_pack
++        self.tok["vocab.json"] = json.dumps({tok: i for i, tok in enumerate(TOKENS)}).encode()
++        rng = np.random.default_rng(7)
++        q8_k = S.q8_0(rng.standard_normal((2, 32)).astype(np.float32))
++        q8_q = S.q8_0(rng.standard_normal((2, 32)).astype(np.float32))
++
++        g_donor = GGUFWriter()
++        g_donor.add("general.architecture", "qwen")
++        g_donor.add("general.name", "TinyMtp")
++        g_donor.add("qwen.block_count", 2, "u32")
++        g_donor.add("qwen.nextn_predict_layers", 1, "u32")
++        g_donor.add("tokenizer.ggml.tokens", TOKENS)
++        g_donor.add("tokenizer.chat_template", "{{ x }}")
++        g_donor.add_f32("token_embd.weight", self.embd)
++        g_donor.add_f32("per_layer_token_embd.weight", self.ple)
++        g_donor.add_f32("blk.0.ffn_gate_inp.weight", self.router)
++        for role in ("gate", "up", "down"):
++            g_donor.add_f32(f"blk.0.ffn_{role}_exps.weight", self.experts[(0, role)])
++        # MTP layer 1: blk.1.attn_k.weight is Q8_0 (converted to BF16 in mtp/dense under --compat-bf16 AND retained
++        # in mtp/gguf); blk.1.attn_q.weight is Q8_0 (lives in mtp/gguf).
++        g_donor.add_raw("blk.1.attn_k.weight", [32, 2], "Q8_0", q8_k)
++        g_donor.add_raw("blk.1.attn_q.weight", [32, 2], "Q8_0", q8_q)
++        g_donor.add_f32("blk.1.ffn_gate_inp.weight", self.router)
++        for role in ("gate", "up", "down"):
++            g_donor.add_f32(f"blk.1.ffn_{role}_exps.weight", self.experts[(1, role)])
++        donor_gguf = g_donor.write(self.t / "donor-mtp-q8.gguf")
++
++        q_arch = convert.A.for_architecture("qwen")
++        donor_pack = self.t / "donor_mtp_q8.basalt"
++        with mock.patch.object(q_arch, "mtp_layers", lambda kv: [1] if int(kv.get("qwen.nextn_predict_layers", 0)) else []), \
++                mock.patch.object(q_arch, "form_table", {**q_arch.form_table, "attn_k.weight": "BF16"}):
++            convert.convert(self.args(gguf=[str(donor_gguf)], out=str(donor_pack), mmproj=None,
++                                      no_vision=True, compat_bf16=True))
++            dm = ModelFile(str(donor_pack))
++            self.assertIn("mtp/gguf", dm.sections)
++            self.assertIn("mtp/dense", dm.sections)
++            dmeta = json.loads(dm.read("meta"))
++            self.assertIn("blk.1.attn_k.weight", dmeta.get("mtp", {}).get("tensors", {}))
++            conv_names = {r["name"] for r in (dmeta.get("conversions") or {}).get("tensors") or []}
++            self.assertIn("blk.1.attn_k.weight", conv_names)
++            self.assertTrue(verify_pack.verify(str(donor_pack), [str(donor_gguf)], workers=1))
++
++            # Now repack a trunk-only GGUF (no MTP layer) copying mtp/* (including mtp/gguf) via --sections-from.
++            g_trunk = GGUFWriter()
++            g_trunk.add("general.architecture", "qwen")
++            g_trunk.add("general.name", "TinyMtp")
++            g_trunk.add("qwen.block_count", 1, "u32")
++            g_trunk.add("tokenizer.ggml.tokens", TOKENS)
++            g_trunk.add("tokenizer.chat_template", "{{ x }}")
++            g_trunk.add_f32("token_embd.weight", self.embd)
++            g_trunk.add_f32("per_layer_token_embd.weight", self.ple)
++            g_trunk.add_f32("blk.0.ffn_gate_inp.weight", self.router)
++            for role in ("gate", "up", "down"):
++                g_trunk.add_f32(f"blk.0.ffn_{role}_exps.weight", self.experts[(0, role)])
++            trunk_only = g_trunk.write(self.t / "trunk-no-mtp.gguf")
++
++            repack = self.t / "repack_copied_mtp_gguf.basalt"
++            convert.convert(self.args(gguf=[str(trunk_only)], out=str(repack), sections_from=str(donor_pack),
++                                      mmproj=None, compat_bf16=True))
++            rm = ModelFile(str(repack))
++            self.assertIn("mtp/gguf", rm.sections)
++            self.assertTrue(verify_pack.verify(str(repack), [str(trunk_only)], workers=1))
++
+     def test_checkpoint_path_takes_mtp_dense_only(self):
+         run = lambda *x: subprocess.run([sys.executable, str(Path(convert.__file__)), "--sections-from", str(self.t / "b"),
+                                          "--checkpoint", str(self.t), "--out", str(self.t / "o"), *x],
+diff --git a/tools/convert/verify_pack.py b/tools/convert/verify_pack.py
+index f351dc586031..564ad04e73a0 100644
+--- a/tools/convert/verify_pack.py
++++ b/tools/convert/verify_pack.py
+@@ -137,7 +137,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+             bad(f"{loc[0]} holds {name}, which the source does not have")
+             return
+         have = where.setdefault(name, [])
+-        if have and {have[0][0], loc[0]} not in ({"dense", "gguf"}, {"mtp/dense", "gguf"}):
++        if have and {have[0][0], loc[0]} not in ({"dense", "gguf"}, {"mtp/dense", "gguf"}, {"mtp/dense", "mtp/gguf"}):
+             bad(f"{name} is stored twice ({have[0][0]} and {loc[0]})")
+         else:
+             have.append(loc)
+@@ -199,8 +199,18 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
+     for name, e in meta["tensors"].items():
+         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
++    mtp_gguf_copied = "mtp/gguf" in copied
++    mtp_gguf_size = m.section("mtp/gguf")[1] if "mtp/gguf" in m.sections else -1
+     for name, e in ((meta.get("mtp") or {}).get("tensors") or {}).items():
+-        place(name, (e.get("section", "mtp/gguf"), e["offset"], e["bytes"], e))
++        sec_name = e.get("section", "mtp/gguf")
++        off, ln = e["offset"], e["bytes"]
++        if mtp_gguf_copied and sec_name == "mtp/gguf":
++            if off % TENSOR_ALIGN:
++                bad(f"{name}: offset {off} in mtp/gguf is not 4096 aligned")
++            if off < 0 or ln < 0 or off + ln > mtp_gguf_size:
++                bad(f"{name}: ({off}+{ln}) lies outside mtp/gguf ({mtp_gguf_size} bytes)")
++            continue
++        place(name, (sec_name, off, ln, e))
+     if no_ple and "per_layer_token_embd.weight" in meta["tensors"]:
+         bad("meta.ple.embedded is False, yet per_layer_token_embd.weight is present in meta.tensors")
+     omitted = {"per_layer_token_embd.weight"} if no_ple else set()
+@@ -232,8 +242,12 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+             e = loc[3]
+             if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
+                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
+-            if loc[0] in ("gguf", "mtp/gguf") and loc[1] % TENSOR_ALIGN:
+-                bad(f"{name}: offset {loc[1]} in {loc[0]} is not 4096 aligned")
++            if loc[0] in ("gguf", "mtp/gguf"):
++                sec_sz = m.section(loc[0])[1] if loc[0] in m.sections else -1
++                if loc[1] % TENSOR_ALIGN:
++                    bad(f"{name}: offset {loc[1]} in {loc[0]} is not 4096 aligned")
++                if loc[1] < 0 or loc[2] < 0 or loc[1] + loc[2] > sec_sz:
++                    bad(f"{name}: ({loc[1]}+{loc[2]}) lies outside {loc[0]} ({sec_sz} bytes)")
+ 
+     # bytes: one task per tensor
+     def pack_bytes_hash(name, loc):
+-- 
+2.56.1
+

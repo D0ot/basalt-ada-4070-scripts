@@ -86,7 +86,7 @@ Environment variables:
   BASALT_NVFP4_VBIAS=0|1        16x exponent bias on `--kv nvfp4` V micro-block scales (`1` = default on, `0` = unbiased)
   BASALT_QSA_IDX_FP8=0|1        Override `--qsa-idx auto` pooled-key storage (`1` = FP8 E4M3, `0` = FP32)
   BASALT_ASYNC_LOAN_RETURN=0|1  Toggle async TTFT loan return (`1` = default async, `0` = sync refill before decode)
-  BASALT_QSA_PREFILL_FP32=MODE  FP32 QSA prefill scorer threshold (`auto`=256K/4096 blocks default, `1`=always 3xTF32, `0`=always BF16, `<blocks>`=custom)
+  BASALT_QSA_PREFILL_FP32=MODE  FP32 QSA prefill scorer threshold (`auto`=256K/65536 blocks default, `1`=always 3xTF32, `0`=always BF16, `<blocks>`=custom)
   BASALT_QSA_DEC_TC=0|1         Opt-in sm_89 FP32-acc MMA on decode/verify QSA (`1` = enable, default `0` = bitwise CUDA-core)
   BASALT_BF16_MMA=0|1           Opt-in sm_89 2xBF16 FP32-acc MMA on BF16 projections (`1` = enable, default `0` = bitwise GEMV)
   LOG_FILE=/path/to.log         Tee stdout/stderr to a log file

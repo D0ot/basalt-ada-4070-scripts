@@ -78,7 +78,8 @@ ENGINE_BR="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null 
 ENGINE_SHA="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 SCRIPTS_BR="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)"
 SCRIPTS_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
-OUT_MD="$ROOT/docs/reports/basalt_ada_test_results_iteration20_${SCRIPTS_SHA}_${ENGINE_SHA}.md"
+REPORT_BASENAME="${REPORT_BASENAME:-basalt_ada_test_results_iteration20}"
+OUT_MD="$ROOT/docs/reports/${REPORT_BASENAME}_${SCRIPTS_SHA}_${ENGINE_SHA}.md"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 WORK_DIR="/tmp/basalt-iter20-results-$STAMP"
 
@@ -445,7 +446,7 @@ e = (m.get("engine_sha") or sys.argv[3])[:12]
 print(f"{s}_{e}")
 PYMETA
 )"
-    OUT_MD="$ROOT/docs/reports/basalt_ada_test_results_iteration20_${_rep_pair}.md"
+    OUT_MD="$ROOT/docs/reports/${REPORT_BASENAME}_${_rep_pair}.md"
   fi
   synthesize_report "$REPARSE_DIR" "$OUT_MD" "$RUNNER"
   exit 0
@@ -971,36 +972,48 @@ assert os.path.isabs(m["control-vector-scaled"].rpartition(":")[0]), m["control-
 print("run-qwen4.sh --config & v1/v2 path canonicalization OK")
 PYRUN
 
-  if command -v g++ >/dev/null 2>&1; then
-    for src in "$BASALT_DIR"/src/platform/*.cpp; do
-      g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" -c "$src" -o "$tdir/obj/$(basename "${src%.cpp}").o"
+  local cxx_host="${CXX:-}"
+  if [[ -z "$cxx_host" ]] || ! command -v "$cxx_host" >/dev/null 2>&1; then
+    cxx_host=""
+    for cand in g++-15 g++-14 g++-13 g++; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        cxx_host="$cand"
+        break
+      fi
     done
-    ar rcs "$tdir/libplatform.a" "$tdir"/obj/*.o
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/platform/env_test.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/platform_env_test"
-    "$tdir/platform_env_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/conversation_cache_test.cpp" -o "$tdir/conversation_cache_test"
-    "$tdir/conversation_cache_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/conversation_memory_test.cpp" "$BASALT_DIR/src/core/conversation_memory.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/conversation_memory_test"
-    "$tdir/conversation_memory_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/program/conv_cache_test.cpp" -o "$tdir/conv_cache_test"
-    "$tdir/conv_cache_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/spec/draft_policy_test.cpp" "$BASALT_DIR/src/spec/draft_policy.cpp" -o "$tdir/draft_policy_test"
-    "$tdir/draft_policy_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/dual_dflash2_plan_test.cpp" "$BASALT_DIR/src/spec/draft_policy.cpp" -o "$tdir/dual_dflash2_plan_test"
-    "$tdir/dual_dflash2_plan_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/v20_fix1_host_test.cpp" "$BASALT_DIR/src/spec/draft_policy.cpp" -o "$tdir/v20_fix1_host_test"
-    "$tdir/v20_fix1_host_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/nvfp4_idx_fp8_host_test"
-    "$tdir/nvfp4_idx_fp8_host_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/load/ple_io_test.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/ple_io_test"
-    "$tdir/ple_io_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/shipped_profiles_test.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/shipped_profiles_test"
-    "$tdir/shipped_profiles_test" "$BASALT_DIR/data/profiles"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/ngram/ple_reader_ram_test.cpp" "$BASALT_DIR/src/ngram/ple_reader.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/ple_reader_ram_test"
-    "$tdir/ple_reader_ram_test"
-    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/kernels/ple_q5_1_parity.cpp" "$BASALT_DIR/src/models/qwen4exp/kernels/ngram.cpp" "$BASALT_DIR/src/ngram/ple_reader.cpp" "$BASALT_DIR/src/core/model_file.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/ple_q5_1_parity"
-    "$tdir/ple_q5_1_parity"
   fi
+  if [[ -z "$cxx_host" ]]; then
+    echo "ERROR: No C++20 compiler found (tried CXX, g++-15, g++-14, g++-13, g++); refusing to skip 12 host unit binaries." >&2
+    return 1
+  fi
+  for src in "$BASALT_DIR"/src/platform/*.cpp; do
+    "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" -c "$src" -o "$tdir/obj/$(basename "${src%.cpp}").o"
+  done
+  ar rcs "$tdir/libplatform.a" "$tdir"/obj/*.o
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/platform/env_test.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/platform_env_test"
+  "$tdir/platform_env_test"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/conversation_cache_test.cpp" -o "$tdir/conversation_cache_test"
+  "$tdir/conversation_cache_test"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/conversation_memory_test.cpp" "$BASALT_DIR/src/core/conversation_memory.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/conversation_memory_test"
+  "$tdir/conversation_memory_test"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/program/conv_cache_test.cpp" -o "$tdir/conv_cache_test"
+  "$tdir/conv_cache_test"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/spec/draft_policy_test.cpp" "$BASALT_DIR/src/spec/draft_policy.cpp" -o "$tdir/draft_policy_test"
+  "$tdir/draft_policy_test"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/dual_dflash2_plan_test.cpp" "$BASALT_DIR/src/spec/draft_policy.cpp" -o "$tdir/dual_dflash2_plan_test"
+  "$tdir/dual_dflash2_plan_test"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/v20_fix1_host_test.cpp" "$BASALT_DIR/src/spec/draft_policy.cpp" -o "$tdir/v20_fix1_host_test"
+  "$tdir/v20_fix1_host_test"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/kernels/nvfp4_idx_fp8_host_test.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/nvfp4_idx_fp8_host_test"
+  "$tdir/nvfp4_idx_fp8_host_test"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" -I"$BASALT_DIR/src" "$BASALT_DIR/tests/models/qwen4exp/load/ple_io_test.cpp" "$tdir/libplatform.a" -lpthread -o "$tdir/ple_io_test"
+  "$tdir/ple_io_test"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/shipped_profiles_test.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/shipped_profiles_test"
+  "$tdir/shipped_profiles_test" "$BASALT_DIR/data/profiles"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/ngram/ple_reader_ram_test.cpp" "$BASALT_DIR/src/ngram/ple_reader.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/ple_reader_ram_test"
+  "$tdir/ple_reader_ram_test"
+  "$cxx_host" -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/kernels/ple_q5_1_parity.cpp" "$BASALT_DIR/src/models/qwen4exp/kernels/ngram.cpp" "$BASALT_DIR/src/ngram/ple_reader.cpp" "$BASALT_DIR/src/core/model_file.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/ple_q5_1_parity"
+  "$tdir/ple_q5_1_parity"
 }
 
 run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/PLE-Q8_0 unit suite (12 binaries)" gate_host_cpp_unit_suite
@@ -1021,7 +1034,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
 
   REQ_STAGE1_BINS=(
-    platform_env_test dual_dflash2_plan_test v20_fix1_host_test nvfp4_idx_fp8_host_test ple_q5_1_parity ple_bf16_parity
+    platform_env_test conversation_validation_test dual_dflash2_plan_test v20_fix1_host_test nvfp4_idx_fp8_host_test ple_q5_1_parity ple_bf16_parity
     iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
     dequant_f16_parity elementwise_parity quantize_act_parity dense_ops_parity dense_tc_parity bf16_gemv_parity
     gqa_attn_parity rope_parity
@@ -1052,6 +1065,19 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
     run_gate "check_isa_isolation.py (zero EVEX/AVX-512 leakage outside isolated AVX-512 TUs)" "$PY" "$BASALT_DIR/tools/check_isa_isolation.py" "$BUILD_DIR"
   fi
   run_gate "platform_env_test (cross-platform latched BASALT_* parser + active override registry)" "$(require_test_bin platform_env_test)"
+  run_gate "conversation_validation_test (NVFP4 V-bias +64 snapshot format & conversation validation)" "$(require_test_bin conversation_validation_test)"
+  run_gate "CLI --version smoke check (basalt, basalt serve, basalt-bench, basalt-probe, basalt-vision)" bash -c '
+    set -euo pipefail
+    bdir="$1"
+    for cmd in "basalt --version" "basalt serve --version" "basalt-bench --version" "basalt-probe --version" "basalt-vision --version"; do
+      read -r -a parts <<< "$cmd"
+      exe="$bdir/${parts[0]}"
+      [[ -x "$exe" ]] || { echo "ERROR: missing executable $exe" >&2; exit 1; }
+      out="$("$exe" "${parts[@]:1}")"
+      [[ -n "$out" ]] || { echo "ERROR: empty --version output for $cmd" >&2; exit 1; }
+      echo "$cmd -> $out"
+    done
+  ' _ "$BUILD_DIR"
   run_gate "dual_dflash2_plan_test (dual-constant 8/16 + 8+8 & 8+3 batch_round + 3-store ctx_rows + DraftPolicy)" "$(require_test_bin dual_dflash2_plan_test)"
   run_gate "v20_fix1_host_test (QSA prefill plan + folded admit_draft + persistent DraftPolicy + wide sampler tail)" "$(require_test_bin v20_fix1_host_test)"
   run_gate "nvfp4_idx_fp8_host_test (NVFP4/FP8 E4M3 host precision contract)" "$(require_test_bin nvfp4_idx_fp8_host_test)"
@@ -1129,8 +1155,16 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   run_gate "sampler_parity --drawn (wide speculative drawn drafts)" "$SAMP_BIN" --drawn
   run_gate "logprobs_parity (multi-vocab logprobs reduction parity)" "$(require_test_bin logprobs_parity)" 
 
+  CUOBJDUMP_BIN=""
   if [[ -x "$CUDA_ROOT/bin/cuobjdump" ]]; then
-    run_gate "cuobjdump sm_89 single-GPU stack-frame <= 288 B + 0 B native 16-row v20 kernel audit (basalt)" "$PY" - "$CUDA_ROOT/bin/cuobjdump" "$BUILD_DIR/basalt" <<'PYEOF'
+    CUOBJDUMP_BIN="$CUDA_ROOT/bin/cuobjdump"
+  elif command -v cuobjdump >/dev/null 2>&1; then
+    CUOBJDUMP_BIN="$(command -v cuobjdump)"
+  else
+    echo "ERROR: cuobjdump not found (checked $CUDA_ROOT/bin/cuobjdump and PATH); refusing to skip sm_89 stack audit." >&2
+    exit 1
+  fi
+  run_gate "cuobjdump sm_89 single-GPU stack-frame <= 288 B + 0 B native 16-row v20 kernel audit (basalt)" "$PY" - "$CUOBJDUMP_BIN" "$BUILD_DIR/basalt" <<'PYEOF'
 import re, subprocess, sys
 cuobjdump, exe = sys.argv[1], sys.argv[2]
 out = subprocess.check_output([cuobjdump, "-res-usage", exe], text=True, errors="replace")
@@ -1193,7 +1227,6 @@ for ln in out.splitlines():
 assert not bad, f"qwen4exp single-GPU kernels exceeding 288 B (or non-0B v20 kernels): {bad[:8]}"
 print(f"OK: max qwen4exp sm_89 stack = {max_single} B <= 288 B ({max_fn}), 0-B audited v17..v20 kernels = {len(new_stacks)}")
 PYEOF
-  fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -1376,6 +1409,10 @@ if [[ "$SKIP_BENCH" -eq 0 ]]; then
     run_batch_identity_arm "q5_v20_mtp_int8"     "UD-Q5_K_XL (${DETECTED_VER} 同二进制对照 · --drafter mtp)"            "$BUILD_DIR/basalt" "$Q5_PACK" 2800 "int8" "fp32" "mtp"  "$PLE_Q5"
     run_batch_identity_arm "q5_v20_dflash2_int8" "UD-Q5_K_XL (${DETECTED_VER} 原生单拍 16 行核 · DFlash2 int8+fp32)"   "$BUILD_DIR/basalt" "$Q5_PACK" 2800 "int8" "fp32" "auto" "$PLE_Q5"
   fi
+  if [[ ! -s "$BATCH_ID_LIST" ]]; then
+    echo "ERROR: Stage 2 executed 0 batch_identity arms (missing model packs: GSQ=$GSQ_PACK, IQ4=$IQ4_PACK, Q5=$Q5_PACK). Pass --skip-bench or mount model storage." >&2
+    exit 1
+  fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -1541,20 +1578,41 @@ long_prompt_b = (
     "Below is an uncached C++20 module archive:\n" + "".join(blocks) +
     "\nSummarize the hash-mixing pattern and write a 120-line C++20 benchmark harness exercising `ov_sec_000::step` through `ov_sec_015::step`."
 )
-def read_full_log() -> str:
-    txt_l = srv_log.read_text(encoding="utf-8", errors="replace") if srv_log.exists() else ""
+def find_engine_log() -> pathlib.Path | None:
+    if not srv_log.exists():
+        return None
+    txt_l = srv_log.read_text(encoding="utf-8", errors="replace")
     m_e = re.search(r"\[server\]\s+engine log:\s*(\S+)", txt_l)
     if m_e:
         ep_l = pathlib.Path(m_e.group(1))
         if ep_l.exists():
-            raw_e = ep_l.read_text(encoding="utf-8", errors="replace")
-            lb = raw_e.rfind("basalt: system:")
-            txt_l = txt_l + "\n" + (raw_e[lb:] if lb >= 0 else raw_e)
+            return ep_l
+    return None
+
+def read_full_log() -> str:
+    txt_l = srv_log.read_text(encoding="utf-8", errors="replace") if srv_log.exists() else ""
+    ep_l = find_engine_log()
+    if ep_l is not None:
+        raw_e = ep_l.read_text(encoding="utf-8", errors="replace")
+        lb = raw_e.rfind("basalt: system:")
+        txt_l = txt_l + "\n" + (raw_e[lb:] if lb >= 0 else raw_e)
     return txt_l
+
+def read_bytes_from(p: pathlib.Path | None, off: int) -> str:
+    if p is None or not p.exists():
+        return ""
+    with p.open("rb") as f:
+        f.seek(off)
+        return f.read().decode("utf-8", errors="replace")
+
+ep_3d = find_engine_log()
+srv_3d_off = srv_log.stat().st_size if srv_log.exists() else 0
+eng_3d_off = ep_3d.stat().st_size if ep_3d is not None else 0
 
 ov_tps, ov_dl, ov_ca, ov_cb = run_pair(code_b, long_prompt_b, 0.0, 0.2, 448, delay_b=0.40)
 full_log_3d = read_full_log()
-m_ov_3d = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", full_log_3d))
+delta_3d = read_bytes_from(srv_log, srv_3d_off) + "\n" + read_bytes_from(ep_3d or find_engine_log(), eng_3d_off)
+m_ov_3d = list(re.finditer(r"overlapped prompt read:\s*(\d+)\s+windows.*?beside\s+(\d+)\s+chunk jobs", delta_3d))
 m_lent_3d = re.search(
     r"FileExpertSource:\s*(\d+)\s+of the prompt path's\s+(\d+)\s+lendable slots keep their experts in RAM",
     full_log_3d,
@@ -1579,8 +1637,9 @@ elif ram_excl_3d:
     ov_extra = ", excl-read (RAM-guarded beside=false)"
 else:
     ov_extra = ""
-assert m_ov_3d or ram_excl_3d, f"Expected overlapped prompt read (ov_active) on {mode}, but none logged"
+assert m_ov_3d or ram_excl_3d, f"Expected overlapped prompt read (ov_active) during Step 3D on {mode}, but none logged"
 ov_status = "PASS" if (ov_ca > 64 and ov_cb > 64 and (bool(m_ov_3d) or ram_excl_3d)) else "FAIL"
+assert ov_status == "PASS", f"Step 3D ov_active check failed on {mode}: ca={ov_ca}, cb={ov_cb}, ov={bool(m_ov_3d)}, ram_excl={ram_excl_3d}"
 
 # 3E: Live /v1/vram (resize if --vram-elastic is enabled; else verify clean HTTP 400 elastic-KV mutual-exclusion guard),
 #     /v1/trim, and optional SLEEP -> WAKE
@@ -1765,12 +1824,20 @@ PYEOF
 }
 
 if [[ "$SKIP_HTTP" -eq 0 ]]; then
+  if [[ ! -f "$GSQ_PACK" ]]; then
+    echo "ERROR: Stage 3 requires primary GSQ pack at $GSQ_PACK (pass --skip-http or mount model storage)." >&2
+    exit 1
+  fi
   run_dual_http_matrix "gsq-dual" "qwen4-35b-a3b-gsq-rco-iq3_xxs" "$GSQ_PACK" 1
   if [[ "$QUICK" -eq 0 ]]; then
     run_dual_http_matrix "iq4-dual" "qwen4-35b-a3b-ud-iq4_xs" "$IQ4_PACK" 0
     if [[ "$WITH_Q5" -eq 1 ]]; then
       run_dual_http_matrix "q5-dual" "qwen4-35b-a3b-ud-q5_k_xl" "$Q5_PACK" 0
     fi
+  fi
+  if [[ ! -s "$HTTP_JSONL" ]]; then
+    echo "ERROR: Stage 3 produced 0 HTTP dual-matrix results." >&2
+    exit 1
   fi
   PLE_SW="$(resolve_ple_for_pack "$GSQ_PACK")"
   run_dual_sleep_wake_probe "$GSQ_PACK" "$PLE_SW"

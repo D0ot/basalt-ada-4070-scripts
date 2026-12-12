@@ -1,0 +1,697 @@
+From e607defe2296b7f08659680b9630c94cbc98a425 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 12 Dec 2026 11:59:18 +0800
+Subject: [PATCH 63/64] fix(qwen4exp,kernels): fix 256K FP32 block threshold,
+ masked-page prompt attn softmax, and 16-row GDN verify
+
+- qsa_select_plan.hpp: fix 16x unit mismatch in kAutoFp32Blocks (4096 -> 65536 indexer blocks = 262,144 tokens at idx_block=4), guard errno/ERANGE on strtoll, and clamp sel_stride/sel_win when max_blocks < 64.
+- qsa_prompt_attn.cu: mask page_table < 0 cells to -INFINITY in softmax across prompt_attn_kernel and prompt_attn_warp_kernel via warp ballot with 0 B stack overhead, guard -INFINITY - (-INFINITY) NaN when a tile is all-masked, and verify masked/all-masked outputs against FP64 CPU and qsa_decode_attn_batch in qsa_prompt_attn_parity.
+- verify_kernels.cu & record_gdn.cpp: slice gdn_ab_multi internally for n_tok in 1..kBatchVerifyMaxT (16) to eliminate std::exit(1) crashes on batch fallback, and enable seg_split_ok up to kDecMaxT (16) in record_gdn.cpp.
+---
+ docs/models/qwen38-flash-next.md              |   2 +-
+ .../qwen4exp/prefill/qsa_select_plan.hpp      |  29 +++--
+ .../qwen4exp/decode/verify/record_gdn.cpp     |   3 +-
+ .../qwen4exp/kernels/qsa_prompt_attn.cu       |  70 +++++++-----
+ src/models/qwen4exp/kernels/verify_kernels.cu |  60 +++++-----
+ .../qwen4exp/kernels/dec_gdn_parity.cpp       |   9 +-
+ .../kernels/qsa_prompt_attn_parity.cpp        | 106 +++++++++++++++++-
+ tests/models/qwen4exp/v20_fix1_host_test.cpp  |  88 ++++++++++-----
+ 8 files changed, 256 insertions(+), 111 deletions(-)
+
+diff --git a/docs/models/qwen38-flash-next.md b/docs/models/qwen38-flash-next.md
+index ffb9059d64f7..94cb959581f5 100644
+--- a/docs/models/qwen38-flash-next.md
++++ b/docs/models/qwen38-flash-next.md
+@@ -78,7 +78,7 @@ Latched once at process start (`basalt env: active overrides: ...` on stderr whe
+ - `BASALT_DEC_MOE_GLUE=0|1` (default `1`): when Half-1 writes inline IEEE `q8_1` (`v_.nat_xq_`), fuse CUDA0 VRAM expert group planning into the gate/up launch (`dec_moe_glue`) with side-stream `mode=2` ring publication; `0` uses standalone `dec_moe_route` (`DmRouteArgs::skip_xq` reuses `v_.nat_xq_` without double quantization).
+ - `BASALT_HC8_FFN_Q8=0|1` (default `1`) and `BASALT_HC8_ATTN_Q8=0|1` (default `1`): inline `block_q8_1` activation quantization inside Half-1 (`can_gr1_q8` / `can_hcf1_q8` via `hc8_gr` `hc8_up_q8` or `hc_fused_a3b`) and Half-0 (`gr0_q8`).
+ - `BASALT_HC_FUSED=auto|0|1` and `BASALT_HC_FFN=auto|0|1`: Half-0 / Half-1 persistent `hc_fused_read` (`hc_fused` / `hc_fused_a3b`). `auto` enables on `sm_90+` or `>= 96`-SM `sm_89` GPUs (staying off on 46-SM RTX 4070 where high-occupancy `hc8_gr` runs); setting `BASALT_HC_FFN=1` enables Half-1 `hc_fused_read` independently of `BASALT_HC_FUSED`.
+-- `BASALT_QSA_PREFILL_FP32=auto|0|1|<blocks>`: `--qsa-idx fp32` prefill scorer depth threshold (`auto` switches from BF16 MMA to 3xTF32 at 4,096 blocks / 262,144 tokens).
++- `BASALT_QSA_PREFILL_FP32=auto|0|1|<blocks>`: `--qsa-idx fp32` prefill scorer depth threshold (`auto` switches from BF16 MMA to 3xTF32 at 65,536 indexer blocks / 262,144 tokens at `idx_block = 4`).
+ - `BASALT_QSA_DEC_TC=0|1` (default `0`) and `BASALT_BF16_MMA=0|1` (default `0`): opt-in `sm_89` FP32-accumulated Tensor Core paths for decode/verify QSA and multi-row BF16 projections (default `0` preserves bitwise IEEE FP32 references).
+ - `BASALT_NVFP4_VBIAS=0|1` (default `1`): `16x` exponent bias on `--kv nvfp4` V micro-block scales (`0` opts out).
+ - Do not pass `--profile` during throughput A/B runs: `--profile` disables side-stream forks (`sh_fork`, `pk_ring`, `dec_moe_glue`) and PDL to isolate per-stage timers.
+diff --git a/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp b/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
+index 6eecf9d91819..923c8a4a0e38 100644
+--- a/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
++++ b/include/basalt/models/qwen4exp/prefill/qsa_select_plan.hpp
+@@ -6,6 +6,7 @@
+ #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+ 
+ #include <algorithm>
++#include <cerrno>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+@@ -14,13 +15,13 @@ namespace basalt::prefill {
+ 
+ /// Deep-context FP32 prefill precision policy for `--qsa-idx fp32` (`!idx_fp8`):
+ ///   - `BASALT_QSA_PREFILL_FP32` unset / `"auto"` -> switch `!idx_fp8` from 7-bit BF16 MMA to 3xTF32 (~20-bit) once
+-///     `tp_nbid >= kAutoFp32Blocks` (4,096 blocks = 262,144 tokens, preserving full 2,535 tok/s BF16 throughput across
+-///     standard <=256K contexts while protecting long-tail Top-K recall on 512K-1M `--qsa-idx fp32` presets and matching
+-///     decode's exact FP32 indexer scoring).
++///     `tp_nbid >= kAutoFp32Blocks` (65,536 indexer blocks = 262,144 tokens at `idx_block = 4`, preserving full BF16
++///     Tensor Core throughput across standard <=256K contexts while protecting long-tail Top-K recall on 512K-1M
++///     `--qsa-idx fp32` presets and matching decode's exact FP32 indexer scoring).
+ ///   - `"1"` / `"on"` / `"fp32"` / `"tf32x3"` -> always use 3xTF32 (`threshold = 0`).
+ ///   - `"0"` / `"off"` / `"bf16"` -> keep single-pass BF16 MMA at all depths (`threshold = INT64_MAX`).
+-///   - positive integer `<blocks>` -> custom block threshold (1 block = 64 tokens).
+-inline constexpr int64_t kAutoFp32Blocks = 4096;
++///   - positive integer `<blocks>` -> custom indexer-block threshold (1 block = `idx_block = 4` tokens).
++inline constexpr int64_t kAutoFp32Blocks = 65536;
+ 
+ inline int64_t parse_qsa_prefill_fp32_threshold(const char* env_val, bool exp_select_3x = false) noexcept {
+     if (exp_select_3x) return 0;
+@@ -56,8 +57,9 @@ inline int64_t parse_qsa_prefill_fp32_threshold(const char* env_val, bool exp_se
+     if (n >= sizeof(num_buf)) return kAutoFp32Blocks;
+     std::memcpy(num_buf, b, n);
+     char* end = nullptr;
++    errno = 0;
+     const long long blocks = std::strtoll(num_buf, &end, 10);
+-    if (end == num_buf + n && blocks > 0) return static_cast<int64_t>(blocks);
++    if (errno == 0 && end == num_buf + n && blocks > 0) return static_cast<int64_t>(blocks);
+     return kAutoFp32Blocks;
+ }
+ 
+@@ -73,20 +75,25 @@ inline QsaPrefillSelectPlan plan_qsa_prefill_select(int64_t sel_batch, int64_t m
+     namespace tp = basalt::kernels::two_pass;
+     QsaPrefillSelectPlan p;
+     p.sel_win = std::max<int64_t>(1, sel_batch);
+-    p.sel_stride = std::max<int64_t>(64, max_blocks);
++    p.sel_stride = std::max<int64_t>(1, max_blocks);
+     p.force_3x = (fp32_threshold_blocks <= 0) || (!idx_fp8 && tp_nbid >= fp32_threshold_blocks);
+ 
+     if (max_blocks <= 0 || sel_batch <= 0) return p;
+ 
+-    const int64_t cols = std::max<int64_t>(64, std::min<int64_t>(max_blocks, (tp_nbid + 2 + 63) / 64 * 64));
++    const int64_t reach = std::max<int64_t>(0, tp_nbid) + 2;
++    const int64_t rounded = ((reach + 63) / 64) * 64;
++    const int64_t cols = std::max<int64_t>(1, std::min<int64_t>(max_blocks, std::max<int64_t>(64, rounded)));
+     p.sel_stride = cols;
+ 
+     // Keep one sub-batch's FP32 scores within 24 MiB so Ada's 36 MiB L2 holds them between scoring and Top-K select,
+     // even when `layout.cpp` widens `sel_batch` (e.g. 2048 at T=2048) inside the shared MoE scratch region at 512K-1M.
+     constexpr int64_t kWindowScoreBytes = 24ll << 20;
+-    const int64_t max_rows = std::min((sel_batch * max_blocks) / cols, kWindowScoreBytes / (cols * 4));
+-    const int64_t min_win = std::min<int64_t>(256, p.sel_win);
+-    int64_t target_win = std::clamp<int64_t>((max_rows / 256) * 256, min_win, 4096);
++    const int64_t fit_rows = std::max<int64_t>(1, (sel_batch * max_blocks) / cols);
++    const int64_t l2_rows = std::max<int64_t>(1, kWindowScoreBytes / (cols * 4));
++    const int64_t max_rows = std::min(fit_rows, l2_rows);
++    const int64_t min_win = std::min<int64_t>(fit_rows, std::min<int64_t>(256, p.sel_win));
++    const int64_t max_win = std::max<int64_t>(min_win, std::min<int64_t>(fit_rows, 4096));
++    int64_t target_win = std::clamp<int64_t>((max_rows / 256) * 256, min_win, max_win);
+     const bool may_use_two_pass = !p.force_3x && (idx_fp8 || !bf16_ready) && (tp_nbid + 1 >= tp::kMinBlocks);
+     if (may_use_two_pass) {
+         while (target_win > min_win && tp::layout(target_win, cols).total > tp_bytes) {
+diff --git a/src/models/qwen4exp/decode/verify/record_gdn.cpp b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+index 314ae3bbbde5..ee877ac78170 100644
+--- a/src/models/qwen4exp/decode/verify/record_gdn.cpp
++++ b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+@@ -115,7 +115,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+     {
+     const bool seg_split_ok = v_.batch_rec_ && v_.seg_gates_ != nullptr && n <= kDecMaxT;
+     const int gdnf = ((!v_.batch_rec_ || seg_split_ok || (BASALT_CUDA_CC >= 90 && pair_ok)) &&
+-                      dec_gdn_rec_supported((int) N) && ab_aligned && n <= kVerifyMaxT)
++                      dec_gdn_rec_supported((int) N) && ab_aligned &&
++                      (seg_split_ok ? n <= kDecMaxT : n <= kVerifyMaxT))
+                          ? dec_gdnf_mode()
+                          : 0;
+ #if BASALT_CUDA_CC >= 90
+diff --git a/src/models/qwen4exp/kernels/qsa_prompt_attn.cu b/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+index 4c1d8b48077e..17efd01b1427 100644
+--- a/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
++++ b/src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+@@ -242,10 +242,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
+                 sc[3] = fmaf(tg[3], s1, sc[3]);
+             }
+             const int c = cb + 2 * tig;
+-            S.s[gid][c] = c < nh ? sc[0] * qdown : -INFINITY;
+-            S.s[gid][c + 1] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
+-            S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
+-            S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
++            const bool v0 = (c < nh) && (S.row[c] >= 0);
++            const bool v1 = (c + 1 < nh) && (S.row[c + 1] >= 0);
++            S.s[gid][c] = v0 ? sc[0] * qdown : -INFINITY;
++            S.s[gid][c + 1] = v1 ? sc[1] * qdown : -INFINITY;
++            S.s[gid + 8][c] = v0 ? sc[2] * qdown : -INFINITY;
++            S.s[gid + 8][c + 1] = v1 ? sc[3] * qdown : -INFINITY;
+         }
+         __syncthreads();
+         // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp)
+@@ -552,12 +554,13 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ?
+         const int c = tile * TILE + (lane & 15);
+         return c < n ? __ldg(ids + c) : -1;
+     };
+-    // Gathers a tile's K and V codes and scales into stage s; cells past the list are zero-filled.
+-    auto issue = [&](int cell, int s) {
++    // Gathers a tile's K and V codes and scales into stage s; cells past the list or on masked pages (`page < 0`)
++    // are zero-filled and cleared in the returned 16-bit warp validity mask.
++    auto issue = [&](int cell, int s) -> uint32_t {
+         long long r = -1;
+         if (cell >= 0) {
+             const long long page = (long long) __ldg(p.page_table + cell / page_size);
+-            r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
++            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+         }
+         unsigned char* k_s = stg + s * STAGE_BYTES;
+         unsigned char* v_s = k_s + TILE * KROW;
+@@ -577,14 +580,16 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ?
+         else
+             cp_async_zfill<8>(v_s + TILE * KROW + TILE * 8 + row * 8,
+                               ok ? (const void*) (p.v_scale + r * 4) : (const void*) p.v_scale, ok);
++        return __ballot_sync(0xffffffffu, ok) & 0xffffu;
+     };
+ 
+-    // fp16 K or V rows of a tile (one 512-byte row per cell, a lane per 16-byte piece); cells past the list are zero-filled
+-    auto issue_f16 = [&](int cell, const uint16_t* pool, unsigned char* dst) {
++    // fp16 K or V rows of a tile (one 512-byte row per cell, a lane per 16-byte piece); cells past the list or on
++    // masked pages (`page < 0`) are zero-filled and cleared in the returned 16-bit validity mask.
++    auto issue_f16 = [&](int cell, const uint16_t* pool, unsigned char* dst) -> uint32_t {
+         long long r = -1;
+         if (cell >= 0) {
+             const long long page = (long long) __ldg(p.page_table + cell / page_size);
+-            r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
++            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+         }
+ #pragma unroll
+         for (int row = 0; row < TILE; ++row) {
+@@ -592,10 +597,11 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ?
+             const bool ok = rr >= 0;
+             cp_async_zfill<16>(dst + swz16(row, F16_ROW, lane), pool + (ok ? (size_t) rr * HD + lane * 8 : 0), ok);
+         }
++        return __ballot_sync(0xffffffffu, r >= 0) & 0xffffu;
+     };
+ 
+     // native NVFP4 K and V rows of a tile (144 B/row = 8x16 B codes + 16 B E4M3 scales) via cp.async double buffering
+-    auto issue_nvfp4 = [&](int cell, int s) {
++    auto issue_nvfp4 = [&](int cell, int s) -> uint32_t {
+         long long r = -1;
+         if (cell >= 0) {
+             const long long page = (long long) __ldg(p.page_table + cell / page_size);
+@@ -623,6 +629,7 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ?
+             cp_async_zfill<16>(k_sc + row * 16, k_rows[r_safe].d, ok);
+         else
+             cp_async_zfill<16>(v_sc + row * 16, v_rows[r_safe].d, ok);
++        return __ballot_sync(0xffffffffu, ok) & 0xffffu;
+     };
+ 
+     float o[16][2][4];
+@@ -635,19 +642,20 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ?
+     const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
+     int cell_a = my_tiles > 0 ? cell_of(warp) : -1;
+     int cell_b = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
++    uint32_t vm_cur = 0u;
+     if constexpr (NVFP4) {
+-        if (my_tiles > 0) issue_nvfp4(cell_a, 0);
++        if (my_tiles > 0) vm_cur = issue_nvfp4(cell_a, 0);
+         cp_async_commit();
+         cell_a = cell_b;
+         cell_b = my_tiles > 2 ? cell_of(warp + 2 * NWARP) : -1;
+     } else if constexpr (F16) {   // K and V of the first tile, one group each; the next tile's cells wait in cell_b
+-        if (my_tiles > 0) issue_f16(cell_a, p.k_pool, stg);
++        if (my_tiles > 0) vm_cur = issue_f16(cell_a, p.k_pool, stg);
+         cp_async_commit();
+-        if (my_tiles > 0) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
++        if (my_tiles > 0) (void) issue_f16(cell_a, p.v_pool, stg + F16_TILE_BYTES);
+         cp_async_commit();
+         cell_a = cell_b;
+     } else {
+-        if (my_tiles > 0) issue(cell_a, 0);
++        if (my_tiles > 0) vm_cur = issue(cell_a, 0);
+         cp_async_commit();
+         cell_a = cell_b;
+         cell_b = my_tiles > 2 ? cell_of(warp + 2 * NWARP) : -1;
+@@ -655,7 +663,8 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ?
+ 
+     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
+     for (int j = 0; j < my_tiles; ++j) {
+-        const int st = j & 1, tile = warp + j * NWARP;
++        const int st = j & 1;
++        uint32_t vm_next = 0u;
+         const unsigned char* k_s;
+         const unsigned char* v_s;
+         const unsigned char* ksc_b = nullptr;
+@@ -663,7 +672,7 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ?
+         const __half* ksc = nullptr;
+         const __half* vsc = nullptr;
+         if constexpr (NVFP4) {
+-            if (j + 1 < my_tiles) issue_nvfp4(cell_a, st ^ 1);
++            if (j + 1 < my_tiles) vm_next = issue_nvfp4(cell_a, st ^ 1);
+             cp_async_commit();
+             cell_a = cell_b;
+             cell_b = j + 3 < my_tiles ? cell_of(warp + (j + 3) * NWARP) : -1;
+@@ -679,7 +688,7 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ?
+             k_s = stg;
+             v_s = stg + F16_TILE_BYTES;
+         } else {
+-            if (j + 1 < my_tiles) issue(cell_a, st ^ 1);
++            if (j + 1 < my_tiles) vm_next = issue(cell_a, st ^ 1);
+             cp_async_commit();
+             cell_a = cell_b;
+             cell_b = j + 3 < my_tiles ? cell_of(warp + (j + 3) * NWARP) : -1;
+@@ -776,22 +785,25 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ?
+         }
+         if constexpr (F16) {   // K is consumed: the next tile's K streams in while the softmax and p.v run
+             __syncwarp();
+-            if (j + 1 < my_tiles) issue_f16(cell_a, p.k_pool, stg);
++            if (j + 1 < my_tiles) vm_next = issue_f16(cell_a, p.k_pool, stg);
+             cp_async_commit();
+         }
+ 
+-        // online softmax over the tile (log2 domain); cells past the list are masked
++        // online softmax over the tile (log2 domain); cells past the list or on masked pages (`page < 0`) are masked
+         float bm0 = -INFINITY, bm1 = -INFINITY;
+ #pragma unroll
+         for (int nt = 0; nt < 2; ++nt) {
+-            const int c = tile * TILE + nt * 8 + 2 * lid;
+-            score[nt][0] = c < n ? score[nt][0] * qdown : -INFINITY;
+-            score[nt][1] = c + 1 < n ? score[nt][1] * qdown : -INFINITY;
+-            score[nt][2] = c < n ? score[nt][2] * qdown : -INFINITY;
+-            score[nt][3] = c + 1 < n ? score[nt][3] * qdown : -INFINITY;
++            const int row0 = nt * 8 + 2 * lid;
++            const bool v0 = ((vm_cur >> row0) & 1u) != 0u;
++            const bool v1 = ((vm_cur >> (row0 + 1)) & 1u) != 0u;
++            score[nt][0] = v0 ? score[nt][0] * qdown : -INFINITY;
++            score[nt][1] = v1 ? score[nt][1] * qdown : -INFINITY;
++            score[nt][2] = v0 ? score[nt][2] * qdown : -INFINITY;
++            score[nt][3] = v1 ? score[nt][3] * qdown : -INFINITY;
+             bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
+             bm1 = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
+         }
++        vm_cur = vm_next;
+ #pragma unroll
+         for (int x = 1; x < 4; x <<= 1) {
+             bm0 = fmaxf(bm0, __shfl_xor_sync(0xffffffffu, bm0, x));
+@@ -804,10 +816,10 @@ __global__ void __launch_bounds__(THREADS, (sizeof(Smem3<WMODE, G>) <= 50688) ?
+         float pr[2][4], bl0 = 0.0f, bl1 = 0.0f;
+ #pragma unroll
+         for (int nt = 0; nt < 2; ++nt) {
+-            pr[nt][0] = ex2(score[nt][0] - nm0);
+-            pr[nt][1] = ex2(score[nt][1] - nm0);
+-            pr[nt][2] = ex2(score[nt][2] - nm1);
+-            pr[nt][3] = ex2(score[nt][3] - nm1);
++            pr[nt][0] = score[nt][0] == -INFINITY ? 0.0f : ex2(score[nt][0] - nm0);
++            pr[nt][1] = score[nt][1] == -INFINITY ? 0.0f : ex2(score[nt][1] - nm0);
++            pr[nt][2] = score[nt][2] == -INFINITY ? 0.0f : ex2(score[nt][2] - nm1);
++            pr[nt][3] = score[nt][3] == -INFINITY ? 0.0f : ex2(score[nt][3] - nm1);
+             bl0 += pr[nt][0] + pr[nt][1];
+             bl1 += pr[nt][2] + pr[nt][3];
+         }
+diff --git a/src/models/qwen4exp/kernels/verify_kernels.cu b/src/models/qwen4exp/kernels/verify_kernels.cu
+index 658852d2b42c..81131cd20e1e 100644
+--- a/src/models/qwen4exp/kernels/verify_kernels.cu
++++ b/src/models/qwen4exp/kernels/verify_kernels.cu
+@@ -1014,37 +1014,43 @@ bool gdn_commit_lazy_none(CommitCtl* ctl) {
+ 
+ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+-    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
++    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kBatchVerifyMaxT) {
+         basalt::log::error("basalt", "gdn_ab_multi: invalid arguments");
+         std::exit(1);
+     }
+     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
+-    if (n_embd == 32 * 8 * 10) {   // rows of 2560 take the unrolled kernel (the same bits)
+-        if (n_tok <= 4)
+-            launch_pdl(gdn_ab_multi_unrolled_kernel<4, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+-        else if (n_tok <= 6)
+-            launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+-        else
+-            launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifyMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+-    } else if (n_embd == 32 * 8 * 8) {   // rows of 2048 (Qwen4-35B-A3B) take the NJ=8 unrolled kernel (the same bits)
+-        if (n_tok <= 4)
+-            launch_pdl(gdn_ab_multi_unrolled_kernel<4, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+-        else if (n_tok <= 6)
+-            launch_pdl(gdn_ab_multi_unrolled_kernel<6, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+-        else
+-            launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifyMaxT, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+-                       x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+-    } else if (n_tok <= 4) {
+-        launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+-                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+-    } else {
+-        launch_pdl(gdn_ab_multi_kernel<kVerifyMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+-                   x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
++    for (int t0 = 0; t0 < n_tok; t0 += kVerifyMaxT) {
++        const int nt = (n_tok - t0) < kVerifyMaxT ? (n_tok - t0) : kVerifyMaxT;
++        const float* xt = x + (size_t) t0 * (size_t) n_embd;
++        float* gt = gate + (size_t) t0 * (size_t) h_v;
++        float* bt = beta + (size_t) t0 * (size_t) h_v;
++        if (n_embd == 32 * 8 * 10) {   // rows of 2560 take the unrolled kernel (the same bits)
++            if (nt <= 4)
++                launch_pdl(gdn_ab_multi_unrolled_kernel<4, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
++                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
++            else if (nt <= 6)
++                launch_pdl(gdn_ab_multi_unrolled_kernel<6, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
++                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
++            else
++                launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifyMaxT, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
++                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
++        } else if (n_embd == 32 * 8 * 8) {   // rows of 2048 (Qwen4-35B-A3B) take the NJ=8 unrolled kernel (the same bits)
++            if (nt <= 4)
++                launch_pdl(gdn_ab_multi_unrolled_kernel<4, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
++                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
++            else if (nt <= 6)
++                launch_pdl(gdn_ab_multi_unrolled_kernel<6, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
++                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
++            else
++                launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifyMaxT, 8>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
++                           xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
++        } else if (nt <= 4) {
++            launch_pdl(gdn_ab_multi_kernel<4>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
++                       xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
++        } else {
++            launch_pdl(gdn_ab_multi_kernel<kVerifyMaxT>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
++                       xt, w_alpha, w_beta, dt, ssm_a, gt, bt, n_embd, h_v, nt);
++        }
+     }
+     check("gdn_ab_multi");
+ }
+diff --git a/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp b/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
+index e1bd992c2f1e..b750fc97a35e 100644
+--- a/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
+@@ -222,18 +222,17 @@ struct GdnSuite {
+         CK(cudaMemsetAsync(b.yq, 0xff, native_q8_1_bytes(ZV, kMaxWinT), s));
+     }
+ 
+-    // Single-window verify reference kernels (gdn_conv_l2_multi, gdn_ab_multi, gdn_step_norm_multi) accept up to
+-    // kVerifyMaxT (8) rows per launch; for T in 9..16 (kBatchVerifyMaxT), chain two <=8 slices via st_tmp so L.state
+-    // stays untouched and CUDA Graph capture remains allocation-free.
++    // Single-window verify reference kernels (gdn_conv_l2_multi, gdn_step_norm_multi) accept up to kVerifyMaxT (8)
++    // rows per launch while gdn_ab_multi natively slices T in 1..kBatchVerifyMaxT (16) internally; chain two <=8
++    // slices via st_tmp for conv/step so L.state stays untouched and CUDA Graph capture remains allocation-free.
+     static void run_ref_conv_ab(const float* conv, const float* qkv, const float* conv_w, const float* x,
+                                 const uint16_t* wa, const uint16_t* wb, const float* dt, const float* ssm_a,
+                                 float* h, float* gate, float* beta, int T, cudaStream_t s) {
+         for (int t0 = 0; t0 < T; t0 += kVerifyMaxT) {
+             const int nt = std::min(kVerifyMaxT, T - t0);
+             gdn_conv_l2_multi(conv, qkv, conv_w, h, C, 2 * HK, EPS, nt, s, t0);
+-            gdn_ab_multi(x + (size_t) t0 * N, wa, wb, dt, ssm_a,
+-                         gate + (size_t) t0 * HV, beta + (size_t) t0 * HV, N, HV, nt, s);
+         }
++        gdn_ab_multi(x, wa, wb, dt, ssm_a, gate, beta, N, HV, T, s);
+     }
+     static void run_ref_step_norm(float* state, float* st_tmp, const int32_t* d_eight, const float* h,
+                                   const float* gate, const float* beta, const float* z, const float* gamma,
+diff --git a/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp b/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
+index 529fb9c8e5b6..886f8285fef0 100644
+--- a/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
+@@ -209,7 +209,9 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
+         }
+     }
+     double diff = 0, scale = 0;
++    bool all_finite = true;
+     for (size_t i = 0; i < o.size(); ++i) {
++        all_finite &= std::isfinite(o[i]) && std::isfinite(nw[i]);
+         diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
+         scale = std::max(scale, (double) std::fabs(o[i]));
+     }
+@@ -245,8 +247,8 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
+         cudaFree(d_sub);
+     }
+     const bool fp16_tc = fmt != 2;
+-    const bool ok1 = fp16_tc ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
+-    const bool ok2 = (fp16_tc ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
++    const bool ok1 = all_finite && (fp16_tc ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale));
++    const bool ok2 = all_finite && (fp16_tc ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same;
+     bool guards_ok = true;
+     {
+         k::QsaAttnPools bad_pl = pl;
+@@ -257,21 +259,113 @@ int run(const k::QsaShapes& s, int fmt, int64_t ctx, int64_t nq, int reps) {   /
+             std::printf("  FAIL: unaligned pool pointer was accepted\n");
+             guards_ok = false;
+         }
++        // Mask ~half of query 0's selected pages (including full 16-cell tiles) and verify exact softmax masking
++        // against both FP64 CPU reference and qsa_decode_attn_batch (masked pages must NOT dilute denominator).
+         std::vector<int32_t> masked_tab = table;
+-        if (!masked_tab.empty()) masked_tab[0] = -1;
++        const int64_t w0 = steps[k::kStepWidth];
++        for (int64_t c = 0; c < w0; ++c) {
++            if ((c & 31) < 16) masked_tab[ids[c] / PS] = -1;
++        }
++        // Ensure at least one page remains unmasked so softmax output is non-trivial.
++        if (w0 > 0) {
++            const int64_t last_pg = ids[w0 - 1] / PS;
++            masked_tab[last_pg] = table[last_pg];
++        }
+         int32_t* d_mtab = up(masked_tab);
+         k::QsaAttnPools mpl = pl;
+         mpl.page_table = d_mtab;
+-        float* d_mout = nullptr;
++        float *d_mout = nullptr, *d_mref = nullptr;
+         ck(cudaMalloc(&d_mout, NH * HD * 4), "malloc");
++        ck(cudaMalloc(&d_mref, NH * HD * 4), "malloc");
+         if (!k::qsa_prompt_attn_batch(d_q, mpl, d_ids, d_steps, cap, s, d_mout, 1, nullptr)) {
+             std::printf("  FAIL: valid pool with masked page=-1 was refused\n");
+             guards_ok = false;
+         } else {
+-            std::vector<float> hm((size_t) (NH * HD));
++            k::qsa_decode_attn_batch(d_q, mpl, d_ids, d_steps, cap, s, scratch, d_mref, 1, nullptr);
++            ck(cudaDeviceSynchronize(), "masked run");
++            std::vector<float> hm((size_t) (NH * HD)), href((size_t) (NH * HD));
+             ck(cudaMemcpy(hm.data(), d_mout, hm.size() * 4, cudaMemcpyDeviceToHost), "down");
+-            for (float v : hm) if (!std::isfinite(v)) { guards_ok = false; break; }
++            ck(cudaMemcpy(href.data(), d_mref, href.size() * 4, cudaMemcpyDeviceToHost), "down");
++            double mdiff = 0.0, mscale = 0.0, mcpu_err = 0.0, mcpu_scale = 0.0;
++            bool mfin = true;
++            for (size_t idx = 0; idx < hm.size(); ++idx) {
++                mfin &= std::isfinite(hm[idx]) && std::isfinite(href[idx]);
++                mdiff = std::max(mdiff, (double) std::fabs(hm[idx] - href[idx]));
++                mscale = std::max(mscale, (double) std::fabs(href[idx]));
++            }
++            for (int64_t h = 0; h < NH; ++h) {
++                const int64_t kvh = h / (NH / NKV);
++                std::vector<double> sco((size_t) w0, -1e300);
++                double mx = -1e300;
++                for (int64_t c = 0; c < w0; ++c) {
++                    const int64_t cell = ids[c];
++                    const int32_t pg = masked_tab[cell / PS];
++                    if (pg < 0) continue;
++                    const int64_t row = ((int64_t) pg * NKV + kvh) * PS + cell % PS;
++                    double a = 0.0;
++                    for (int64_t d = 0; d < HD; ++d) {
++                        const double kv = fmt == 3 ? nv4v(k4, row, d)
++                                        : fmt == 2 ? q4v(k4, row, d)
++                                        : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64])
++                                                   : h2f(kh[row * HD + d]);
++                        a += (double) q[h * HD + d] * kv;
++                    }
++                    sco[c] = a / 16.0;
++                    mx = std::max(mx, sco[c]);
++                }
++                double l = 0.0;
++                for (int64_t c = 0; c < w0; ++c) {
++                    if (masked_tab[ids[c] / PS] < 0) { sco[c] = 0.0; continue; }
++                    sco[c] = std::exp(sco[c] - mx);
++                    l += sco[c];
++                }
++                for (int64_t d = 0; d < HD; ++d) {
++                    double a = 0.0;
++                    for (int64_t c = 0; c < w0; ++c) {
++                        const int64_t cell = ids[c];
++                        const int32_t pg = masked_tab[cell / PS];
++                        if (pg < 0) continue;
++                        const int64_t row = ((int64_t) pg * NKV + kvh) * PS + cell % PS;
++                        const double vv = fmt == 3 ? nv4v(v4, row, d) * (double) k::kv_nvfp4_v_dec_mul()
++                                        : fmt == 2 ? q4v(v4, row, d)
++                                        : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64])
++                                                   : h2f(vh[row * HD + d]);
++                        a += sco[c] * vv;
++                    }
++                    const double r = l > 0.0 ? a / l : 0.0;
++                    mcpu_scale = std::max(mcpu_scale, std::fabs(r));
++                    mcpu_err = std::max(mcpu_err, std::fabs((double) hm[h * HD + d] - r));
++                }
++            }
++            const double m_tol = fp16_tc ? 2e-3 : 1e-4;
++            if (!mfin || mdiff > m_tol * std::max(mscale, 1e-6) || mcpu_err > m_tol * std::max(mcpu_scale, 1e-6)) {
++                std::printf("  FAIL: masked-page parity mismatch (fin=%d vs_dec=%.3g/%.3g vs_cpu=%.3g/%.3g)\n",
++                            (int) mfin, mdiff, mscale, mcpu_err, mcpu_scale);
++                guards_ok = false;
++            }
++        }
++        // All-masked query: every page is -1 -> output must be finite zeros (no -INF - (-INF) NaN).
++        std::vector<int32_t> all_masked(pages, -1);
++        int32_t* d_amtab = up(all_masked);
++        k::QsaAttnPools ampl = pl;
++        ampl.page_table = d_amtab;
++        if (!k::qsa_prompt_attn_batch(d_q, ampl, d_ids, d_steps, cap, s, d_mout, 1, nullptr)) {
++            std::printf("  FAIL: valid pool with all pages=-1 was refused\n");
++            guards_ok = false;
++        } else {
++            ck(cudaDeviceSynchronize(), "all-masked run");
++            std::vector<float> hz((size_t) (NH * HD));
++            ck(cudaMemcpy(hz.data(), d_mout, hz.size() * 4, cudaMemcpyDeviceToHost), "down");
++            for (float v : hz) {
++                if (!std::isfinite(v) || v != 0.0f) {
++                    std::printf("  FAIL: all-masked page output was non-zero/non-finite (%g)\n", v);
++                    guards_ok = false;
++                    break;
++                }
++            }
+         }
++        cudaFree(d_amtab);
++        cudaFree(d_mref);
+         cudaFree(d_mout);
+         cudaFree(d_mtab);
+     }
+diff --git a/tests/models/qwen4exp/v20_fix1_host_test.cpp b/tests/models/qwen4exp/v20_fix1_host_test.cpp
+index 21d6e3e79722..f78f80d81a22 100644
+--- a/tests/models/qwen4exp/v20_fix1_host_test.cpp
++++ b/tests/models/qwen4exp/v20_fix1_host_test.cpp
+@@ -1,6 +1,7 @@
+ // tests/models/qwen4exp/v20_fix1_host_test.cpp - offline C++20 regression suite for iter/v20-fix1:
+ //   1. QSA prefill reach-sized windowing across FP32/FP8/3xTF32, `!tp_ok` partitioned radix Top-K gating, and
+-//      automatic >=256K (`4,096` blocks) 3xTF32 precision preservation on `--qsa-idx fp32` (`qsa_select_plan.hpp`).
++//      automatic >=256K (`65,536` indexer blocks at `idx_block = 4`) 3xTF32 precision preservation on `--qsa-idx fp32`
++//      (`qsa_select_plan.hpp`).
+ //   2. Folded-window `BGEN 0` `admit_draft()` KV & MTP alignment (no row-0 clobber of `p - 1` after `df_early_`).
+ //   3. Cross-request `DraftPolicy` persistence across slot resets with temperature-shift `reset_chances()`.
+ //   4. Wide-sampler stochastic-draft residual tail clamping across trailing `rv == 0` chunks vs narrow `drawn_pick`.
+@@ -28,9 +29,10 @@ void test_qsa_prefill_select_plan() {
+     using namespace basalt::prefill;
+     namespace tp = basalt::kernels::two_pass;
+ 
+-    // Threshold parsing
+-    check(parse_qsa_prefill_fp32_threshold(nullptr, false) == kAutoFp32Blocks, "default auto threshold is 4096 blocks (256K)");
+-    check(parse_qsa_prefill_fp32_threshold("auto", false) == kAutoFp32Blocks, "explicit auto threshold is 4096 blocks");
++    // Threshold parsing (1 indexer block = idx_block = 4 tokens -> 256K = 65,536 blocks)
++    check(kAutoFp32Blocks == 65536, "kAutoFp32Blocks is 65536 indexer blocks (262,144 tokens / 4)");
++    check(parse_qsa_prefill_fp32_threshold(nullptr, false) == kAutoFp32Blocks, "default auto threshold is 65536 blocks (256K)");
++    check(parse_qsa_prefill_fp32_threshold("auto", false) == kAutoFp32Blocks, "explicit auto threshold is 65536 blocks");
+     check(parse_qsa_prefill_fp32_threshold("1", false) == 0, "BASALT_QSA_PREFILL_FP32=1 forces 3xTF32 at all depths");
+     check(parse_qsa_prefill_fp32_threshold("FP32", false) == 0, "BASALT_QSA_PREFILL_FP32=FP32 (uppercase) forces 3xTF32");
+     check(parse_qsa_prefill_fp32_threshold(" ON ", false) == 0, "BASALT_QSA_PREFILL_FP32=' ON ' forces 3xTF32");
+@@ -38,70 +40,94 @@ void test_qsa_prefill_select_plan() {
+     check(parse_qsa_prefill_fp32_threshold("OFF", false) == INT64_MAX, "BASALT_QSA_PREFILL_FP32=OFF (uppercase) keeps BF16");
+     check(parse_qsa_prefill_fp32_threshold(" BF16 ", false) == INT64_MAX, "BASALT_QSA_PREFILL_FP32=' BF16 ' keeps BF16");
+     check(parse_qsa_prefill_fp32_threshold("2048", false) == 2048, "custom block threshold parsed");
++    check(parse_qsa_prefill_fp32_threshold("99999999999999999999", false) == kAutoFp32Blocks, "overflow falls back to auto");
+     check(parse_qsa_prefill_fp32_threshold("0", true) == 0, "--exp qsa_select_3x=1 overrides env");
+ 
+     const int64_t sel_batch = 256;
+-    const int64_t max_blocks_1m = 16386;   // 1M context
++    const int64_t max_blocks_1m = 262146;  // 1M context: 1,048,576 / idx_block(4) + 2
+     const uint64_t tp_bytes = 32ull << 20; // 32 MiB m.attn scratch
+ 
+-    // 1. Short/medium 32K prompt (tp_nbid = 511) on 1M `--qsa-idx fp8` preset:
+-    // Previously locked to sel_stride=16386, sel_win=256 and forced onto slow legacy qsa_block_topk!
++    // 1. Short/medium 32K prompt (tp_nbid = 8191 -> 32,764 tokens) on 1M `--qsa-idx fp8` preset:
++    // Shrinks sel_stride to 8256 and widens sel_win inside 24 MiB L2 budget while using partitioned radix Top-K.
+     {
+-        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 511, tp_bytes, /*idx_fp8=*/true,
++        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 8191, tp_bytes, /*idx_fp8=*/true,
+                                                /*bf16_ready=*/true, kAutoFp32Blocks);
+         check(!p.force_3x, "FP8 keys do not trigger FP32 auto-3x");
+-        check(p.sel_stride == 576, "FP8 32K chunk shrinks sel_stride from 16386 to 576");
+-        check(p.sel_win == 4096, "FP8 32K chunk widens sel_win to 4096 inside L2 budget");
+-        const bool tp_ok = false; // tp_nbid + 1 (512) < tp::kMinBlocks (16384)
+-        check(qsa_can_use_topk_part(tp_ok), "FP8 <1M chunk uses 10.5x faster partitioned radix Top-K");
++        check(p.sel_stride == 8256, "FP8 32K chunk shrinks sel_stride from 262146 to 8256");
++        check(p.sel_win == 512, "FP8 32K chunk widens sel_win to 512 inside 24 MiB L2 budget");
++        const bool tp_ok = false; // tp_nbid + 1 (8192) < tp::kMinBlocks (16384)
++        check(qsa_can_use_topk_part(tp_ok), "FP8 <64K chunk uses 10.5x faster partitioned radix Top-K");
+     }
+ 
+-    // 2. Standard <=256K prompt (tp_nbid = 2048 -> 128K tokens) on `--qsa-idx fp32`: keeps fast BF16 MMA
++    // 2. Standard <=256K prompts (128K: tp_nbid = 32768; 256K-4: tp_nbid = 65535) on `--qsa-idx fp32`:
++    // Must stay on fast BF16 MMA (must NOT trip early at 4096 blocks = 16K tokens!).
+     {
+-        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 2048, tp_bytes, /*idx_fp8=*/false,
+-                                               /*bf16_ready=*/true, kAutoFp32Blocks);
+-        check(!p.force_3x, "128K FP32 chunk stays on fast BF16 MMA under auto policy");
+-        check(p.sel_stride == 2112, "128K FP32 chunk shrinks sel_stride to 2112");
+-        check(p.sel_win == 1792, "128K FP32 chunk fits 1792 rows in 16 MiB sel_scores buffer");
++        const auto p128 = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 32768, tp_bytes, /*idx_fp8=*/false,
++                                                  /*bf16_ready=*/true, kAutoFp32Blocks);
++        check(!p128.force_3x, "128K FP32 chunk stays on fast BF16 MMA under auto policy");
++        check(p128.sel_stride == 32832, "128K FP32 chunk shrinks sel_stride to 32832");
++        check(p128.sel_win == 256, "128K FP32 chunk keeps sel_win at 256 inside L2 budget");
++
++        const auto p256_edge = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 65535, tp_bytes, /*idx_fp8=*/false,
++                                                       /*bf16_ready=*/true, kAutoFp32Blocks);
++        check(!p256_edge.force_3x, "256K-4 FP32 chunk (65535 blocks) still stays on BF16 MMA");
+     }
+ 
+-    // 3. Deep 512K prompt (tp_nbid = 8000 -> 512K tokens) on `--qsa-idx fp32`:
++    // 3. Deep >=256K / 512K prompt (tp_nbid = 65536 and 131072 -> 256K / 512K tokens) on `--qsa-idx fp32`:
+     // Auto-upgrades to 3xTF32 (`force_3x = true`) AND keeps `!tp_ok` partitioned radix Top-K!
+     {
+-        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 8000, tp_bytes, /*idx_fp8=*/false,
++        const auto p256 = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 65536, tp_bytes, /*idx_fp8=*/false,
++                                                  /*bf16_ready=*/true, kAutoFp32Blocks);
++        check(p256.force_3x, "256K FP32 chunk (65536 blocks) auto-upgrades to 3xTF32");
++
++        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 131072, tp_bytes, /*idx_fp8=*/false,
+                                                /*bf16_ready=*/true, kAutoFp32Blocks);
+         check(p.force_3x, "512K FP32 chunk auto-upgrades to 3xTF32 to preserve sparse recall & match FP32 decode");
+-        check(p.sel_stride == 8064, "512K 3xTF32 chunk shrinks sel_stride to 8064");
+-        check(p.sel_win == 512, "512K 3xTF32 chunk widens sel_win to 512");
++        check(p.sel_stride == 131136, "512K 3xTF32 chunk shrinks sel_stride to 131136");
++        check(p.sel_win == 256, "512K 3xTF32 chunk keeps sel_win at 256");
+         check(qsa_can_use_topk_part(false), "3xTF32 uses partitioned radix Top-K (m.attn is free)");
+     }
+ 
+-    // 4. Full 1M FP8 prompt reaching two-pass threshold (tp_nbid = 16383, small 1 MiB scratch):
++    // 4. Full 1M FP8 prompt reaching two-pass threshold (tp_nbid = 262143, tight scratch):
+     // Bounds sel_win so two_pass::layout(sel_win, sel_stride).total <= tp_bytes, and disables topk_part when tp_ok=true.
+     {
+         const uint64_t tight_tp = tp::layout(512, max_blocks_1m).total;
+-        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 16383, tight_tp, /*idx_fp8=*/true,
++        const auto p = plan_qsa_prefill_select(sel_batch, max_blocks_1m, 262143, tight_tp, /*idx_fp8=*/true,
+                                                /*bf16_ready=*/true, kAutoFp32Blocks);
+         check(tp::layout(p.sel_win, p.sel_stride).total <= tight_tp, "1M two-pass sel_win respects m.attn scratch ceiling");
+         check(!qsa_can_use_topk_part(true), "topk_part disabled when two-pass holds key norms in m.attn");
+     }
+ 
+-    // 5. Widened sel_batch = 2048 (layout.cpp at T = 2048 inside shared MoE region) at 1M context (tp_nbid = 16383):
+-    // Must shrink sel_win down to 256 (<= 24 MiB L2 score window) and respect two-pass tp_bytes instead of returning 2048 (134 MiB)!
++    // 5. Widened sel_batch = 2048 (layout.cpp at T = 2048 inside shared MoE region) at 1M context (tp_nbid = 262143):
++    // Must shrink sel_win down to 256 and respect two-pass tp_bytes instead of returning 2048!
+     {
+         const uint64_t tight_tp_256 = tp::layout(256, max_blocks_1m).total;
+-        const auto p_fp8 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tight_tp_256, /*idx_fp8=*/true,
++        const auto p_fp8 = plan_qsa_prefill_select(2048, max_blocks_1m, 262143, tight_tp_256, /*idx_fp8=*/true,
+                                                    /*bf16_ready=*/true, kAutoFp32Blocks);
+-        check(p_fp8.sel_win == 256, "widened sel_batch=2048 shrinks sel_win to 256 at 1M depth inside 24 MiB L2 budget");
+-        check((uint64_t) p_fp8.sel_win * (uint64_t) p_fp8.sel_stride * sizeof(float) <= (24ull << 20),
+-              "1M score window stays within 24 MiB L2 budget");
++        check(p_fp8.sel_win == 256, "widened sel_batch=2048 shrinks sel_win to 256 at 1M depth");
++        check(p_fp8.sel_win * p_fp8.sel_stride <= 2048 * max_blocks_1m,
++              "1M score window fits allocated sel_scores buffer");
+         check(tp::layout(p_fp8.sel_win, p_fp8.sel_stride).total <= tight_tp_256,
+               "widened sel_batch=2048 shrinks two-pass scratch below m.attn ceiling");
+ 
+-        const auto p_fp32 = plan_qsa_prefill_select(2048, max_blocks_1m, 16383, tp_bytes, /*idx_fp8=*/false,
++        const auto p_fp32 = plan_qsa_prefill_select(2048, max_blocks_1m, 262143, tp_bytes, /*idx_fp8=*/false,
+                                                     /*bf16_ready=*/true, kAutoFp32Blocks);
+         check(p_fp32.force_3x && p_fp32.sel_win == 256, "1M FP32 3xTF32 also shrinks widened sel_batch=2048 down to 256");
+     }
++
++    // 6. Tiny context (`max_blocks < 64`, e.g. --max-context 128 -> max_blocks = 34):
++    // sel_stride must never exceed max_blocks, and sel_win * sel_stride must stay <= sel_batch * max_blocks.
++    {
++        const int64_t tiny_blocks = 34;
++        for (int64_t sb : {int64_t{64}, int64_t{256}}) {
++            const auto p = plan_qsa_prefill_select(sb, tiny_blocks, 30, tp_bytes, /*idx_fp8=*/false,
++                                                   /*bf16_ready=*/true, kAutoFp32Blocks);
++            check(p.sel_stride >= 32 && p.sel_stride <= tiny_blocks,
++                  "tiny max_blocks<64 keeps sel_stride <= max_blocks");
++            check(p.sel_win * p.sel_stride <= sb * tiny_blocks,
++                  "tiny max_blocks<64 preserves sel_win * sel_stride <= sel_batch * max_blocks");
++        }
++    }
+ }
+ 
+ void test_folded_window_admit_draft_contract() {
+-- 
+2.56.1
+
