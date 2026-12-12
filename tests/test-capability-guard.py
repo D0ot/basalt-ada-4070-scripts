@@ -1669,12 +1669,16 @@ def main() -> int:
     )
 
     ts_tag = time.strftime("%Y%m%d-%H%M%S")
-    work_dir = Path(args.work_dir).resolve() if args.work_dir else Path(f"/tmp/basalt-cap-guard-{args.build}-{args.tier}-{ts_tag}")
+    build_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", args.build).strip("_") or "build"
+    work_dir = Path(args.work_dir).resolve() if args.work_dir else Path(f"/tmp/basalt-cap-guard-{build_tag}-{args.tier}-{ts_tag}")
     work_dir.mkdir(parents=True, exist_ok=True)
 
     def _git_sha12(repo: Path) -> str:
-        r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True)
-        return r.stdout.strip()[:12] if r.returncode == 0 and r.stdout.strip() else "unknown"
+        try:
+            r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True)
+            return r.stdout.strip()[:12] if r.returncode == 0 and r.stdout.strip() else "unknown"
+        except OSError:
+            return "unknown"
 
     scripts_sha12 = _git_sha12(root_dir)
     engine_sha12 = ""
@@ -1690,7 +1694,7 @@ def main() -> int:
     out_md = (
         Path(args.out_md).resolve()
         if args.out_md
-        else (root_dir / "docs" / "reports" / f"basalt_ada_capability_guard_{args.build}_{args.tier}{ref_suffix}_{scripts_sha12}_{engine_sha12}.md")
+        else (root_dir / "docs" / "reports" / f"basalt_ada_capability_guard_{build_tag}_{args.tier}{ref_suffix}_{scripts_sha12}_{engine_sha12}.md")
     )
     out_json = (
         Path(args.out_json).resolve()

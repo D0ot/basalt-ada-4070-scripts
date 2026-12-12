@@ -1,0 +1,414 @@
+From 4937df9e1e04acb1eac079067732414a2414f861 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 12 Dec 2026 12:33:51 +0800
+Subject: [PATCH 65/66] fix(kernels,qwen4exp): fix RoPE kTwoPiLo, BF16
+ split/MMA parity, dec_moe bounds, and NaN guards
+
+---
+ include/basalt/kernels/rope_scaling.hpp       |  2 +-
+ src/kernels/cuda/dense_ops.cu                 |  8 ++---
+ src/kernels/cuda/native_bf16.cu               | 10 ++++---
+ src/models/qwen4exp/decode/layer.cpp          |  5 ++--
+ .../qwen4exp/decode/verify/record_qsa.cpp     | 29 +++++++++----------
+ src/models/qwen4exp/kernels/dec_moe.cuh       |  9 ++++--
+ src/models/qwen4exp/kernels/dec_moe_host.cuh  |  5 ++++
+ src/models/qwen4exp/kernels/hc8_gr.cu         |  6 ++--
+ .../qwen4exp/kernels/dec_moe_parity.cpp       | 27 +++++++++++++++++
+ .../qwen4exp/kernels/q5k_head_parity.cpp      | 17 +++++++----
+ .../qwen4exp/kernels/q80_vhead_parity.cpp     | 11 ++++---
+ .../qwen4exp/kernels/qsa_dec_attn_parity.cpp  | 13 +++++----
+ 12 files changed, 98 insertions(+), 44 deletions(-)
+
+diff --git a/include/basalt/kernels/rope_scaling.hpp b/include/basalt/kernels/rope_scaling.hpp
+index b5f87131d764..5e488784dfb1 100644
+--- a/include/basalt/kernels/rope_scaling.hpp
++++ b/include/basalt/kernels/rope_scaling.hpp
+@@ -227,7 +227,7 @@ ROPE_SCALING_HD inline float rope_reduce_two_pi_cyc4(int32_t pos, const RopeCyc4
+     const float p0 = (float) r0;
+     const float p1 = (float) (r1 << 12);
+     constexpr float kTwoPiHi = 0x1.921fb6p+2f;
+-    constexpr float kTwoPiLo = -0x1.777a5cp-22f;
++    constexpr float kTwoPiLo = -0x1.777a5cp-23f;
+ #if defined(__CUDA_ARCH__)
+     float s_hi = 0.0f, s_lo = __fmul_rn((float) pos, c.tail);
+     rope_acc_mod1_f32(__fmul_rn(p1, c.hi), s_hi, s_lo);
+diff --git a/src/kernels/cuda/dense_ops.cu b/src/kernels/cuda/dense_ops.cu
+index 702ae74830ed..213007bd6e94 100644
+--- a/src/kernels/cuda/dense_ops.cu
++++ b/src/kernels/cuda/dense_ops.cu
+@@ -1008,8 +1008,8 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const
+                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd, bool gated,
+                      int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv) {
+     if (T <= 0) return;
+-    if (rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
+-        basalt::log::error("basalt", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
++    if (rope.rot <= 0 || rope.rot > hd || rope.rot > 128 || rope.rot % 2 || (hd != 128 && hd != 256)) {
++        basalt::log::error("basalt", "attn_qk_prepare: a rotary width of %d in %d-wide heads (max 128)", rope.rot, hd);
+         std::exit(1);
+     }
+     const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
+@@ -1028,8 +1028,8 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
+                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
+                           int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {
+     if (T <= 0) return;
+-    if (rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
+-        basalt::log::error("basalt", "attn_qk_prepare_bf16: a rotary width of %d", rope.rot);
++    if (rope.rot <= 0 || rope.rot > 128 || rope.rot % 2) {
++        basalt::log::error("basalt", "attn_qk_prepare_bf16: a rotary width of %d (max 128)", rope.rot);
+         std::exit(1);
+     }
+     const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
+diff --git a/src/kernels/cuda/native_bf16.cu b/src/kernels/cuda/native_bf16.cu
+index 1256a3482ae3..06ecbd0dea1c 100644
+--- a/src/kernels/cuda/native_bf16.cu
++++ b/src/kernels/cuda/native_bf16.cu
+@@ -334,13 +334,15 @@ __device__ __forceinline__ void split_f32_to_bf16x2(float f0, float f1, uint32_t
+     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(hi2) : "f"(f1), "f"(f0));
+     const float h0 = __uint_as_float((hi2 & 0xffffu) << 16);
+     const float h1 = __uint_as_float(hi2 & 0xffff0000u);
+-    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(lo2) : "f"(f1 - h1), "f"(f0 - h0));
++    const float r0 = ((hi2 & 0x7f80u) != 0x7f80u) ? (f0 - h0) : 0.0f;
++    const float r1 = ((hi2 & 0x7f800000u) != 0x7f800000u) ? (f1 - h1) : 0.0f;
++    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(lo2) : "f"(r1), "f"(r0));
+ #else
+     const uint16_t b0 = bf16_from_f32(f0), b1 = bf16_from_f32(f1);
+     hi2 = (uint32_t) b0 | ((uint32_t) b1 << 16);
+-    const uint16_t r0 = bf16_from_f32(f0 - f32_from_bf16(b0));
+-    const uint16_t r1 = bf16_from_f32(f1 - f32_from_bf16(b1));
+-    lo2 = (uint32_t) r0 | ((uint32_t) r1 << 16);
++    const float r0 = ((b0 & 0x7f80u) != 0x7f80u) ? (f0 - f32_from_bf16(b0)) : 0.0f;
++    const float r1 = ((b1 & 0x7f80u) != 0x7f80u) ? (f1 - f32_from_bf16(b1)) : 0.0f;
++    lo2 = (uint32_t) bf16_from_f32(r0) | ((uint32_t) bf16_from_f32(r1) << 16);
+ #endif
+ }
+ 
+diff --git a/src/models/qwen4exp/decode/layer.cpp b/src/models/qwen4exp/decode/layer.cpp
+index 28900205541a..b9addceb84ce 100644
+--- a/src/models/qwen4exp/decode/layer.cpp
++++ b/src/models/qwen4exp/decode/layer.cpp
+@@ -329,8 +329,9 @@ uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuff
+ bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,               const float* x, void* stream, std::string& err, const Doorbell* db) {    using namespace basalt::kernels;    const LayerView v(tables, layer);    const WeightRef* w_router = v.get("ffn_gate_inp.weight");    if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }    if (k < 1 || k > 64) { err = "moe_route: k must be 1..64"; return false; }
+ // ---- the router's activation.  The router's weight is BF16 and that is the one the Python reference singles out.
+ // ---- logits = ffn_gate_inp @ x.  The weight is BF16, so this is the BF16 MMVF and not `s_gemv`; using the fp16
+-// activation here instead is an error that flips a selection.
+-project_bf16(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, stream);
++// activation here instead is an error that flips a selection.  Keep MMVF directly so single-token decode stays
++// bitwise identical to verify's fused/MMVF router even under BASALT_BF16_MMA=1.
++bf16_gemv_fp32_mmvf(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, stream);
+ // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
+ // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
+ if (g.n_expert == 512 && k == 10) {
+diff --git a/src/models/qwen4exp/decode/verify/record_qsa.cpp b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+index 1ed385921d80..a1ab293bcb43 100644
+--- a/src/models/qwen4exp/decode/verify/record_qsa.cpp
++++ b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+@@ -41,6 +41,13 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView&
+         native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, cs);
+         native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), pos, cs);
+     };
++    auto proj_bf16 = [&](const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out,
++                         int n_tok, bool multi, cudaStream_t stream) {
++        if (bf16_mma_fp32_cols(x, w, y, n_in, n_out, n_tok, stream)) return;
++        if (multi) bf16_gemv_fp32_mmvf_multi(x, n_in, w, y, n_out, n_in, n_out, n_tok, stream);
++        else for (int t = 0; t < n_tok; ++t)
++            bf16_gemv_fp32_mmvf(x + (size_t) t * n_in, w, y + (size_t) t * n_out, (int) n_in, (int) n_out, stream);
++    };
+     float* idx_raw = v_.idx_raw_L_ + (size_t) qi * MT * ID;
+     // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the window's rows each
+     // - row-wise identical arithmetic
+@@ -115,8 +122,7 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView&
+         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
+         {
+             PdlScope pz(pdl, true);
+-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
+-                                      n, v_.qs_[2]);
++            proj_bf16(v_.mixed_, (const uint16_t*) wik->data, idx_raw, N, ID, n, true, v_.qs_[2]);
+         }
+         {
+             QsaDecKvPost ia = kv_post_args();
+@@ -126,8 +132,7 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView&
+         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
+         {
+             PdlScope pz(pdl, true);
+-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+-                                      IQ * ID, N, IQ * ID, n, v_.qs_[1]);
++            proj_bf16(v_.mixed_, (const uint16_t*) wiq->data, v_.qidx_, N, IQ * ID, n, true, v_.qs_[1]);
+         }
+         {
+             PdlScope pz(pdl, true);
+@@ -168,9 +173,7 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView&
+     {
+         PdlScope ps(pdl);   // after the hc read, up to the K/V norms
+         if (!read_q8 && need_in_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+-        if (qb) bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
+-        else for (int t = 0; t < T; ++t)
+-            bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
++        proj_bf16(v_.mixed_, (const uint16_t*) wik->data, idx_raw, N, ID, n, qb, cs);
+         stamp(cur_step, 7);
+         dense_proj_w(32, wk, xm, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
+         dense_proj_w(32, wv, xm, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+@@ -222,14 +225,11 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView&
+         PdlScope pq(pdl2 && (fused_pre || (fused_nvfp4 && !st.kv_rot)) && qb);   // PDL2: after the K/V post kernel
+         dense_proj_w(8, wq, xm, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+         if ((fused_pre || fused_4b) && (qb || fused_4b))
+-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+-                                      IQ * ID, N, IQ * ID, n, cs);
++            proj_bf16(v_.mixed_, (const uint16_t*) wiq->data, v_.qidx_, N, IQ * ID, n, true, cs);
+     }
+     if (fused_pre || fused_4b) {   // the query split, norms, RoPEs (and the rotation, when st.kv_rot) in one launch
+         if (qb || fused_4b) {}   // the indexer query projection ran above
+-        else for (int t = 0; t < T; ++t)
+-            bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wiq->data, v_.qidx_ + t * IQ * ID, (int) N,
+-                                (int) (IQ * ID), cs);
++        else proj_bf16(v_.mixed_, (const uint16_t*) wiq->data, v_.qidx_, N, IQ * ID, n, false, cs);
+         qsa_dec_q_post(q_post_args(), n, s, rope_scaling(), cs);
+     } else if (qb) {
+         if (cudaMemcpy2DAsync(v_.qcur_, (size_t) HD * 4, v_.qfull_, (size_t) HD * 2 * 4,
+@@ -239,8 +239,7 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView&
+         }
+         norm_rope(v_.qcur_, wqn, (int) (n * NH), (int) HD, v_.pos_);
+         if (st.kv_rot) fwht256_inplace_cuda(v_.qcur_, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
+-        bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_, IQ * ID,
+-                                  N, IQ * ID, n, cs);
++        proj_bf16(v_.mixed_, (const uint16_t*) wiq->data, v_.qidx_, N, IQ * ID, n, true, cs);
+         norm_rope(v_.qidx_, wiqn, (int) (n * IQ), (int) ID, pos_i);
+     } else {
+     for (int t = 0; t < T; ++t) {
+@@ -253,9 +252,9 @@ bool Verifier::WindowRecorder::qsa([[maybe_unused]] int64_t l, const LayerView&
+         norm_rope(qc, wqn, (int) NH, (int) HD, v_.pos_ + t * NH);
+         if (st.kv_rot) fwht256_inplace_cuda(qc, NH, cs);   // <Hq, Hk> = <q, k>
+     }
++    proj_bf16(v_.mixed_, (const uint16_t*) wiq->data, v_.qidx_, N, IQ * ID, n, false, cs);
+     for (int t = 0; t < T; ++t) {
+         float* qx = v_.qidx_ + t * IQ * ID;
+-        bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wiq->data, qx, (int) N, (int) (IQ * ID), cs);
+         norm_rope(qx, wiqn, (int) IQ, (int) ID, v_.pos_ + t * NH);
+     }
+     }
+diff --git a/src/models/qwen4exp/kernels/dec_moe.cuh b/src/models/qwen4exp/kernels/dec_moe.cuh
+index 71b1547f1fbb..a659d4f3941f 100644
+--- a/src/models/qwen4exp/kernels/dec_moe.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe.cuh
+@@ -1436,7 +1436,8 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
+                                                              float* gate, float* up, float* out, unsigned int* sync) {
+     __shared__ DmShared sm;
+     const int tid = threadIdx.x;
+-    const int ng = plan->counts[0];
++    const int raw_ng = plan->counts[0];
++    const int ng = raw_ng <= kDmCap ? raw_ng : kDmCap;
+     for (int i = tid; i <= ng; i += kDmThreads) {
+         sm.start[i] = plan->start[i];
+         if (i < ng) sm.gptr[i] = plan->ptr[i];
+@@ -1447,7 +1448,11 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
+     }
+     if (tid == 0) sm.ng = ng;
+     __syncthreads();
+-    dm_experts<TG, TD>(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x);
++    bool bad = raw_ng < 0 || raw_ng > kDmCap;
++    for (int g = 0; g < ng; ++g)
++        bad |= (sm.start[g + 1] - sm.start[g] > kDmMaxEnt) || (sm.start[g + 1] < sm.start[g]) || (sm.start[g + 1] > kDmCap);
++    if (!bad)
++        dm_experts<TG, TD>(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x);
+     if (dm_arrive(sync, gridDim.x, sync + 1, ng)) sync[0] = 0u;
+ }
+ 
+diff --git a/src/models/qwen4exp/kernels/dec_moe_host.cuh b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+index f3e36bd529fb..59e4b0d7a55c 100644
+--- a/src/models/qwen4exp/kernels/dec_moe_host.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+@@ -417,6 +417,11 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
+     }
+ #endif  // the TMA path
+     if (kind == 1) { basalt::log::error("basalt", "dec_moe_vram: the TMA path is not built for this device"); std::exit(1); }
++    if (L.n_ff <= 0 || L.n_ff > 640 || L.n_ff % 32 != 0 || cap > kDmCap) {
++        basalt::log::error("basalt", "dec_moe_vram: n_ff %lld or cap %d exceeds shared-memory bounds (n_ff<=640 mult of 32, cap<=%d)",
++                           (long long) L.n_ff, cap, kDmCap);
++        std::exit(1);
++    }
+     blocks = dm_vram_pair_launch(L, false, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
+     if (blocks <= 0) {
+         basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
+diff --git a/src/models/qwen4exp/kernels/hc8_gr.cu b/src/models/qwen4exp/kernels/hc8_gr.cu
+index 8230db58aa15..5a56258b662b 100644
+--- a/src/models/qwen4exp/kernels/hc8_gr.cu
++++ b/src/models/qwen4exp/kernels/hc8_gr.cu
+@@ -999,10 +999,12 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t
+     Hc8Gr p{};
+     for (int t = 0; t < n_tok; ++t) {
+         const FusedGrArgs& x = a[t];
++        if (((x.xq != nullptr) != (a[0].xq != nullptr)) || (x.xq != nullptr && x.xq_ieee != a[0].xq_ieee)) {
++            return false;
++        }
+         if (!x.R || !x.w_norm || !x.lo || !x.rs || !x.mixed || (inj && !x.inject_out) || x.apply != a[0].apply ||
+             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+-            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || ((x.xq != nullptr) != (a[0].xq != nullptr)) ||
+-            (x.xq != nullptr && x.xq_ieee != a[0].xq_ieee)) {
++            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm) {
+             basalt::log::error("basalt", "hc8_gr_read: invalid arguments for token %d", t);
+             std::exit(1);
+         }
+diff --git a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+index 7f5f1d7b3672..b95e14ea8b0b 100644
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -975,6 +975,33 @@ int main(int argc, char** argv) {
+                     std::snprintf(what, sizeof what, "split route skip_xq T=%d", T);
+                     report(what, l, bad_skip, (size_t) 6);
+                 }
++                {   // single-launch route (mode 0) with pre-quantized inline IEEE q8_1 (skip_xq = true)
++                    h_rings[5] = K::DmRing{};
++                    std::memset(h_x + (size_t) 5 * MT * H, 0, (size_t) T * H * 4);
++                    std::memset(h_xq + 5 * xq_stride, 0, q1.size());
++                    h_words[0] = h_words[16] = 0;
++                    ck(cudaMemsetAsync(d_plan, 0xee, sizeof(K::DmPlan), s0), "memset");
++                    ck(cudaMemcpyAsync(d_xq2, q2.data(), q2.size(), cudaMemcpyHostToDevice, s0), "pre-fill xq m0");
++                    K::DmRouteArgs r0 = ra;
++                    r0.mode = 0; r0.skip_xq = true; r0.xq_pub = nullptr;
++                    K::dec_moe_route(r0, s0);
++                    ck(cudaStreamSynchronize(s0), "mode0 route skip_xq");
++                    K::DmPlan P2;
++                    ck(cudaMemcpy(&P2, d_plan, sizeof P2, cudaMemcpyDeviceToHost), "plan m0");
++                    const auto q3 = down((const uint8_t*) d_xq2, q1.size());
++                    size_t bad_m0 = std::memcmp(P.counts, P2.counts, sizeof P.counts) != 0;
++                    for (int g = 0; g <= P.counts[0]; ++g)
++                        bad_m0 += P.start[g] != P2.start[g] || (g < P.counts[0] && P.ptr[g] != P2.ptr[g]);
++                    for (int e = 0; e < P.counts[1]; ++e) bad_m0 += P.dst[e] != P2.dst[e] || P.tok[e] != P2.tok[e];
++                    for (int i = 0; i < n; ++i) bad_m0 += P.kind[i] != P2.kind[i];
++                    bad_m0 += std::memcmp(q3.data(), q2.data(), q2.size()) != 0;
++                    bad_m0 += std::memcmp(ring0.data(), h_rings + 5, ring0.size()) != 0;
++                    if (nc > 0) bad_m0 += std::memcmp(xm0.data(), h_x + (size_t) 5 * MT * H, xm0.size()) != 0;
++                    if (np > 0) bad_m0 += std::memcmp(xqm0.data(), h_xq + 5 * xq_stride, xqm0.size()) != 0;
++                    bad_m0 += h_words[0] != w0 || h_words[16] != w16;
++                    std::snprintf(what, sizeof what, "mode0 route skip_xq T=%d", T);
++                    report(what, l, bad_m0, (size_t) 6);
++                }
+             }
+ 
+             // tail: new = grouped into parts by the device plan, then dec_moe_combine reading the tiers' rows
+diff --git a/tests/models/qwen4exp/kernels/q5k_head_parity.cpp b/tests/models/qwen4exp/kernels/q5k_head_parity.cpp
+index 44424d47373f..70a491e21b6b 100644
+--- a/tests/models/qwen4exp/kernels/q5k_head_parity.cpp
++++ b/tests/models/qwen4exp/kernels/q5k_head_parity.cpp
+@@ -70,6 +70,7 @@ int run_mmvq_width(int n_in, int rows, int iters, unsigned seed) {
+     ck(cudaStreamSynchronize(s), "solo sync");
+     {
+         double max_rel = 0.0;
++        size_t nonfinite = 0;
+         std::vector<float> w_row((size_t) n_in);
+         for (int c = 0; c < MT; c += 5) {
+             std::vector<double> x_deq((size_t) n_in);
+@@ -83,12 +84,16 @@ int run_mmvq_width(int n_in, int rows, int iters, unsigned seed) {
+                     basalt::dequantize_q5_K(&hw[((size_t) r * (size_t) bpr + (size_t) b) * blk], w_row.data() + b * 256);
+                 double ref = 0.0;
+                 for (int i = 0; i < n_in; ++i) ref += (double) w_row[(size_t) i] * x_deq[(size_t) i];
+-                const double err = std::fabs((double) solo[(size_t) c * (size_t) rows + (size_t) r] - ref);
++                const double got = (double) solo[(size_t) c * (size_t) rows + (size_t) r];
++                if (!std::isfinite(got) || !std::isfinite(ref)) { ++nonfinite; continue; }
++                const double err = std::fabs(got - ref);
+                 max_rel = std::max(max_rel, err / std::max(1e-3, std::fabs(ref)));
+             }
+         }
+-        std::printf("q5k_head_mmvq n_in=%d vs CPU FP64 sampled rows: max rel %.3e\n", n_in, max_rel);
+-        if (max_rel > 2e-3) { cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1); cudaStreamDestroy(s); return 1; }
++        std::printf("q5k_head_mmvq n_in=%d vs CPU FP64 sampled rows: max rel %.3e (nonfinite %zu)\n", n_in, max_rel, nonfinite);
++        if (nonfinite || !std::isfinite(max_rel) || max_rel > 2e-3) {
++            cudaFree(w); cudaFree(x); cudaFree(xq); cudaFree(y0); cudaFree(y1); cudaStreamDestroy(s); return 1;
++        }
+     }
+ 
+     int fail = 0;
+@@ -225,7 +230,8 @@ int main(int argc, char** argv) {
+                 ck(cudaMemcpy(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost), "lb");
+                 for (size_t i = 0; i < a.size(); ++i) logit_bad += std::memcmp(&a[i], &b[i], 4) != 0;
+                 id_bad += a_id != b_id;
+-                max_rel = std::max(max_rel, (double) std::fabs(a_p - b_p) / std::max(1e-30, (double) std::fabs(a_p)));
++                if (!std::isfinite(a_p) || !std::isfinite(b_p)) ++id_bad;
++                else max_rel = std::max(max_rel, (double) std::fabs(a_p - b_p) / std::max(1e-30, (double) std::fabs(a_p)));
+             }
+             float ms[2] = {0, 0};
+             for (int rep = 0; rep < 2; ++rep) {
+@@ -288,7 +294,8 @@ int main(int argc, char** argv) {
+             ck(cudaMemcpy(&id, d_id, 4, cudaMemcpyDeviceToHost), "id");
+             ck(cudaMemcpy(&p, d_p, 4, cudaMemcpyDeviceToHost), "p");
+             bad += id != map[(size_t) best];
+-            max_rel = std::max(max_rel, std::fabs((double) p - 1.0 / sum) * sum);
++            if (!std::isfinite(p) || !std::isfinite(sum) || sum <= 0.0) ++bad;
++            else max_rel = std::max(max_rel, std::fabs((double) p - 1.0 / sum) * sum);
+             k::q5k_head_mmvq(w, xc, y1, n_in, rr, 1, s);
+             k::q5k_head_mask_unmapped(y1, d_map, rr, s);
+             ck(cudaStreamSynchronize(s), "sync");
+diff --git a/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp b/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
+index b5988148a26f..3879e2c77eee 100644
+--- a/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
++++ b/tests/models/qwen4exp/kernels/q80_vhead_parity.cpp
+@@ -150,20 +150,23 @@ static int run_width(int kNin, int rows, int iters) {
+     ck(cudaStreamSynchronize(s), "one sync");
+     {
+         double max_abs = 0.0, max_scaled = 0.0;
++        size_t nonfinite = 0;
+         std::vector<int> sample(planted);
+         for (int r = 0; r < rows; r += 97) sample.push_back(r);
+         for (int c = 0; c < kMaxT; ++c)
+             for (int r : sample) {
+                 const double ref = dot_ref(&hw[(size_t) r * kRb], &hxq[(size_t) c * kBpr * 36], kBpr);
+-                const double e = std::fabs((double) one[(size_t) c * rows + r] - ref);
++                const double got = (double) one[(size_t) c * rows + r];
++                if (!std::isfinite(got) || !std::isfinite(ref)) { ++nonfinite; continue; }
++                const double e = std::fabs(got - ref);
+                 max_abs = std::max(max_abs, e);
+                 // Zero-mean Gaussian rows sum 64..80 O(0.1) block products and can cancel near 0 while carrying ~2e-6
+                 // FP32 summation noise; scale by max(1, |ref|) so near-zero rows check atol and planted rows check rtol.
+                 max_scaled = std::max(max_scaled, e / std::max(1.0, std::fabs(ref)));
+             }
+-        std::printf("native_mmvq vs CPU reference (%zu rows x %d columns): max abs %.3e, max err/max(1,|ref|) %.3e\n",
+-                    sample.size(), kMaxT, max_abs, max_scaled);
+-        if (max_scaled > 1e-4) fail = 1;
++        std::printf("native_mmvq vs CPU reference (%zu rows x %d columns): max abs %.3e, max err/max(1,|ref|) %.3e (nonfinite %zu)\n",
++                    sample.size(), kMaxT, max_abs, max_scaled, nonfinite);
++        if (nonfinite || !std::isfinite(max_scaled) || max_scaled > 1e-4) fail = 1;
+     }
+     for (int nc = 1; nc <= kMaxT; ++nc) {
+         k::native_mmvq(8, w8, xq, y0, kNin, rows, nc, s);
+diff --git a/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp b/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp
+index 83ceb8fd3ff0..a1f1f2cafb4a 100644
+--- a/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp
+@@ -204,7 +204,7 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
+         if (mode == 5 || mode == 6) {
+             const auto hq = down(q, n);
+             double max_ref = 0.0, max_error = 0.0, rel_l2 = 0.0, ref_l2 = 0.0;
+-            size_t batch_diff = 0;
++            size_t batch_diff = 0, nonfinite = 0;
+             auto deq = [&](int plane, size_t row, int d) {
+                 return mode == 6 ? dequant_nv4(plane, row, d) : dequant_q4(plane, row, d);
+             };
+@@ -243,7 +243,9 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
+                     }
+                     for (int d = 0; d < D; ++d) {
+                         const double ref = sum > 0.0 ? acc[d] / sum : 0.0;
+-                        const double error = ref - x[offset + d];
++                        const double val = x[offset + d];
++                        if (!std::isfinite(ref) || !std::isfinite(val)) { ++nonfinite; continue; }
++                        const double error = ref - val;
+                         max_ref = std::max(max_ref, std::fabs(ref));
+                         max_error = std::max(max_error, std::fabs(error));
+                         ref_l2 += ref * ref;
+@@ -251,11 +253,12 @@ void run_for_shapes(const k::QsaShapes& s, int iters) {
+                     }
+                 }
+             }
+-            const bool ok = batch_diff == 0 && max_error <= 1e-5 * std::max(max_ref, 1e-6);
++            const bool ok = batch_diff == 0 && nonfinite == 0 && std::isfinite(max_error) &&
++                            max_error <= 1e-5 * std::max(max_ref, 1e-6);
+             if (!ok) ++g_fail;
+-            std::printf("   %s CPU: max abs %.3g | relative L2 %.3g | solo vs batched %zu differ | %s\n",
++            std::printf("   %s CPU: max abs %.3g | relative L2 %.3g | solo vs batched %zu differ | nonfinite %zu | %s\n",
+                         mode == 6 ? "NVFP4" : "Q4_0",
+-                        max_error, std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), batch_diff, ok ? "ok" : "FAIL");
++                        max_error, std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), batch_diff, nonfinite, ok ? "ok" : "FAIL");
+         }
+         if (bench) {
+             cudaEvent_t e0, e1;
+-- 
+2.56.1
+

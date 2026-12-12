@@ -22,6 +22,9 @@ DRY_RUN=0
 FORCE=0
 NO_PLE=0
 SKIP_UNIT_TESTS=0
+USER_ENGRAM_CLI=0
+USER_REPORT_MD=0
+USER_MANIFEST_JSON=0
 _PACK_SCRIPTS_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 _PACK_ENGINE_SHA="$(git -C "$BASALT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 REPORT_MD="$ROOT/docs/reports/basalt_ada_gsq_model_prep_report_${_PACK_SCRIPTS_SHA}_${_PACK_ENGINE_SHA}.md"
@@ -75,15 +78,15 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --gguf) TRUNK_GGUF="${2:?--gguf requires a file path}"; shift 2 ;;
-    --engram) ENGRAM_GGUF="${2:?--engram requires a file path}"; shift 2 ;;
+    --engram) ENGRAM_GGUF="${2:?--engram requires a file path}"; USER_ENGRAM_CLI=1; shift 2 ;;
     --sections-from) SECTIONS_FROM="${2:?--sections-from requires a file path or none}"; shift 2 ;;
     --mmproj) MMPROJ_GGUF="${2:?--mmproj requires a file path}"; shift 2 ;;
     --out) OUT_PACK="${2:?--out requires a destination .basalt path}"; shift 2 ;;
     --name) PACK_NAME="${2:?--name requires a string}"; shift 2 ;;
     --runner) RUNNER="${2:?--runner requires manual or agent}"; shift 2 ;;
     --workers) WORKERS="${2:?--workers requires an integer}"; shift 2 ;;
-    --report) REPORT_MD="${2:?--report requires a Markdown path}"; shift 2 ;;
-    --manifest) MANIFEST_JSON="${2:?--manifest requires a JSON path}"; shift 2 ;;
+    --report) REPORT_MD="${2:?--report requires a Markdown path}"; USER_REPORT_MD=1; shift 2 ;;
+    --manifest) MANIFEST_JSON="${2:?--manifest requires a JSON path}"; USER_MANIFEST_JSON=1; shift 2 ;;
     --no-ple) NO_PLE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --skip-unit-tests) SKIP_UNIT_TESTS=1; shift ;;
@@ -91,6 +94,18 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ "$NO_PLE" -eq 1 && "$USER_ENGRAM_CLI" -eq 1 ]]; then
+  echo "ERROR: --engram and --no-ple are mutually exclusive." >&2
+  exit 2
+fi
+if [[ "$NO_PLE" -eq 1 ]]; then
+  ENGRAM_GGUF=""
+fi
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  [[ "$USER_REPORT_MD" -eq 0 ]] && REPORT_MD="${REPORT_MD%.md}_dryrun.md"
+  [[ "$USER_MANIFEST_JSON" -eq 0 ]] && MANIFEST_JSON="${MANIFEST_JSON%.json}_dryrun.json"
+fi
 
 if [[ -z "$TRUNK_GGUF" || ( "$NO_PLE" -eq 0 && -z "$ENGRAM_GGUF" ) ]]; then
   echo "ERROR: --gguf <TRUNK.gguf> and either --engram <ENGRAM-Q8_0.gguf> or --no-ple are required." >&2
@@ -164,7 +179,7 @@ def fast_fp(p: Path) -> str:
     h.update(struct.pack("<Q", sz))
     return h.hexdigest()
 
-def load_dm_pairs(cuh_path: Path) -> set[tuple[int, int]]:
+def load_dm_specs(cuh_path: Path) -> tuple[set[tuple[int, int]], set[tuple[int, int, int]]]:
     txt = cuh_path.read_text(encoding="utf-8")
     m = re.search(r"#define\s+DM_PAIRS\(X\)\s*(.*?)\n(?://|#define)", txt, re.S)
     if not m:
@@ -172,10 +187,12 @@ def load_dm_pairs(cuh_path: Path) -> set[tuple[int, int]]:
     pairs = {(int(a), int(b)) for a, b in re.findall(r"X\(\s*(\d+)\s*,\s*(\d+)\s*\)", m.group(1))}
     if not pairs:
         raise SystemExit(f"PREFLIGHT FAIL: empty DM_PAIRS parsed from {cuh_path}")
-    return pairs
+    m_mix = re.search(r"#define\s+DM_MIX\(X\)\s*(.*?)\n(?://|#define|\s*$)", txt, re.S)
+    mix = {(int(a), int(b), int(c)) for a, b, c in re.findall(r"X\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", m_mix.group(1))} if m_mix else set()
+    return pairs, mix
 
-# Parse exact sm_89 DEC_MOE (TG, TD) pairs directly from the engine's dec_moe.cuh so preflight never drifts
-DM_PAIRS = load_dm_pairs(basalt_dir / "src" / "models" / "qwen4exp" / "kernels" / "dec_moe.cuh")
+# Parse exact sm_89 DEC_MOE (TG, TD) pairs and mixed (TG, TU, TD) triplets directly from dec_moe.cuh so preflight never drifts
+DM_PAIRS, DM_MIX = load_dm_specs(basalt_dir / "src" / "models" / "qwen4exp" / "kernels" / "dec_moe.cuh")
 
 g_trunk = GGUFFile(trunk_p)
 g_eng = GGUFFile(engram_p) if (engram_p and not no_ple) else None
@@ -208,7 +225,10 @@ for l in range(n_trunk):
     tu = t_by_name.get(f"blk.{l}.ffn_up_exps.weight")
     td = t_by_name.get(f"blk.{l}.ffn_down_exps.weight")
     if tg and tu and td:
-        ok_gu = (tg.type_id, td.type_id) in DM_PAIRS and (tu.type_id, td.type_id) in DM_PAIRS
+        if tg.type_id == tu.type_id:
+            ok_gu = (tg.type_id, td.type_id) in DM_PAIRS
+        else:
+            ok_gu = (tg.type_id, tu.type_id, td.type_id) in DM_MIX
         expert_layers.append({
             "layer": l,
             "gate": f"{tg.type_name}({tg.type_id})",

@@ -1,0 +1,344 @@
+From 1852cdc94ce143428bcf6a74345f0a91701a14d9 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 12 Dec 2026 12:33:51 +0800
+Subject: [PATCH 66/66] fix(serve,platform,cli): fix restore flag, thread_slot
+ leak, vision/env parsing, and CLI version guards
+
+---
+ CMakeLists.txt                        |  4 ++--
+ include/basalt/platform/env.hpp       |  9 +++++----
+ serve/config.py                       |  2 ++
+ serve/engine/process.py               | 11 +++++++++++
+ serve/engine/vision.py                | 11 ++++++-----
+ serve/service.py                      |  3 +++
+ serve/tests/test_call_in_thinking.py  | 28 +++++++++++++++++++++++++++
+ serve/tests/test_config.py            |  2 ++
+ serve/tests/test_env.py               | 13 +++++++++++++
+ src/platform/env.cpp                  | 17 ++++++++++------
+ src/program/cli/serve.cpp             |  6 +++++-
+ src/program/serve/request_restore.cpp |  1 +
+ tests/platform/env_test.cpp           | 14 ++++++++++++++
+ tools/quality_suite/score.py          |  2 ++
+ tools/vision/CMakeLists.txt           |  4 ++--
+ 15 files changed, 107 insertions(+), 20 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a0a39557f30f..e8797d791c51 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -11,8 +11,8 @@ set(BASALT_VERSION "${PROJECT_VERSION}" CACHE STRING
+ if(BASALT_VERSION STREQUAL "")
+   set(BASALT_VERSION "${PROJECT_VERSION}")
+ endif()
+-if(BASALT_VERSION MATCHES "[ \t\r\n\"]")
+-  message(FATAL_ERROR "BASALT_VERSION ('${BASALT_VERSION}') must not contain whitespace or quotes")
++if(BASALT_VERSION MATCHES "[ \t\r\n\"\\\\;]")
++  message(FATAL_ERROR "BASALT_VERSION ('${BASALT_VERSION}') must not contain whitespace, quotes, backslashes, or semicolons")
+ endif()
+ include(cmake/target_arch.cmake)
+ add_compile_definitions(BASALT_VERSION="${BASALT_VERSION}")
+diff --git a/include/basalt/platform/env.hpp b/include/basalt/platform/env.hpp
+index 50ee19b3e6bd..93ed271f4dfa 100644
+--- a/include/basalt/platform/env.hpp
++++ b/include/basalt/platform/env.hpp
+@@ -28,6 +28,7 @@
+ #include <string_view>
+ #include <type_traits>
+ #include <utility>
++#include <vector>
+ 
+ namespace basalt::platform {
+ 
+@@ -76,12 +77,12 @@ int env_enum_index(std::string_view name, int def_idx, const std::pair<std::stri
+ 
+ template <typename Enum>
+ Enum env_enum(std::string_view name, Enum def, std::initializer_list<EnvEnumEntry<Enum>> entries) {
+-    std::pair<std::string_view, int> buf[16];
+-    size_t n = 0;
++    std::vector<std::pair<std::string_view, int>> buf;
++    buf.reserve(entries.size());
+     for (const auto& e : entries) {
+-        if (n < 16) buf[n++] = {e.token, static_cast<int>(e.value)};
++        buf.emplace_back(e.token, static_cast<int>(e.value));
+     }
+-    const int r = detail::env_enum_index(name, static_cast<int>(def), buf, n);
++    const int r = detail::env_enum_index(name, static_cast<int>(def), buf.data(), buf.size());
+     return static_cast<Enum>(r);
+ }
+ 
+diff --git a/serve/config.py b/serve/config.py
+index 2f124f49a48f..5c26f78d8db0 100644
+--- a/serve/config.py
++++ b/serve/config.py
+@@ -324,6 +324,8 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) ->
+     for word in words:
+         if word in ("--gpu", "--gpu-mode", "--gpu-share"):
+             raise ValueError(f"{where}: {word[2:]} is a server setting ({word}, or \"{word[2:]}\" in a model entry)")
++        if word in ("--version", "--help"):
++            raise ValueError(f"{where}: {word} cannot be forwarded to the engine child")
+         if known is not None and word.startswith("--") and word not in known:
+             raise ValueError(f"{where}: {word} is not an engine flag")
+ 
+diff --git a/serve/engine/process.py b/serve/engine/process.py
+index ec29178e6075..a35dba76c091 100644
+--- a/serve/engine/process.py
++++ b/serve/engine/process.py
+@@ -1831,6 +1831,17 @@ class ProcessEngine:
+             s = (self.__dict__.get("thread_slot") or {}).get(tid)
+         return s if isinstance(s, int) and 0 <= s < self.batch else None
+ 
++    def clear_thread_slot(self, tid: int | None) -> None:
++        """Drop `tid` from `thread_slot` after a request finishes so finished threads cannot leak or poison recycled tids."""
++        if tid is None:
++            return
++        lock = self.__dict__.get("slot_cv")
++        if lock is not None:
++            with lock:
++                (self.__dict__.get("thread_slot") or {}).pop(tid, None)
++        else:
++            (self.__dict__.get("thread_slot") or {}).pop(tid, None)
++
+     def slot_view(self) -> list[dict]:
+         """Per batch slot: the thread whose request runs in it (None when idle) and the tokens it holds for the
+         next turn."""
+diff --git a/serve/engine/vision.py b/serve/engine/vision.py
+index 4be6f2483296..e62d3c0bbf22 100644
+--- a/serve/engine/vision.py
++++ b/serve/engine/vision.py
+@@ -648,11 +648,12 @@ def child_env(cfg: dict) -> dict:
+     if gpu_list(cfg):                              # number cards as nvidia-smi does
+         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
+         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+-    user_set_vis_cpu = bool((env.get("BASALT_VISION_CPU") or "").strip())
+-    if (cfg.get("vision") or {}).get("in_engine") and (cfg["vision"].get("mode") == "cpu" or env_bool("BASALT_VISION_CPU", False, env)):
+-        if not user_set_vis_cpu:
+-            env["_BASALT_INTERNAL_VISION_CPU"] = "1"
+-        env["BASALT_VISION_CPU"] = "1"
++    if (cfg.get("vision") or {}).get("in_engine"):
++        user_enabled = env_bool("BASALT_VISION_CPU", False, env)
++        if cfg["vision"].get("mode") == "cpu" or user_enabled:
++            if not user_enabled:
++                env["_BASALT_INTERNAL_VISION_CPU"] = "1"
++            env["BASALT_VISION_CPU"] = "1"
+     return env
+ 
+ 
+diff --git a/serve/service.py b/serve/service.py
+index ed66cec5225a..a3361f76f5cb 100644
+--- a/serve/service.py
++++ b/serve/service.py
+@@ -2151,6 +2151,9 @@ class Service:
+                                 self.status.update(busy=False)
+                                 self.status.pop("tail", None)
+                                 self.status.pop("tool", None)
++                    clear_slot = getattr(self.engine, "clear_thread_slot", None)
++                    if callable(clear_slot):
++                        clear_slot(st.get("thread"))
+         finally:
+             if emb:
+                 Path(emb).unlink(missing_ok=True)
+diff --git a/serve/tests/test_call_in_thinking.py b/serve/tests/test_call_in_thinking.py
+index 89bac969ab7c..facab756f83a 100644
+--- a/serve/tests/test_call_in_thinking.py
++++ b/serve/tests/test_call_in_thinking.py
+@@ -318,6 +318,34 @@ class ReplyThatEndsInItsCall(unittest.TestCase):
+             svc.live_reqs.pop(id(st_b))
+         self.assertEqual((sa, sb), (1, 0))
+ 
++    def test_clear_thread_slot_cleans_up_after_request_completion(self):
++        import threading
++        from serve.engine.process import ProcessEngine
++
++        eng = ProcessEngine.__new__(ProcessEngine)
++        eng.batch = 2
++        eng.slot_cv = threading.Condition()
++        eng.slot_thread = [None, None]
++        eng.slot_owner = {}
++        eng.thread_slot = {}
++        tid = threading.get_ident()
++        with eng.slot_cv:
++            eng.claim_slot(1, "sess")
++        self.assertEqual(eng.slot_of_thread(tid), 1)
++        eng.clear_thread_slot(tid)
++        self.assertIsNone(eng.slot_of_thread(tid))
++        self.assertNotIn(tid, eng.thread_slot)
++
++        tok = ByteTokenizer()
++        mock_eng = MockEngine(tok, "ok")
++        mock_eng.batch = 2
++        cleared = []
++        mock_eng.slot_of_thread = lambda t: 0
++        mock_eng.clear_thread_slot = lambda t: cleared.append(t)
++        svc = Service(mock_eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
++        list(svc.run(tok.encode("hi"), False, None, 4, {}, threading.Event()))
++        self.assertEqual(cleared, [threading.get_ident()])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/serve/tests/test_config.py b/serve/tests/test_config.py
+index 1ad2b9ab64ff..f9f16f11bda4 100644
+--- a/serve/tests/test_config.py
++++ b/serve/tests/test_config.py
+@@ -612,6 +612,8 @@ class EveryOption(unittest.TestCase):
+         self.assertEqual(known, set(flags))
+         for flag, takes_value in flags.items():
+             if flag in ("--help", "--version"):            # the server/CLI answers help and version directly
++                with self.assertRaisesRegex(ValueError, "cannot be forwarded to the engine child"):
++                    check_engine_flags([flag], known, "cli")
+                 continue
+             if flag[2:] in server:                         # the server's own: --model, --vision, ...
+                 with self.assertRaises(ValueError, msg=flag):
+diff --git a/serve/tests/test_env.py b/serve/tests/test_env.py
+index 57d1faaf0997..faeae877d09f 100644
+--- a/serve/tests/test_env.py
++++ b/serve/tests/test_env.py
+@@ -72,6 +72,19 @@ class EnvParserTests(unittest.TestCase):
+             self.assertEqual(e_usr.get("BASALT_VISION_CPU"), "1")
+             self.assertNotIn("_BASALT_INTERNAL_VISION_CPU", e_usr)
+ 
++        with mock.patch.dict("os.environ", {"BASALT_VISION_CPU": "0"}, clear=True):
++            e_override = child_env(cfg)
++            self.assertEqual(e_override.get("BASALT_VISION_CPU"), "1")
++            self.assertEqual(e_override.get("_BASALT_INTERNAL_VISION_CPU"), "1")
++
++        reset_env_warnings_for_testing()
++        buf = io.StringIO()
++        with mock.patch("sys.stderr", buf), mock.patch.dict("os.environ", {"BASALT_VISION_CPU": "bogus"}, clear=True):
++            e_bad = child_env(cfg)
++            self.assertEqual(e_bad.get("BASALT_VISION_CPU"), "1")
++            self.assertEqual(e_bad.get("_BASALT_INTERNAL_VISION_CPU"), "1")
++        self.assertEqual(buf.getvalue().count("basalt env: warning:"), 1)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/src/platform/env.cpp b/src/platform/env.cpp
+index f85a7648c813..e2856285e62b 100644
+--- a/src/platform/env.cpp
++++ b/src/platform/env.cpp
+@@ -406,13 +406,18 @@ float env_dual_mtp_th() {
+     bool b = true;
+     if (match_bool_token(lo, b) && !b) return 0.0f;
+     double v = 0.0;
+-    if (parse_f64_strict(*raw, v) && v > 0.0 && v <= 0.99) return static_cast<float>(v);
+-    if (parse_f64_strict(*raw, v) && v > 0.99 && v <= 1.0) {
+-        if (warn_once_guard(kName)) {
+-            basalt::log::warn("basalt env",
+-                              "BASALT_DUAL_MTP_TH='%s' exceeds 0.99; clamping to 0.99", raw->c_str());
++    if (parse_f64_strict(*raw, v)) {
++        if (v == 0.0) return 0.0f;
++        if (v > 0.0 && v <= 0.99) {
++            const float fv = static_cast<float>(v);
++            if (fv > 0.0f) return fv;
++        } else if (v > 0.99 && v <= 1.0) {
++            if (warn_once_guard(kName)) {
++                basalt::log::warn("basalt env",
++                                  "BASALT_DUAL_MTP_TH='%s' exceeds 0.99; clamping to 0.99", raw->c_str());
++            }
++            return 0.99f;
+         }
+-        return 0.99f;
+     }
+     if (warn_once_guard(kName)) {
+         basalt::log::warn("basalt env",
+diff --git a/src/program/cli/serve.cpp b/src/program/cli/serve.cpp
+index 0bcedfbbfa8a..5befef56ee4b 100644
+--- a/src/program/cli/serve.cpp
++++ b/src/program/cli/serve.cpp
+@@ -32,13 +32,17 @@ int serve_subcommand(int argc, char** argv) {
+         }
+         return real;
+     };
++    for (int i = 2; i < argc; ++i) {
++        const std::string a = argv[i];
++        if (a == "--version") { std::printf("basalt %s\n", BASALT_VERSION); return 0; }
++        if (a == "--python" || a == "--model" || a == "--config") ++i;
++    }
+     for (int i = 2; i < argc; ++i) {
+         const std::string a = argv[i];
+         auto value = [&]() -> std::string {
+             if (i + 1 >= argc) { basalt::log::error("basalt serve", "%s needs a value", a.c_str()); std::exit(2); }
+             return argv[++i];
+         };
+-        if (a == "--version") { std::printf("basalt %s\n", BASALT_VERSION); return 0; }
+         if (a == "--python") python = value();
+         else if (a == "--model") { extra.insert(extra.end(), {a, absolute(value())}); have_model = true; }
+         else if (a == "--config") extra.insert(extra.end(), {a, absolute(value())});
+diff --git a/src/program/serve/request_restore.cpp b/src/program/serve/request_restore.cpp
+index c53b0de95105..562679bc6ce7 100644
+--- a/src/program/serve/request_restore.cpp
++++ b/src/program/serve/request_restore.cpp
+@@ -343,6 +343,7 @@ Flow Request::restore() {
+             in_live = true;
+         }
+         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
++            from_disk = false;
+             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+             if (again.tokens > std::max(resume, slot_tokens)) {
+                 incoming_lent = runtime_.conversations->shares_start_only(again);
+diff --git a/tests/platform/env_test.cpp b/tests/platform/env_test.cpp
+index 01758e374cce..61f48b123c4d 100644
+--- a/tests/platform/env_test.cpp
++++ b/tests/platform/env_test.cpp
+@@ -95,6 +95,14 @@ int main() {
+     const auto hm = env_enum<HeadMode>(kVar, HeadMode::Listed,
+                                        {{"listed", HeadMode::Listed}, {"whole", HeadMode::Whole}});
+     check(hm == HeadMode::Whole, "env_enum matches case-insensitively");
++    set_env(kVar, "item20");
++    const auto big_e = env_enum<int>(
++        kVar, 0,
++        {{"item01", 1}, {"item02", 2}, {"item03", 3}, {"item04", 4}, {"item05", 5}, {"item06", 6},
++         {"item07", 7}, {"item08", 8}, {"item09", 9}, {"item10", 10}, {"item11", 11}, {"item12", 12},
++         {"item13", 13}, {"item14", 14}, {"item15", 15}, {"item16", 16}, {"item17", 17}, {"item18", 18},
++         {"item19", 19}, {"item20", 20}});
++    check(big_e == 20, "env_enum does not truncate tables beyond 16 entries");
+ 
+     // 7. Specialized polymorphic parsers (BASALT_SUB8_GY, BASALT_DTC_TILE, BASALT_DUAL_MTP_TH).
+     set_env("BASALT_SUB8_GY", "auto");
+@@ -123,8 +131,14 @@ int main() {
+     check(env_dual_mtp_th() == -1.0f, "BASALT_DUAL_MTP_TH=auto -> -1.0f");
+     set_env("BASALT_DUAL_MTP_TH", "off");
+     check(env_dual_mtp_th() == 0.0f, "BASALT_DUAL_MTP_TH=off -> 0.0f");
++    set_env("BASALT_DUAL_MTP_TH", "0.0");
++    check(env_dual_mtp_th() == 0.0f, "BASALT_DUAL_MTP_TH=0.0 -> 0.0f");
++    set_env("BASALT_DUAL_MTP_TH", "1e-50");
++    check(env_dual_mtp_th() == -1.0f, "BASALT_DUAL_MTP_TH=1e-50 (underflows float) -> auto (-1.0f)");
+     set_env("BASALT_DUAL_MTP_TH", "0.55");
+     check(std::fabs(env_dual_mtp_th() - 0.55f) < 1e-6f, "BASALT_DUAL_MTP_TH=0.55 -> 0.55f");
++    set_env("BASALT_DUAL_MTP_TH", "1.0");
++    check(std::fabs(env_dual_mtp_th() - 0.99f) < 1e-6f, "BASALT_DUAL_MTP_TH=1.0 clamps to 0.99f");
+     unset_env("BASALT_DUAL_MTP_TH");
+ 
+     unset_env("BASALT_QSA_PREFILL_FP32");
+diff --git a/tools/quality_suite/score.py b/tools/quality_suite/score.py
+index 04017b9175ad..69960c89d6ff 100644
+--- a/tools/quality_suite/score.py
++++ b/tools/quality_suite/score.py
+@@ -163,6 +163,8 @@ if __name__ == "__main__":
+     ap.add_argument("--role", default="assistant", choices=["assistant", "other", "all"]); ap.add_argument("--boot", type=int, default=2000)
+     ap.add_argument("--smoke", action="store_true", help="only the fixed smoke slice of conversations (common.smoke_convs); test files must cover exactly those"); ap.add_argument("--json"); ap.add_argument("--basalt", nargs="+", help="Basalt --ppl-out files, one per conversation, instead of test.bin"); ap.add_argument("--basalt-vocab", type=int, default=0, help="n_vocab for binary (score_top=0) files"); a = ap.parse_args()
+     from common import smoke_convs
++    if a.smoke:
++        _require_safetensors()
+     sel = smoke_convs(load_file(a.ref)["conv_off"]) if a.smoke else None
+     d = load_basalt(a.ref, a.basalt, a.basalt_vocab, sel) if a.basalt else load(a.ref, a.test, sel); pr = per_row(d)
+     mask = {"assistant": d["role"] == 1, "other": d["role"] == 2, "all": d["role"] > 0}[a.role]
+diff --git a/tools/vision/CMakeLists.txt b/tools/vision/CMakeLists.txt
+index e4d863957da4..f32f7b1aab26 100644
+--- a/tools/vision/CMakeLists.txt
++++ b/tools/vision/CMakeLists.txt
+@@ -13,8 +13,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+   if(BASALT_VERSION STREQUAL "")
+     set(BASALT_VERSION "${PROJECT_VERSION}")
+   endif()
+-  if(BASALT_VERSION MATCHES "[ \t\r\n\"]")
+-    message(FATAL_ERROR "BASALT_VERSION ('${BASALT_VERSION}') must not contain whitespace or quotes")
++  if(BASALT_VERSION MATCHES "[ \t\r\n\"\\\\;]")
++    message(FATAL_ERROR "BASALT_VERSION ('${BASALT_VERSION}') must not contain whitespace, quotes, backslashes, or semicolons")
+   endif()
+   add_compile_definitions(BASALT_VERSION="${BASALT_VERSION}")
+   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/target_arch.cmake)
+-- 
+2.56.1
+

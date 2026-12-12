@@ -288,7 +288,11 @@ if [[ "$ACTION" == "use" ]]; then
       cp -fp "$TARGET_DIR/$exe" "$BIN_DIR/$exe"
     fi
   done
-  [[ -f "$TARGET_DIR/BUILD_INFO.txt" ]] && cp -fp "$TARGET_DIR/BUILD_INFO.txt" "$BIN_DIR/BUILD_INFO.txt"
+  if [[ -f "$TARGET_DIR/BUILD_INFO.txt" ]]; then
+    cp -fp "$TARGET_DIR/BUILD_INFO.txt" "$BIN_DIR/BUILD_INFO.txt"
+  else
+    rm -f "$BIN_DIR/BUILD_INFO.txt"
+  fi
   echo "[build-basalt] Activated build-$VER -> $BIN_DIR"
   exit 0
 fi
@@ -405,10 +409,6 @@ if [[ -d "$BIN_DIR" ]]; then
 fi
 
 echo "[build-basalt] Configuring build-$VER (Basalt-Ada=$ENGINE_BR@$ENGINE_SHA, scripts=$SCRIPTS_BR@$SCRIPTS_SHA, testing=$TESTING_FLAG, cuda=$CUDA_ROOT, arch=$CUDA_ARCH, cxx=$CXX_COMPILER)"
-CMAKE_EXTRA_VER=()
-if [[ -n "$BASALT_BUILD_VERSION" ]]; then
-  CMAKE_EXTRA_VER+=("-DBASALT_VERSION=${BASALT_BUILD_VERSION}")
-fi
 cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
@@ -419,7 +419,7 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_CUDA_HOST_COMPILER="$CXX_COMPILER" \
   -DWERROR=OFF \
   -DBUILD_TESTING="$TESTING_FLAG" \
-  "${CMAKE_EXTRA_VER[@]}" \
+  "-DBASALT_VERSION=${BASALT_BUILD_VERSION}" \
   "-DBASALT_MODELS=${MODELS}"
 
 # Build shipped binaries + the complete Qwen4-35B-A3B / Flash-Next unit, CPU SIMD, PLE/Direct-IO,

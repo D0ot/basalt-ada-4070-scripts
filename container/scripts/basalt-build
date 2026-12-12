@@ -93,6 +93,13 @@ if [[ "$CLEAN" -eq 1 ]]; then
   rm -rf "$BUILD_DIR"
 fi
 
+if [[ "$CLEAN" -eq 0 && -f "$BUILD_DIR/CMakeCache.txt" ]]; then
+  _cached_ver="$(sed -n 's/^BASALT_VERSION:STRING=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1 || true)"
+  if [[ -n "$BASALT_BUILD_VERSION" && "$_cached_ver" != "$BASALT_BUILD_VERSION" ]]; then
+    RECONFIGURE=1
+  fi
+fi
+
 if [[ ! -f "$BUILD_DIR/build.ninja" || "$RECONFIGURE" -eq 1 ]]; then
   CMAKE_ARGS=(
     -S "$SRC_DIR"
@@ -103,11 +110,9 @@ if [[ ! -f "$BUILD_DIR/build.ninja" || "$RECONFIGURE" -eq 1 ]]; then
     "-DPython3_EXECUTABLE=$PY"
     -DWERROR=OFF
     "-DBUILD_TESTING=$BUILD_TESTING"
+    "-DBASALT_VERSION=$BASALT_BUILD_VERSION"
     "-DBASALT_MODELS=$BASALT_MODELS"
   )
-  if [[ -n "$BASALT_BUILD_VERSION" ]]; then
-    CMAKE_ARGS+=("-DBASALT_VERSION=$BASALT_BUILD_VERSION")
-  fi
   if [[ "$USE_CCACHE" -eq 1 ]] && command -v ccache >/dev/null 2>&1; then
     mkdir -p "${CCACHE_DIR:-$CONTAINER_DIR/ccache}"
     CMAKE_ARGS+=(

@@ -1449,25 +1449,6 @@ def main() -> int:
     ap.add_argument("--out-json", default="", help="Output JSON report path (default: matching .json in docs/reports/)")
     args = ap.parse_args()
 
-    def _git_sha12(repo: Path) -> str:
-        r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True)
-        return r.stdout.strip()[:12] if r.returncode == 0 and r.stdout.strip() else "unknown"
-
-    _bdir_repo = ROOT_DIR / "Basalt-Ada"
-    if not (_bdir_repo / ".git").exists() and (ROOT_DIR.parent / "Basalt-Ada" / ".git").exists():
-        _bdir_repo = ROOT_DIR.parent / "Basalt-Ada"
-    _s_sha12 = _git_sha12(ROOT_DIR)
-    _e_sha12 = _git_sha12(_bdir_repo)
-    _binfo = _bdir_repo / f"build-{args.build.removeprefix('build-')}" / "BUILD_INFO.txt"
-    if _binfo.is_file():
-        _m = re.search(r"^engine_commit=([0-9a-fA-F]{12})", _binfo.read_text(encoding="utf-8", errors="replace"), flags=re.M)
-        if _m:
-            _e_sha12 = _m.group(1)[:12]
-    if not args.out_md:
-        args.out_md = str(ROOT_DIR / "docs" / "reports" / f"basalt_ada_relaxed_drafting_eval_{args.build}_{args.mode}_{_s_sha12}_{_e_sha12}.md")
-    if not args.out_json:
-        args.out_json = str(Path(args.out_md).with_suffix(".json"))
-
     gxx = args.compiler or shutil.which("g++-15") or shutil.which("g++")
     if not gxx:
         print("ERROR: No C++20 compiler (g++-15 or g++) found in PATH.", file=sys.stderr)
@@ -1475,6 +1456,42 @@ def main() -> int:
 
     if args.self_test:
         return run_self_test(gxx)
+
+    def _git_sha12(repo: Path) -> str:
+        try:
+            r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True)
+            return r.stdout.strip()[:12] if r.returncode == 0 and r.stdout.strip() else "unknown"
+        except OSError:
+            return "unknown"
+
+    def _resolve_build_dir(repo: Path, sel: str) -> Path:
+        if os.path.isabs(sel):
+            return Path(sel)
+        if sel == "bin":
+            return repo / "bin"
+        if sel.startswith("build-"):
+            return repo / sel
+        if sel.isdigit():
+            return repo / f"build-v{sel}"
+        if sel.startswith("v"):
+            return repo / f"build-{sel}"
+        return repo / sel
+
+    _bdir_repo = ROOT_DIR / "Basalt-Ada"
+    if not (_bdir_repo / ".git").exists() and (ROOT_DIR.parent / "Basalt-Ada" / ".git").exists():
+        _bdir_repo = ROOT_DIR.parent / "Basalt-Ada"
+    _s_sha12 = _git_sha12(ROOT_DIR)
+    _e_sha12 = _git_sha12(_bdir_repo)
+    _binfo = _resolve_build_dir(_bdir_repo, args.build) / "BUILD_INFO.txt"
+    if _binfo.is_file():
+        _m = re.search(r"^engine_commit=([0-9a-fA-F]{12})", _binfo.read_text(encoding="utf-8", errors="replace"), flags=re.M)
+        if _m:
+            _e_sha12 = _m.group(1)[:12]
+    _build_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", args.build).strip("_") or "build"
+    if not args.out_md:
+        args.out_md = str(ROOT_DIR / "docs" / "reports" / f"basalt_ada_relaxed_drafting_eval_{_build_tag}_{args.mode}_{_s_sha12}_{_e_sha12}.md")
+    if not args.out_json:
+        args.out_json = str(Path(args.out_md).with_suffix(".json"))
 
     rds = [float(x) for x in (["0.0", "0.35", "0.20"] if args.quick and args.rds == "0.0,0.40,0.35,0.30,0.20" else args.rds.split(","))]
     seeds = [int(x) for x in (["42", "43"] if args.quick and args.seeds == "42,43,44,45,46" else args.seeds.split(","))]

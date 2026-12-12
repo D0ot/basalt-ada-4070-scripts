@@ -173,7 +173,7 @@ else
 fi
 
 # Never clobber the tracked full-suite report when running a partial/single-stage invocation without explicit --out.
-if [[ "$USER_OUT_MD" -eq 0 && ( "$STAGE0_ONLY" -eq 1 || "$SKIP_STAGE0" -eq 1 || "$SKIP_PARITY" -eq 1 || "$SKIP_BENCH" -eq 1 || "$SKIP_SOLO" -eq 1 || "$SKIP_HTTP" -eq 1 ) ]]; then
+if [[ "$USER_OUT_MD" -eq 0 && ( "$STAGE0_ONLY" -eq 1 || "$SKIP_STAGE0" -eq 1 || "$SKIP_PARITY" -eq 1 || "$SKIP_BENCH" -eq 1 || "$SKIP_SOLO" -eq 1 || "$SKIP_HTTP" -eq 1 || "$QUICK" -eq 1 || "$WITH_Q5" -eq 0 ) ]]; then
   OUT_MD="$WORK_DIR/report.md"
 fi
 
@@ -277,8 +277,10 @@ gates_tsv = src / "gates.tsv"
 if gates_tsv.exists():
     rows = [r.split("\t") for r in gates_tsv.read_text(encoding="utf-8").splitlines() if r.strip()]
     passed = sum(1 for r in rows if len(r) >= 2 and r[1] == "PASS")
+    skipped = sum(1 for r in rows if len(r) >= 2 and r[1].startswith("SKIP"))
+    hdr_stat = f"`{passed}/{len(rows)}` PASS, `{skipped}` SKIP(77)" if skipped else f"`{passed}/{len(rows)}` PASS"
     lines.extend([
-        f"## 1. Stage 0 & Stage 1 Correctness / Stack-Frame / Parity Gates (`{passed}/{len(rows)}` PASS)",
+        f"## 1. Stage 0 & Stage 1 Correctness / Stack-Frame / Parity Gates ({hdr_stat})",
         "",
         "| Gate | Status | Duration (s) | Notes |",
         "| :--- | :---: | :---: | :--- |",
@@ -461,8 +463,11 @@ cleanup() {
     kill -TERM -- "-$ACTIVE_SRV_PID" 2>/dev/null || kill -TERM "$ACTIVE_SRV_PID" 2>/dev/null || true
     wait "$ACTIVE_SRV_PID" 2>/dev/null || true
   fi
+  ACTIVE_SRV_PID=""
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 kill_active_server() {
   if [[ -n "$ACTIVE_SRV_PID" ]] && kill -0 "$ACTIVE_SRV_PID" 2>/dev/null; then
@@ -477,29 +482,47 @@ kill_active_server() {
 
 if [[ "$STAGE0_ONLY" -eq 0 ]]; then
   _built_sha=""
+  _built_testing=""
   if [[ -f "$BUILD_DIR/BUILD_INFO.txt" ]]; then
     _built_sha="$(sed -n 's/^engine_commit=//p' "$BUILD_DIR/BUILD_INFO.txt" | head -n 1)"
+    _built_testing="$(sed -n 's/^build_testing=//p' "$BUILD_DIR/BUILD_INFO.txt" | head -n 1)"
   fi
+  if [[ -z "$_built_testing" && -f "$BUILD_DIR/CMakeCache.txt" ]]; then
+    _built_testing="$(sed -n 's/^BUILD_TESTING:BOOL=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+  fi
+  _build_ver_arg="$DETECTED_VER"
+  if [[ -n "$USER_BUILD_DIR" ]]; then
+    _bn="$(basename "$USER_BUILD_DIR")"
+    [[ "$_bn" == build-* ]] && _build_ver_arg="${_bn#build-}"
+  fi
+  _build_extra=()
+  [[ "$ENGINE_BR" == "detached" || "$SCRIPTS_BR" == "detached" ]] && _build_extra+=(--allow-mismatch)
+  _need_testing_rebuild=0
+  [[ "$SKIP_PARITY" -eq 0 && "$_built_testing" != "ON" ]] && _need_testing_rebuild=1
   if [[ ! -x "$BUILD_DIR/basalt" ]]; then
     if [[ "$BUILD_IF_MISSING" -eq 1 ]]; then
-      "$ROOT/build-basalt.sh" "$DETECTED_VER" --testing
-      BUILD_DIR="$BASALT_DIR/build-${DETECTED_VER}"
+      "$ROOT/build-basalt.sh" "$_build_ver_arg" --testing "${_build_extra[@]}"
+      [[ -z "$USER_BUILD_DIR" ]] && BUILD_DIR="$BASALT_DIR/build-${_build_ver_arg}"
     else
-      echo "ERROR: $BUILD_DIR/basalt not found. Run './build-basalt.sh $DETECTED_VER --testing' or pass --build (or --stage0-only)." >&2
+      echo "ERROR: $BUILD_DIR/basalt not found. Run './build-basalt.sh $_build_ver_arg --testing' or pass --build (or --stage0-only)." >&2
       exit 1
     fi
   elif [[ "$ENGINE_SHA" != "unknown" && ( -z "$_built_sha" || "$_built_sha" != "$ENGINE_SHA" ) ]]; then
     _sha_desc="${_built_sha:-<missing BUILD_INFO.txt>}"
     if [[ "$BUILD_IF_MISSING" -eq 1 ]]; then
-      echo "[Build] $BUILD_DIR is at $_sha_desc (HEAD=$ENGINE_SHA); syncing via build-basalt.sh $DETECTED_VER --testing..."
-      "$ROOT/build-basalt.sh" "$DETECTED_VER" --testing
-      BUILD_DIR="$BASALT_DIR/build-${DETECTED_VER}"
+      echo "[Build] $BUILD_DIR is at $_sha_desc (HEAD=$ENGINE_SHA); syncing via build-basalt.sh $_build_ver_arg --testing..."
+      "$ROOT/build-basalt.sh" "$_build_ver_arg" --testing "${_build_extra[@]}"
+      [[ -z "$USER_BUILD_DIR" ]] && BUILD_DIR="$BASALT_DIR/build-${_build_ver_arg}"
     elif [[ "$ALLOW_STALE_BUILD" -eq 1 ]]; then
       echo "WARNING: $BUILD_DIR provenance is $_sha_desc, while current HEAD is $ENGINE_SHA (--allow-stale-build set)." >&2
     else
       echo "ERROR: $BUILD_DIR provenance is $_sha_desc, while current HEAD is $ENGINE_SHA (fail-closed; pass --build to rebuild or --allow-stale-build to override)." >&2
       exit 1
     fi
+  elif [[ "$_need_testing_rebuild" -eq 1 && "$BUILD_IF_MISSING" -eq 1 ]]; then
+    echo "[Build] $BUILD_DIR lacks BUILD_TESTING=ON (detected=${_built_testing:-unknown}); rebuilding with --testing..."
+    "$ROOT/build-basalt.sh" "$_build_ver_arg" --testing "${_build_extra[@]}"
+    [[ -z "$USER_BUILD_DIR" ]] && BUILD_DIR="$BASALT_DIR/build-${_build_ver_arg}"
   fi
 fi
 
@@ -544,22 +567,29 @@ FREE_MIB_INIT="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounit
 UNAME_S="$(uname -srm 2>/dev/null || echo unknown)"
 ULIMIT_L="$(ulimit -l 2>/dev/null || echo unknown)"
 
-cat > "$WORK_DIR/meta.json" <<EOF
-{
-  "timestamp": "$(date -Is)",
-  "runner": "$RUNNER",
-  "seed": $SEED,
-  "engine_branch": "$ENGINE_BR",
-  "engine_sha": "$ENGINE_SHA",
-  "scripts_branch": "$SCRIPTS_BR",
-  "scripts_sha": "$SCRIPTS_SHA",
-  "build_dir": "$BUILD_DIR",
-  "gpu_csv": "$GPU_CSV",
-  "free_mib": "$FREE_MIB_INIT",
-  "uname": "$UNAME_S",
-  "ulimit_l": "$ULIMIT_L"
+"$PY" - "$WORK_DIR/meta.json" "$(date -Is)" "$RUNNER" "$SEED" "$ENGINE_BR" "$ENGINE_SHA" "$SCRIPTS_BR" "$SCRIPTS_SHA" "$BUILD_DIR" "$GPU_CSV" "$FREE_MIB_INIT" "$UNAME_S" "$ULIMIT_L" <<'PYMETA'
+import json, pathlib, sys
+dst, ts, runner, seed, ebr, esha, sbr, ssha, bdir, gpu, fmib, unm, ulim = sys.argv[1:14]
+try:
+    seed_val = int(seed)
+except ValueError:
+    seed_val = seed
+meta = {
+    "timestamp": ts,
+    "runner": runner,
+    "seed": seed_val,
+    "engine_branch": ebr,
+    "engine_sha": esha,
+    "scripts_branch": sbr,
+    "scripts_sha": ssha,
+    "build_dir": bdir,
+    "gpu_csv": gpu,
+    "free_mib": fmib,
+    "uname": unm,
+    "ulimit_l": ulim,
 }
-EOF
+pathlib.Path(dst).write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PYMETA
 
 run_gate() {
   local name="$1"
@@ -606,7 +636,7 @@ run_gate_skip77() {
   if [[ "$rc" -eq 0 ]]; then
     printf "%s\tPASS\t%s\tOK\t%s\n" "$name" "$dur" "${CURRENT_GATE_STAGE:-stage1}" >> "$GATES_TSV"
   elif [[ "$rc" -eq 77 ]]; then
-    printf "%s\tPASS\t%s\tSKIP_77 (arch/feature guarded)\t%s\n" "$name" "$dur" "${CURRENT_GATE_STAGE:-stage1}" >> "$GATES_TSV"
+    printf "%s\tSKIP(77)\t%s\tSKIP_77 (arch/feature guarded)\t%s\n" "$name" "$dur" "${CURRENT_GATE_STAGE:-stage1}" >> "$GATES_TSV"
   else
     printf "%s\tFAIL(rc=%d)\t%s\tSee %s\t%s\n" "$name" "$rc" "$dur" "$log_f" "${CURRENT_GATE_STAGE:-stage1}" >> "$GATES_TSV"
     echo "ERROR: Gate '$name' failed (rc=$rc). Tail of $log_f:" >&2
@@ -621,8 +651,8 @@ wait_vram_free() {
     return 0
   fi
   local free_mib
-  free_mib="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -n 1 | tr -d ' ')"
-  if [[ -n "$free_mib" && "$free_mib" -lt "$need_mib" ]]; then
+  free_mib="$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d '[:space:]')"
+  if [[ "$free_mib" =~ ^[0-9]+$ && "$free_mib" -lt "$need_mib" ]]; then
     echo "ERROR: GPU free VRAM is ${free_mib} MiB (< required ${need_mib} MiB). Refusing to run while GPU is busy." >&2
     exit 1
   fi
@@ -907,7 +937,7 @@ gate_host_cpp_unit_suite() {
   bash -n "$ROOT/run-qwen4.sh" "$ROOT/build-basalt.sh" "$ROOT/tests/test-iter20.sh" "$ROOT/tests/test-iter20-fix2.sh"
   local tdir
   tdir="$(mktemp -d "${TMPDIR:-/tmp}/basalt-v20-host-XXXXXX")"
-  trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$tdir"' RETURN
+  trap "rm -rf -- $(printf '%q' "$tdir")" EXIT
   mkdir -p "$tdir/cfg/sub/tok" "$tdir/cfg/sub/imgs" "$tdir/obj" "$tdir/fakehome/certs" "$tdir/mockbin"
   touch "$tdir/cfg/sub/m.basalt" "$tdir/cfg/sub/p.gguf" "$tdir/cfg/sub/e.prof" "$tdir/fakehome/certs/cv.gguf"
   cat > "$tdir/cfg/rel.json" <<'JSON'
@@ -1445,6 +1475,7 @@ run_dual_http_matrix() {
     "$ROOT/run-qwen4.sh" --build "$BUILD_DIR" "$mode" \
     --port "$TEST_PORT" --request-lines --idle-sleep "$sleep_sec" \
     --conversation-cache-dir "$cache_dir" --conversation-cache-disk-mib 8192 \
+    --expert-profile-save "$WORK_DIR/${mode}.prof" --totals-file none \
     > "$srv_log" 2>&1 &
   ACTIVE_SRV_PID=$!
   wait_http_ready "$TEST_PORT" "$srv_log"
@@ -1526,7 +1557,12 @@ def run_pair(prompt_a: str, prompt_b: str, temp_a: float, temp_b: float, max_tok
     agg_tps = (ca + cb) / wall if wall > 0 else 0.0
 
     time.sleep(0.15)
-    seg = srv_log.read_text(encoding="utf-8", errors="replace")[log_off:] if srv_log.exists() else ""
+    if srv_log.exists():
+        with srv_log.open("rb") as f_log:
+            f_log.seek(log_off)
+            seg = f_log.read().decode("utf-8", errors="replace")
+    else:
+        seg = ""
     dls = []
     for m in RE_DONE.finditer(seg):
         slot_id, _, acc, dl = m.groups()
@@ -1617,12 +1653,12 @@ m_lent_3d = re.search(
     r"FileExpertSource:\s*(\d+)\s+of the prompt path's\s+(\d+)\s+lendable slots keep their experts in RAM",
     full_log_3d,
 )
-# On 64 GiB hosts, 5-bit q5-dual (~15+ GiB non-GPU complement + 2 GiB checkpoints + 6 GiB reserve) may leave too few
-# RAM-backed lendable slots after elastic KV growth (`loan_lim < part_slots(kBesideChunkFloor)` in QfnRequest::lend),
-# causing the engine to intentionally fall back to safe exclusive full-ring read (`beside_ = false`) rather than
-# stalling active decode windows on SSD refills. Keep strict ov_active enforcement on gsq-dual, iq4-dual, and any
-# q5-dual run where all complement + lendable slots fit in RAM.
-ram_excl_3d = mode == "q5-dual" and (
+# On 64 GiB hosts (especially when user desktop/apps occupy part of RAM), larger dual packs (iq4-dual, q5-dual)
+# may leave too few RAM-backed lendable slots after elastic KV growth (`loan_lim < part_slots(kBesideChunkFloor)`
+# in QfnRequest::lend), causing the engine to intentionally fall back to safe exclusive full-ring read
+# (`beside_ = false`) rather than stalling active decode windows on SSD refills. Keep strict ov_active
+# enforcement on gsq-dual and on any iq4-dual/q5-dual run where all complement + lendable slots fit in RAM.
+ram_excl_3d = mode in ("iq4-dual", "q5-dual") and (
     bool(
         re.search(
             r"experts on SSD|the rest are read from the files|the whole complement does not fit in RAM|not enough RAM for them",
@@ -1634,7 +1670,8 @@ ram_excl_3d = mode == "q5-dual" and (
 if m_ov_3d:
     ov_extra = f", ov={m_ov_3d[-1].group(1)}w/{m_ov_3d[-1].group(2)}c"
 elif ram_excl_3d:
-    ov_extra = ", excl-read (RAM-guarded beside=false)"
+    lent_s = f", lent={m_lent_3d.group(1)}/{m_lent_3d.group(2)}" if m_lent_3d else ""
+    ov_extra = f", excl-read (RAM-guarded beside=false{lent_s})"
 else:
     ov_extra = ""
 assert m_ov_3d or ram_excl_3d, f"Expected overlapped prompt read (ov_active) during Step 3D on {mode}, but none logged"
@@ -1758,12 +1795,13 @@ run_dual_sleep_wake_probe() {
   [[ -f "$pack" ]] || return 0
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
   local srv_log="$WORK_DIR/http_srv_sleep_wake.log"
-  local ple_args=()
-  [[ -n "$ple_src" ]] && ple_args=(--ple-model "$ple_src" --ple-io direct --ple-row-cache 4194304)
+  local ple_args=(--ple-io direct --ple-row-cache 4194304)
+  [[ -n "$ple_src" ]] && ple_args=(--ple-model "$ple_src" "${ple_args[@]}")
   echo "[Stage 3F] Dedicated dual-slot DFlash2 SLEEP -> WAKE + post-wake concurrent decode probe..."
   setsid "$BUILD_DIR/basalt" serve "$pack" \
     --port "$TEST_PORT" --parallel 2 --kv-pool --kv int8 --max-context 262144 \
     --drafter auto --spec 8 "${ple_args[@]}" --mmap-experts --idle-sleep 3 --request-lines \
+    --expert-profile-save "$WORK_DIR/sleep_wake.prof" --totals-file none \
     > "$srv_log" 2>&1 &
   ACTIVE_SRV_PID=$!
   wait_http_ready "$TEST_PORT" "$srv_log"

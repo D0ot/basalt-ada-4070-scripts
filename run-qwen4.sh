@@ -141,14 +141,14 @@ resolve_bin_dir() {
   br="$(git -C "$BASALT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
   if [[ "$br" =~ ^iter/(v[0-9A-Za-z._-]+)$ ]] && [[ -x "$BASALT_DIR/build-${BASH_REMATCH[1]}/basalt" ]]; then
     echo "$BASALT_DIR/build-${BASH_REMATCH[1]}"
+  elif [[ -x "$BASALT_DIR/build-v20/basalt" ]]; then
+    echo "$BASALT_DIR/build-v20"
   elif [[ -x "$BASALT_DIR/build-v20-fix3/basalt" ]]; then
     echo "$BASALT_DIR/build-v20-fix3"
   elif [[ -x "$BASALT_DIR/build-v20-fix2/basalt" ]]; then
     echo "$BASALT_DIR/build-v20-fix2"
   elif [[ -x "$BASALT_DIR/build-v20-fix1/basalt" ]]; then
     echo "$BASALT_DIR/build-v20-fix1"
-  elif [[ -x "$BASALT_DIR/build-v20/basalt" ]]; then
-    echo "$BASALT_DIR/build-v20"
   elif [[ -x "$BASALT_DIR/build-v19/basalt" ]]; then
     echo "$BASALT_DIR/build-v19"
   elif [[ -x "$BASALT_DIR/build-v18/basalt" ]]; then
@@ -438,8 +438,8 @@ cleanup() {
     kill -TERM "$CHILD_PID" 2>/dev/null || true
     wait "$CHILD_PID" 2>/dev/null || true
   fi
-  if [[ -n "$TMP_CFG" && -f "$TMP_CFG" ]]; then
-    rm -f "$TMP_CFG"
+  if [[ -n "$TMP_CFG" ]]; then
+    rm -f "$TMP_CFG" "${TMP_CFG%.json}.totals.json"
   fi
   if [[ -n "$TEE_PID" ]]; then
     exec >&- 2>&-
@@ -457,7 +457,7 @@ cleanup() {
       i=$((i + 1))
     done
     if [[ "$st" != "Z" ]] && kill -0 "$TEE_PID" 2>/dev/null; then
-      kill -TERM "$TEE_PID" 2>/dev/null || true
+      kill -KILL "$TEE_PID" 2>/dev/null || true
     fi
     wait "$TEE_PID" 2>/dev/null || true
   fi
@@ -568,7 +568,9 @@ def norm_section(sec):
     for raw_k, val in list(sec.items()):
         if not isinstance(raw_k, str):
             continue
-        canon = raw_k.strip().lower().replace("_", "-")
+        canon = raw_k.strip().lower().replace("_", "-").removeprefix("--")
+        if canon == "totals-file" and isinstance(val, str) and val.strip().lower() in ("none", "off"):
+            continue
         if canon == "control-vector":
             if isinstance(val, str) and val:
                 sec[raw_k] = norm_one(val)
@@ -601,10 +603,21 @@ else:
     m = data
 
 def find_key(sec, target_canon):
+    if not isinstance(sec, dict):
+        return None
     for k in list(sec.keys()):
-        if isinstance(k, str) and k.strip().lower().replace("_", "-") == target_canon:
+        if isinstance(k, str) and k.strip().lower().replace("_", "-").removeprefix("--") == target_canon:
             return k
     return None
+
+# Keep default totals-file anchored to the original preset config path instead of creating /tmp/basalt-config-*.totals.json.
+srv_sec = data.get("server") if isinstance(data.get("server"), dict) else None
+if find_key(data, "totals-file") is None and find_key(srv_sec, "totals-file") is None:
+    src_totals = str(pathlib.Path(src).resolve().with_suffix(".totals.json"))
+    if srv_sec is not None:
+        srv_sec["totals-file"] = src_totals
+    elif isinstance(data, dict) and data.get("version") == 2:
+        data["server"] = {"totals-file": src_totals}
 
 if model:
     mk = find_key(m, "model") or "model"
@@ -621,8 +634,10 @@ if model:
             m.pop(ple_k, None)
 ple_k = find_key(m, "ple-model")
 if ple_model == "self":
-    if ple_k is not None:
-        m.pop(ple_k, None)
+    for sec in (m, data.get("engine"), data):
+        k_pop = find_key(sec, "ple-model")
+        if k_pop is not None:
+            sec.pop(k_pop, None)
 elif ple_model:
     m[ple_k or "ple-model"] = os.path.abspath(ple_model)
 with open(dst, "w", encoding="utf-8") as f:
@@ -639,7 +654,7 @@ fi
 
 if [[ -n "${LOG_FILE:-}" ]]; then
   mkdir -p "$(dirname "$LOG_FILE")"
-  exec > >(tee -i -a "$LOG_FILE") 2>&1
+  exec > >(trap '' TERM; exec tee -i -a "$LOG_FILE") 2>&1
   TEE_PID=$!
 fi
 
