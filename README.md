@@ -1,32 +1,39 @@
-# Basalt-Ada Local Workspace (`Qwen4-35B-A3B` · `iter/v20`)
+# Basalt-Ada Local Workspace (`Qwen4-35B-A3B` 全量化 · 解锁版 `sm_89` 2×TC)
 
-本目录为本地工作站（**NVIDIA GeForce RTX 4070 12 GB [`sm_89`, 46 SMs, `11,901 MHz` GDDR6X] + AMD Ryzen 9 9950X + 64 GB DDR5-6000**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（CUDA 13.2 / GCC 15.3，基于 `KurrynDev13/Basalt-Ada@620095845f86` + **Iteration 20 收敛的 62 枚正交纯文本主题补丁栈** `patch/0001..0062`）统一启动脚本、确定性验收套件与 **12 套正交场景化预设配置**（`256K / 512K / 1M / dual`）。全线默认锁定 `"vision": "off"`、**100% 严格无损 `relaxed-drafting = 0.0`**，以及统一外部共享 `Q8_0` Engram 表（`"ple-io": "direct"` + `"ple-row-cache": 4194304` 约 `544 MiB` 行缓存，单包省 `~14–20 GiB` 主机内存且零解码退化）：
+本工作区面向本地工作站（**NVIDIA GeForce RTX 4070 12 GB [`sm_89`, 46 SMs, 36 MiB L2, `gpu_unlock` 双倍 FP32-acc Tensor Core `~89.82 TFLOPS @ 200W`, `11,901 MHz` GDDR6X] + AMD Ryzen 9 9950X + 64 GB DDR5-6000**），提供 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（CUDA 13.2 / GCC 15.3）的隔离版本化构建、确定性验收套件与 **12 套正交无损场景预设**（`256K / 512K / 1M / dual`）。全线锁定 `"vision": "off"`、**100% 严格无损 `relaxed-drafting = 0.0`**，并统一挂载外部共享 `Q8_0` Engram 表（`"ple-io": "direct"` + `"ple-row-cache": 4194304` 约 `544 MiB` 行缓存，单包节省 `~14–20 GiB` 主机内存且零解码退化）：
 
-- **`GSQ-RCO-IQ3_XXS + 共享 Q8_0 Engram`**（API 别名 `qwen4-35b-a3b-gsq-rco-iq3_xxs`）：高驻留超长上下文、开放思考与双并发主力包（3.25-bpw RCO 异构专家）。
+- **`GSQ-RCO-IQ3_XXS + 共享 Q8_0 Engram`**（API 别名 `qwen4-35b-a3b-gsq-rco-iq3_xxs`）：高驻留超长上下文与双并发主力包（3.25-bpw RCO 异构专家）。
   - 单流 `512K`（`nvfp4 + fp32` 索引）：常驻 **`7,549` 个显存热专家槽**，`pp16384 = 7,161 tok/s`，严格无损 `tg struct = 529.2` / `conv = 277.4` / `prose = 225.8 tok/s`。
   - 单流 `1M`（`1,048,576` 双层流式 `nvfp4 + fp32` + `128K` 热窗）：全程锁定 **`5,818` 个显存热专家槽**，`64K -> 1,013K` 渐进 `36/36` 三针全中（冷预填充 `6,541 -> 2,916 tok/s`，`1,013K` 多轮解码 `246.1 tok/s`）。
-  - 双流并发 `gsq-dual`（`parallel=2`，`7,090` 槽）：搭载 **3-store 双槽 16 行无损 `DFlash2` + `iter/v20` 原生单拍 16 行 `sm_89` 验证核**，背靠背实测 `struct+struct` 达 **HTTP `652.4` / 引擎 `720.1 tok/s`**，`code+code` 达 **HTTP `413.2` / 引擎 `477.1 tok/s`**，并原生支持 `ov_active` 长提示词后台重叠预填充。
+  - 双流并发 `gsq-dual`（`parallel=2`，`7,090` 槽）：搭载 **3-store 双槽 16 行无损 `DFlash2` + 原生单拍 16 行 `sm_89` 验证核**，实测 `struct+struct` 达 **HTTP `652.4` / 引擎 `720.1 tok/s`**，`code+code` 达 **HTTP `413.2` / 引擎 `477.1 tok/s`**，支持 `ov_active` 长提示词后台重叠预填充。
 - **`UD-IQ4_XS + 共享 Q8_0 Engram`**（API 别名 `qwen4-35b-a3b-ud-iq4_xs`）：高吞吐 Coding Agent 默认主力包（4.25-bpw）。
   - 单流 `512K`（`nvfp4 + fp32` 索引）：常驻 **`5,057` 个显存热专家槽**，`pp16384 = 6,883 tok/s`，严格无损 `tg struct = 459.6–476.8` / `conv = 223.2–241.2` / `prose = 202.7 tok/s`；`1M` 流式常驻 **`3,969` 槽**（`1,013K` 三针全中，多轮解码 `221.5 tok/s`）。
   - 双流并发 `iq4-dual` / `hermes`（`parallel=2`，`4,770` 槽）：原生单拍 16 行 `DFlash2` 下 `struct+struct` 达 **HTTP `567.0` / 引擎 `631.8 tok/s`**，`code+code` 达 **HTTP `297.0` / 引擎 `372.4 tok/s`**。
 - **`UD-Q5_K_XL + 共享 Q8_0 Engram`**（API 别名 `qwen4-35b-a3b-ud-q5_k_xl`）：5-bit 高精度技术调研与深度学习主力包。支持 `256K`（`int8`）、`512K`（`nvfp4 + fp32`，14K PPL `-0.92%`）、`1M` 双层流式（`~2,852` 显存热槽，`0` SSD 溢出）与 `q5-dual` 双并发（`3,336` 槽，`struct+struct` `207.2 / 274.8 tok/s`，`code+code` `178.6 / 221.4 tok/s`，`conv+conv` `154.6 tok/s`）。
 
-相关文档索引：
-- 开发构建、双仓版本对齐规范与维护红线：[AGENT.md](./AGENT.md)
-- 从零读懂 Qwen4-35B-A3B 架构、Basalt-Ada 与 `0001..0062` CUDA 补丁栈学习手册：[docs/qwen4_basalt_from_zero_guide.md](./docs/qwen4_basalt_from_zero_guide.md)
-- 能力防退化与最初上游根基线（`620095845f86`）跨代 KLD/PPL 回溯验收指南：[docs/basalt_ada_capability_and_historical_guard.md](./docs/basalt_ada_capability_and_historical_guard.md)
-- 无根 Podman 双容器隔离开发与访客 GPU 共享指南：[container/README.md](./container/README.md)
-- **Iteration 20 (`iter/v20`) `sm_89` 原生单拍 16 行验证核与微架构深调**：[方案规划](./docs/basalt_ada_deployment_plan_iteration20.md) · [实施与缺陷闭环报告](./docs/basalt_ada_implementation_report_iteration20.md) · [最新 `69/69` 实测账本 (`f99cab019227_483a7d59daed`)](./docs/reports/basalt_ada_test_results_iteration20_f99cab019227_483a7d59daed.md) · [初版官测账本](./docs/basalt_ada_test_results_iteration20.md)
-- 近期核心迭代归档：
-  - **Iter 19**（双槽 16 行无损 `DFlash2` 并发解码）：[方案](./docs/basalt_ada_deployment_plan_iteration19.md) · [报告](./docs/basalt_ada_implementation_report_iteration19.md) · [结果](./docs/basalt_ada_test_results_iteration19.md)
-  - **Iter 18**（单趟 BF16 MMA 稀疏打分 + 2048×512 v2 融合 MoE 预填充）：[方案](./docs/basalt_ada_deployment_plan_iteration18.md) · [结果](./docs/basalt_ada_test_results_iteration18.md)
-  - **Iter 17**（原生 `1M` 双层流式 KV + 128K 热窗）：[方案](./docs/basalt_ada_deployment_plan_iteration17.md) · [结果](./docs/basalt_ada_test_results_iteration17.md)
-  - **Iter 16**（多槽未旋转 NVFP4 批窗口 + 异步 TTFT 归还）：[方案](./docs/basalt_ada_deployment_plan_iteration16.md) · [报告](./docs/basalt_ada_implementation_report_iteration16.md) · [结果](./docs/basalt_ada_test_results_iteration16.md)
-  - **Iter 15**（原生未旋转 NVFP4 KV + `cp.async` 预填充 + 能力守卫）：[方案](./docs/basalt_ada_deployment_plan_iteration15.md) · [报告](./docs/basalt_ada_implementation_report_iteration15.md) · [能力报告](./docs/basalt_ada_capability_guard_report_iteration15.md)
-  - **`v15` 前历史归档（`./docs/archive/`）**：
-    - **Iter 14**（独立共享 `Q8_0` Engram 表 + `4M` Direct 行缓存）：[方案](./docs/archive/basalt_ada_deployment_plan_iteration14.md) · [报告](./docs/archive/basalt_ada_implementation_report_iteration14.md)
-    - **Iter 13**（窄窗 `gu2/sub8` 预取 + Monolithic DFlash2 Graph）：[方案](./docs/archive/basalt_ada_deployment_plan_iteration13.md) · [报告](./docs/archive/basalt_ada_implementation_report_iteration13.md)
-    - **早期归档（`v1`–`v12`）**：[Iter 12](./docs/archive/basalt_ada_implementation_report_iteration12.md) · [MTP v2 实测](./docs/archive/basalt_ada_mtp_v2_eval_report.md) · [Iter 11](./docs/archive/basalt_ada_implementation_report_iteration11.md) · [Iter 10-GSQ](./docs/archive/basalt_ada_implementation_report_iteration10_gsq.md) · [Iter 10](./docs/archive/basalt_ada_implementation_report_iteration10.md) · [Iter 9](./docs/archive/basalt_ada_implementation_report_iteration9.md) · [Iter 8](./docs/archive/basalt_ada_implementation_report_iteration8.md) · [Iter 7](./docs/archive/basalt_ada_implementation_report_iteration7.md) · [Iter 1 初始归档](./docs/archive/basalt_ada_implementation_report.md) · [上游 PR 路线图](./docs/archive/upstream_pr_roadmap_v12.md)
+<!-- BEGIN AUTO-STATE -->
+| 实时同步维度（`sync-iter.py` 单一事实源） | 当前核验状态 |
+| :--- | :--- |
+| **内层引擎基线 / 上游根锚点** | `Basalt-Ada@205b752160c0`（相对 `KurrynDev13/Basalt-Ada@620095845f86` 线性正交栈，双仓 `1:1` 同名分支对齐） |
+| **正交纯文本补丁栈 (`patch/`)** | **64 枚**（`patch/0001..0064-*.patch`，`0` 个 `.tgz` 包，子系统索引见 [patch_catalog.md](docs/active/patch_catalog.md)） |
+| **隔离构建目标 (`build_targets_qwen4.txt`)** | **88 个目标**（5 个核心可执行程序 + 83 个 C++20/AVX-512 与 `sm_89` CUDA Parity 测试） |
+| **生产无损配置矩阵 (`configs/`)** | **12 套正交 v2 JSON**（`iq4 / gsq / q5` × `256k / 512k / 1m / dual`，锁死 `rd=0.0`, `vision="off"`, `ple-io="direct"`） |
+| **硬件与量化覆盖真值表** | `RTX 4070 12GB` (`sm_89`, 46 SMs, 36 MiB L2, `gpu_unlock` 2× FP32-acc MMA) · [量化快路径矩阵](docs/active/quant_support_matrix.md) · [八大不变量](docs/active/invariants_and_sm89.md) |
+<!-- END AUTO-STATE -->
+
+核心文档导航（完整冷热分层索引见 **[docs/INDEX.md](./docs/INDEX.md)**）：
+- **Agent 开发宪章与双仓协同红线**：[AGENTS.md](./AGENTS.md)（兼容软链 `AGENT.md` / `CLAUDE.md`）
+- **现行有效技术真值（`docs/active/`）**：
+  - [Qwen4 多量化 × 解锁版 RTX 4070 八大隐形假设与不变量](./docs/active/invariants_and_sm89.md)
+  - [Qwen4 多量化五层算子快路径白名单矩阵（C++ 宏自动提取）](./docs/active/quant_support_matrix.md)
+  - [正交补丁栈按子系统分组速查目录](./docs/active/patch_catalog.md)
+  - [当前主线综合实施摘要](./docs/active/current_iteration.md) · [权威门禁实测账本](./docs/active/current_results.md) · [最新 `69/69` 双哈希实测报告 (`docs/reports/`)](./docs/reports/basalt_ada_test_results_iteration20_f99cab019227_483a7d59daed.md)
+- **常青指南与容器隔离（`docs/guides/` & `container/`）**：
+  - [从零读懂 Qwen4-35B-A3B 与 CUDA 补丁栈精读指南](./docs/guides/qwen4_from_zero_guide.md)
+  - [跨代能力防退化与最初上游锚点 KLD/PPL 回溯手册](./docs/guides/capability_and_historical_guard.md)
+  - [GSQ-RCO + 共享 Q8_0 Engram 打包与校验报告](./docs/guides/gsq_model_prep_report.md) · [上游 PR 拆分路线图](./docs/guides/upstream_pr_roadmap.md)
+  - [无根 Podman 双容器隔离开发与访客 GPU 共享指南](./container/README.md)
+- **历史迭代归档（`docs/archive/iterations/v01..v20/`）**：详见 [docs/INDEX.md](./docs/INDEX.md)
 
 ## 1. 快速开始
 
@@ -82,18 +89,22 @@ curl -s http://127.0.0.1:8080/v1/status
 | **百万上下文精读 (Q5)** | `q5-1m` / `research-1m` | `qwen4-q5-1m.json` | `qwen4-35b-a3b-ud-q5_k_xl` | `parallel=1` · 1M 流式 `nvfp4+fp32` (`kv-resident=128K`) · `~2,852` 槽 |
 | **高精双并发 Agent (Q5)** | `q5-dual` / `q5-hermes` | `qwen4-q5-dual.json` | `qwen4-35b-a3b-ud-q5_k_xl` | `parallel=2` · 共享 256K `int8` 池 · 双槽 16 行单拍 `DFlash2` (`3,336` 槽) |
 
-## 3. 版本化构建、确定性门禁与能力回溯评测
+## 3. 版本化构建、同源同步门禁、量化快路径审计与能力评测
 
 ```bash
-# 1. 编译当前迭代到隔离目录（含全部 87 个引擎与 CUDA Parity 目标，可选 --basalt-version <VER> 注入版本号）
-#    注：若双仓已切至 main 分支，重编时附加 --allow-mismatch，或直接执行 ./build-basalt.sh --use v20
-./build-basalt.sh --testing
+# 1. 编译 iter/v20 到隔离目录 Basalt-Ada/build-v20/（共读 configs/build_targets_qwen4.txt 全部 88 个目标，可选 --basalt-version <VER>）
+#    构建末尾自动运行 basalt-device --selftest（含 sm_89 gpu_unlock 2x FP32-acc MMA 吞吐探针）
+./build-basalt.sh v20 --testing
+./Basalt-Ada/build-v20/basalt-device --require-2x-tc
 
-# 2. 运行 Iteration 20 四阶段确定性门禁（全量微算子/0B 栈审计 + 10 组双槽贪心逐位 + 单流 512K + 实盘 HTTP 双并发）
-./tests/test-iter20.sh --stage0-only   # 仅跑离线配置、58 补丁审计、静态架构门禁与 Python/C++20 主机单测（不占 GPU）
-./tests/test-iter20.sh                 # 完整四阶段硬件验收（自动合成 docs/reports/basalt_ada_test_results_iteration20_<scripts12>_<engine12>.md）
+# 2. 双仓元数据、补丁栈、AUTO-STATE 状态块与 Markdown 链接完整性一键校验（<2 秒，不占 GPU）
+./scripts/sync-iter.py --check
 
-# 3. 跨代能力防退化与全词表 KLD/PPL 验收 / 有损 relaxed-drafting 独立精度评测
+# 3. 审计任意 Qwen4-35B-A3B .basalt/.gguf 量化包是否 100% 命中五层算子快路径
+python3 ./Basalt-Ada/tools/audit_pack_fastpaths.py /mnt/storage/doot/models/basalt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.basalt \
+  --ple-model /mnt/storage/doot/models/ista-lab-qwen4/Qwen4-35B-A3B-ngram-Q8_0.gguf --strict
+
+# 4. 跨代能力防退化与全词表 KLD/PPL 验收 / 有损 relaxed-drafting 独立精度评测
 ./tests/test-capability-guard.py --self-test
 ./tests/test-capability-guard.py --build v20 --tier gsq
 python3 ./tests/eval-relaxed-drafting.py --mode gsq --build v20

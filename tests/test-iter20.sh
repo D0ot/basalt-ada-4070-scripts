@@ -512,6 +512,7 @@ run_s1 = (s0_only == 0 and skip_s1 == 0)
 run_s3 = (s0_only == 0 and skip_s3 == 0)
 S0_PREFIXES = (
     "12-config serve.config",
+    "sync-iter.py --check",
     "bench-longctx.py --self-test",
     "test-capability-guard.py --self-test",
     "Basalt-Ada static architecture",
@@ -720,6 +721,7 @@ assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
 print(f"OK: 12 JSON configs & {len(patches)} orthogonal topic patches (0001..{len(patches):04d}) verified, 0 .tgz tarballs.")
 PYEOF
 
+run_gate "sync-iter.py --check (dual-repo AUTO-STATE, 3-tier AGENTS.md, quant matrix & Markdown link audit)" "$PY" "$ROOT/scripts/sync-iter.py" --check
 run_gate "bench-longctx.py --self-test" "$PY" "$ROOT/tests/bench-longctx.py" --self-test
 run_gate "test-capability-guard.py --self-test" "$PY" "$ROOT/tests/test-capability-guard.py" --self-test
 gate_static_arch_suite() {
@@ -785,7 +787,7 @@ print(f"OK: {len(mods)} Python test modules (migrations + tools + serve) passed 
 PYPAR
 }
 
-run_gate "migrations, tools & serve Python unit tests (all 126 modules isolated)" gate_python_unit_suite
+run_gate "migrations, tools & serve Python unit tests (all 127 modules isolated)" gate_python_unit_suite
 
 run_gate "run-qwen4.sh SIGTERM forwarding + TMP_CFG/LOG_FILE cleanup self-test" "$PY" - "$ROOT" <<'PYEOF'
 import os, pathlib, signal, subprocess, tempfile, time
@@ -903,7 +905,7 @@ print("OK: run-qwen4.sh forwards non-group SIGTERM, preserves pure-LOG_FILE & fa
 PYEOF
 
 gate_host_cpp_unit_suite() {
-  bash -n "$ROOT/run-qwen4.sh" "$ROOT/build-basalt.sh" "$ROOT/tests/test-iter20.sh" "$ROOT/tests/test-iter20-fix2.sh"
+  bash -n "$ROOT/run-qwen4.sh" "$ROOT/build-basalt.sh" "$ROOT/scripts/resolve-preset.sh" "$ROOT/container/scripts/basalt-build" "$ROOT/container/scripts/basalt-serve" "$ROOT/tests/test-iter20.sh" "$ROOT/tests/test-iter20-fix2.sh"
   local tdir
   tdir="$(mktemp -d "${TMPDIR:-/tmp}/basalt-v20-host-XXXXXX")"
   trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$tdir"' RETURN
@@ -1000,10 +1002,25 @@ PYRUN
     "$tdir/ple_reader_ram_test"
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/kernels/ple_q5_1_parity.cpp" "$BASALT_DIR/src/models/qwen4exp/kernels/ngram.cpp" "$BASALT_DIR/src/ngram/ple_reader.cpp" "$BASALT_DIR/src/core/model_file.cpp" "$tdir/libplatform.a" -lpthread -ldl -o "$tdir/ple_q5_1_parity"
     "$tdir/ple_q5_1_parity"
+    cat > "$tdir/layout_host_stubs.cpp" <<'CPP'
+#include <basalt/core/weights.hpp>
+namespace basalt::kernels {
+void ple_set_geometry(int, int) noexcept {}
+void gdn_prompt_set_v_heads(int) noexcept {}
+}
+namespace basalt::core {
+const WeightRef* WeightTable::find(const std::string& name) const {
+    auto it = table_.find(name);
+    return it == table_.end() ? nullptr : &it->second;
+}
+}
+CPP
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$BASALT_DIR/include" "$BASALT_DIR/tests/core/layout_check_test.cpp" "$BASALT_DIR/src/models/qwen4exp/kernels/geometry.cpp" "$BASALT_DIR/src/models/qwen4exp/decode/layout.cpp" "$tdir/layout_host_stubs.cpp" -o "$tdir/layout_check_test"
+    "$tdir/layout_check_test"
   fi
 }
 
-run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/PLE-Q8_0 unit suite (12 binaries)" gate_host_cpp_unit_suite
+run_gate "ENGINE_CONFIG_PATHS canonicalization & host C++20/PLE-Q8_0 unit suite (13 binaries)" gate_host_cpp_unit_suite
 fi
 
 if [[ "$STAGE0_ONLY" -eq 1 ]]; then
@@ -1021,7 +1038,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   wait_vram_free "$MIN_FREE_MIB" >/dev/null
 
   REQ_STAGE1_BINS=(
-    platform_env_test dual_dflash2_plan_test v20_fix1_host_test nvfp4_idx_fp8_host_test ple_q5_1_parity ple_bf16_parity
+    layout_check_test platform_env_test dual_dflash2_plan_test v20_fix1_host_test nvfp4_idx_fp8_host_test ple_q5_1_parity ple_bf16_parity
     iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
     dequant_f16_parity elementwise_parity quantize_act_parity dense_ops_parity dense_tc_parity bf16_gemv_parity
     gqa_attn_parity rope_parity
@@ -1051,6 +1068,7 @@ if [[ "$SKIP_PARITY" -eq 0 ]]; then
   if [[ -d "$BUILD_DIR/CMakeFiles" && -f "$BASALT_DIR/tools/check_isa_isolation.py" ]]; then
     run_gate "check_isa_isolation.py (zero EVEX/AVX-512 leakage outside isolated AVX-512 TUs)" "$PY" "$BASALT_DIR/tools/check_isa_isolation.py" "$BUILD_DIR"
   fi
+  run_gate "layout_check_test (canonical 35B/122B tensor layout & has_active_geometry state guard)" "$(require_test_bin layout_check_test)"
   run_gate "platform_env_test (cross-platform latched BASALT_* parser + active override registry)" "$(require_test_bin platform_env_test)"
   run_gate "dual_dflash2_plan_test (dual-constant 8/16 + 8+8 & 8+3 batch_round + 3-store ctx_rows + DraftPolicy)" "$(require_test_bin dual_dflash2_plan_test)"
   run_gate "v20_fix1_host_test (QSA prefill plan + folded admit_draft + persistent DraftPolicy + wide sampler tail)" "$(require_test_bin v20_fix1_host_test)"
