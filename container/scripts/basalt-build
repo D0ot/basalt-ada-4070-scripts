@@ -119,12 +119,21 @@ if [[ ! -f "$BUILD_DIR/build.ninja" || "$RECONFIGURE" -eq 1 ]]; then
   cmake "${CMAKE_ARGS[@]}"
 fi
 
+if [[ ${#TARGETS[@]} -eq 0 && "$BUILD_TESTING" == "ON" && "$BASALT_MODELS" == "qwen4exp;inkling2" && -f "$WORKSPACE/configs/build_targets_qwen4.txt" ]]; then
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line="${raw_line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -n "$line" ]] && TARGETS+=("$line")
+  done < "$WORKSPACE/configs/build_targets_qwen4.txt"
+fi
+
 BUILD_CMD=(cmake --build "$BUILD_DIR" -j "$JOBS")
 if [[ ${#TARGETS[@]} -gt 0 ]]; then
   BUILD_CMD+=(--target "${TARGETS[@]}")
 fi
 
-echo "[basalt-build] Building (${TARGETS[*]:-all default targets}, -j $JOBS) ..."
+echo "[basalt-build] Building (${#TARGETS[@]} targets: ${TARGETS[*]:-all default targets}, -j $JOBS) ..."
 "${BUILD_CMD[@]}"
 
 if [[ "$SELFTEST" -eq 1 ]]; then

@@ -422,35 +422,24 @@ cmake -S "$BASALT_DIR" -B "$BUILD_DIR" -G Ninja \
   "${CMAKE_EXTRA_VER[@]}" \
   "-DBASALT_MODELS=${MODELS}"
 
-# Build shipped binaries + the complete Qwen4-35B-A3B / Flash-Next unit, CPU SIMD, PLE/Direct-IO,
-# NVFP4/FP8-Indexer, BF16-MMA, Fused-IQ/MoE, and sm_89 CUDA prefill/decode/head parity suite
-# (patch/0052 fixes model_qwen4exp_engine linkage across mid_chain_parity/prefill_fused_moe_test/etc.
-# and enforces maximum_single <= 288 B kernel stack at build time).
-BUILD_TARGETS=(basalt basalt-bench basalt-probe basalt-vision basalt-device)
-if [[ "$TESTING_FLAG" == "ON" ]]; then
-  BUILD_TARGETS+=(
-    model_file_test conversation_cache_test conversation_memory_test conv_cache_test shipped_profiles_test conversation_store_test
-    conversation_validation_test
-    reply_rows_test conversation_transfer_test loan_moves_test
-    conversation_snapshot_test prompt_split_state_test
-    nvfp4_idx_fp8_host_test
-    qwen4exp_ple_io_test qwen4exp_pin_plan_test qwen4exp_kv_batch_test qwen4exp_tier_rank_test
-    expert_cache_seg_start_test expert_cache_segmented_test
-    prefill_layout_test prefill_fused_iq_test prefill_fused_moe_test
-    sampler_parity logprobs_parity elementwise_parity dequant_f16_parity quantize_act_parity iq_parity iq_multi_parity
-    grammar_guard_test iq_avx2_test iq1_avx2_test iq_avx512_test kq_cpu_rows_test
-    draft_policy_test platform_system_test platform_env_test tokenizer_test
-    ple_reader_test ple_reader_ram_test ple_q5_1_parity ple_bf16_parity ple_win_parity ple_key_rows_parity
-    prefill_mmq_kq_test prefill_mmq_iq1s_test
-    qsa_parity qsa_scores_parity dual_dflash2_plan_test v20_fix1_host_test qsa_topk_parity kv_q8_parity kv_hybrid_parity kv_q4_parity
-    kv_stream_parity qsa_dec_fused_parity qsa_prompt_attn_parity qsa_seg_parity qsa_mid_parity
-    gdn_seg_split_parity dense_ops_parity dense_tc_parity bf16_gemv_parity gqa_attn_parity shared_expert_parity
-    rope_parity route_window_parity dec_gdn_parity gr_parity hc8_parity hc_fused_parity
-    mid_chain_parity mid_chain_hold cvec_parity s2_expert_grouped_parity
-    q5k_head_parity q6k_head_parity q6k_vhead_parity q80_vhead_parity
-    native_grouped_parity qsa_dec_attn_parity dec_moe_parity
-  )
+# Build shipped binaries + Qwen4-35B-A3B's curated 88-target host unit, platform::env, CPU SIMD, PLE/Direct-IO,
+# NVFP4/FP8-Indexer, BF16-MMA/Partitioned-TopK, Fused-IQ/MoE, and sm_89 CUDA parity suite from
+# configs/build_targets_qwen4.txt (shared with container/scripts/basalt-build; <= 288 B stack enforced at build time).
+TARGET_LIST_FILE="$ROOT/configs/build_targets_qwen4.txt"
+if [[ ! -f "$TARGET_LIST_FILE" ]]; then
+  echo "ERROR: Missing curated target manifest: $TARGET_LIST_FILE" >&2
+  exit 1
 fi
+BUILD_TARGETS=()
+while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+  line="${raw_line%%#*}"
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  [[ -z "$line" ]] && continue
+  if [[ "$TESTING_FLAG" == "ON" || "$line" == basalt* ]]; then
+    BUILD_TARGETS+=("$line")
+  fi
+done < "$TARGET_LIST_FILE"
 
 echo "[build-basalt] Compiling targets (${#BUILD_TARGETS[@]}) in $BUILD_DIR (-j $JOBS)"
 cmake --build "$BUILD_DIR" --target "${BUILD_TARGETS[@]}" -j "$JOBS"
