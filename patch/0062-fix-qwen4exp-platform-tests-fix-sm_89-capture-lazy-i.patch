@@ -1,0 +1,284 @@
+From dbc94bab26cecaefd9f4f4a007bf0ad411b607af Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Sat, 12 Dec 2026 09:47:32 +0800
+Subject: [PATCH 62/62] fix(qwen4exp,platform,tests): fix sm_89 capture lazy
+ init, env warnings, and v20-fix3 tests
+
+- Short-circuit hc_fused_supported() behind hc_fused_auto_enabled() and explicit BASALT_HC_FFN=1 in WindowRecorder (record.hpp) so <96-SM GPUs never trigger lazy dev_info() allocations inside CUDA graph capture.
+- Fix out-of-scope snapshot variables and -Wclass-memaccess warning in dec_moe_parity.cpp's skip_xq split-route check.
+- Add --version to BENCH_OWNED in tools/test_bench_flags.py.
+- Include the NVFP4 V-bias (+64) snapshot format bit and rejection check in tests/core/conversation_validation_test.cpp.
+- Avoid reporting placeholder default values (false/0) in startup active-env validation warnings in src/platform/env.cpp.
+---
+ src/models/qwen4exp/decode/verify/record.hpp  |  13 +-
+ src/platform/env.cpp                          |  47 +++++++-
+ tests/core/conversation_validation_test.cpp   |   8 +-
+ .../qwen4exp/kernels/dec_moe_parity.cpp       | 114 +++++++++---------
+ tools/test_bench_flags.py                     |   2 +-
+ 5 files changed, 116 insertions(+), 68 deletions(-)
+
+diff --git a/src/models/qwen4exp/decode/verify/record.hpp b/src/models/qwen4exp/decode/verify/record.hpp
+index 363c3e9831cd..94407d4dab66 100644
+--- a/src/models/qwen4exp/decode/verify/record.hpp
++++ b/src/models/qwen4exp/decode/verify/record.hpp
+@@ -59,18 +59,21 @@ struct Verifier::WindowRecorder {
+     // w_norm is prefetched into L2 at its end. Built for Flash-Next (2560/320) and Qwen4-35B-A3B (2048/256).
+     // Auto-enabled on sm_90+ (TMA) or >=96-SM sm_89 (4090/6000 Ada); <96-SM sm_89 (4070) uses high-occupancy hc8_gr
+     // inline-q8 by default unless BASALT_HC_FUSED=1 is set explicitly.
+-    const bool hc_shape_ok = kernels::hc_fused_supported() && g.hc == 4 &&
+-                             ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
+-    const bool dec_hc = kernels::hc_fused_auto_enabled() && hc_shape_ok;
++    const bool hc_geom_ok = g.hc == 4 &&
++                            ((g.n_embd == 2560 && g.hc_lr == 320) || (g.n_embd == 2048 && g.hc_lr == 256));
++    const bool dec_hc = hc_geom_ok && kernels::hc_fused_auto_enabled() && kernels::hc_fused_supported();
+     // on sm_89 (no PDL), fusing the FFN read + router on 512-expert Flash-Next delays shared_expert fork; on
+     // 256-expert Qwen4-35B-A3B the FFN read has no fused router so shared_expert still forks immediately after it.
+     // Explicit BASALT_HC_FFN=0/1 overrides Half-1 independently of BASALT_HC_FUSED (`dec_hc`) for orthogonal A/B runs.
+-    const bool dec_hc_ffn = hc_shape_ok && [] (bool hc_on, int64_t ne) {
++    // Keep hc_fused_supported() short-circuited behind enabled/requested checks so CUDA graph capture never triggers
++    // lazy dev_info() allocations on GPUs where hc_fused_init() was intentionally skipped.
++    const bool dec_hc_ffn = hc_geom_ok && [] (bool hc_on, int64_t ne) {
+         static basalt::platform::EnvLatch latch([] {
+             return basalt::platform::env_tristate("BASALT_HC_FFN", basalt::platform::TriState::Auto);
+         });
+         const auto m = latch.get();
+-        if (m != basalt::platform::TriState::Auto) return m == basalt::platform::TriState::On;
++        if (m != basalt::platform::TriState::Auto)
++            return m == basalt::platform::TriState::On && kernels::hc_fused_supported();
+         return hc_on && ((BASALT_CUDA_CC >= 90) || (ne != 512));
+     }(dec_hc, NE);
+     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
+diff --git a/src/platform/env.cpp b/src/platform/env.cpp
+index 69de2db40b93..921e05c69083 100644
+--- a/src/platform/env.cpp
++++ b/src/platform/env.cpp
+@@ -175,11 +175,38 @@ constexpr EngineKnobSpec kEngineKnobs[] = {
+ };
+ 
+ void validate_knob(const char* name, const EngineKnobSpec& spec) {
++    const auto raw = get_env_trimmed(name);
++    if (!raw) return;
+     switch (spec.kind) {
+-        case KnobKind::Bool: (void) env_bool(name, false); break;
++        case KnobKind::Bool: {
++            bool b = false;
++            if (!match_bool_token(lower_ascii(*raw), b) && warn_once_guard(name)) {
++                basalt::log::warn("basalt env",
++                                  "invalid boolean %s='%s' (expected 0/1/true/false/on/off/yes/no); using default",
++                                  name, raw->c_str());
++            }
++            break;
++        }
+         case KnobKind::Tri: (void) env_tristate(name, TriState::Auto); break;
+-        case KnobKind::Int: (void) env_i64(name, 0, spec.lo_i, spec.hi_i); break;
+-        case KnobKind::Float: (void) env_f64(name, 0.0, spec.lo_f, spec.hi_f); break;
++        case KnobKind::Int: {
++            int64_t v = 0;
++            if ((!parse_i64_strict(*raw, v) || v < spec.lo_i || v > spec.hi_i) && warn_once_guard(name)) {
++                basalt::log::warn("basalt env",
++                                  "invalid integer %s='%s' (expected integer in [%lld, %lld]); using default",
++                                  name, raw->c_str(),
++                                  static_cast<long long>(spec.lo_i), static_cast<long long>(spec.hi_i));
++            }
++            break;
++        }
++        case KnobKind::Float: {
++            double v = 0.0;
++            if ((!parse_f64_strict(*raw, v) || v < spec.lo_f || v > spec.hi_f) && warn_once_guard(name)) {
++                basalt::log::warn("basalt env",
++                                  "invalid float %s='%s' (expected finite number in [%.6g, %.6g]); using default",
++                                  name, raw->c_str(), spec.lo_f, spec.hi_f);
++            }
++            break;
++        }
+         case KnobKind::String: break;
+         case KnobKind::Dflash2Head: {
+             enum class Hm { Listed = 0, Whole = 1 };
+@@ -190,7 +217,19 @@ void validate_knob(const char* name, const EngineKnobSpec& spec) {
+             break;
+         }
+         case KnobKind::Sub8Gy: (void) env_sub8_gy(); break;
+-        case KnobKind::DtcTile: (void) env_dtc_tile(0); break;
++        case KnobKind::DtcTile: {
++            const std::string lo = lower_ascii(*raw);
++            bool b = false;
++            int64_t v = 0;
++            const bool ok = lo == "a" || lo == "auto" || lo == "48k" || lo == "max" || lo == "99k" ||
++                            match_bool_token(lo, b) || (parse_i64_strict(*raw, v) && v >= 1024 && v <= 262144);
++            if (!ok && warn_once_guard(name)) {
++                basalt::log::warn("basalt env",
++                                  "invalid BASALT_DTC_TILE='%s' (expected 0/off, 1/on/max, a/auto, or bytes in [1024, 262144]); using default",
++                                  raw->c_str());
++            }
++            break;
++        }
+         case KnobKind::DualMtpTh: (void) env_dual_mtp_th(); break;
+         case KnobKind::QsaPrefillFp32: (void) env_qsa_prefill_fp32(); break;
+     }
+diff --git a/tests/core/conversation_validation_test.cpp b/tests/core/conversation_validation_test.cpp
+index c7e3e58eec05..2e9ecc2dc831 100644
+--- a/tests/core/conversation_validation_test.cpp
++++ b/tests/core/conversation_validation_test.cpp
+@@ -70,7 +70,8 @@ struct Pools {
+     ConversationKv image(const ModelGeometry& g, bool index) const {
+         ConversationKv k;
+         const bool fp8 = index && st.idx_fp8;
+-        k.format = qsa_kv_format(st) + (fp8 ? 32 : 0); k.cells = 12; k.page_size = 4;
++        const int vbias = (st.kv_nvfp4 && basalt::kernels::kv_nvfp4_v_bias_enabled()) ? 64 : 0;
++        k.format = qsa_kv_format(st) + (fp8 ? 32 : 0) + vbias; k.cells = 12; k.page_size = 4;
+         k.heads = g.n_head_kv; k.head_dim = g.head_dim; k.idx_dim = g.idx_key_dim;
+         k.pooled_rows = index ? 3 : 0;
+         k.k.resize(data[0].size() / 8, 13); k.v = k.k;
+@@ -151,7 +152,10 @@ void fixture(int format, int experts, bool zero_qsa, bool ple, bool idx_fp8 = fa
+     if (!zero_qsa) {
+         reject([](auto& s){s.kv[1].pooled.pop_back();}, "late indexer spare row corruption rejected");
+         reject([](auto& s){s.kv[0].format ^= 32;}, "mismatched idx_fp8 format bit rejected before writes");
+-        if (format == 4) reject([](auto& s){s.kv[0].format ^= 16;}, "mismatched nvfp4 rotation bit rejected before writes");
++        if (format == 4) {
++            reject([](auto& s){s.kv[0].format ^= 16;}, "mismatched nvfp4 rotation bit rejected before writes");
++            reject([](auto& s){s.kv[0].format ^= 64;}, "mismatched nvfp4 vbias format bit rejected before writes");
++        }
+         reject([](auto& s){s.live.state_d.pop_back();}, "missing indexer spare key rejected");
+         reject([](auto& s){s.live.state_e.pop_back();}, "missing indexer metadata rejected");
+         ss.qsa_states = nullptr;
+diff --git a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+index 65069f4b1a1e..7f5f1d7b3672 100644
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -917,62 +917,64 @@ int main(int argc, char** argv) {
+                                                (const uint8_t*) (h_x + (size_t) 5 * MT * H + (size_t) T * H));
+                 const std::vector<uint8_t> xqm0(h_xq + 5 * xq_stride, h_xq + 5 * xq_stride + q1.size());
+                 const uint32_t w0 = h_words[0], w16 = h_words[16];
+-                h_rings[5] = K::DmRing{};
+-                std::memset(h_x + (size_t) 5 * MT * H, 0, (size_t) T * H * 4);
+-                std::memset(h_xq + 5 * xq_stride, 0, q1.size());
+-                h_words[0] = h_words[16] = 0;
+-                ck(cudaMemsetAsync(d_plan, 0xee, sizeof(K::DmPlan), s0), "memset");
+-                ck(cudaMemsetAsync(d_xq2, 0xee, q1.size(), s0), "memset");
+-                void* d_pub = dmal<uint8_t>(xq_stride);
+-                K::DmRouteArgs r1 = ra, r2 = ra;
+-                r1.mode = 1; r2.mode = 2; r2.xq_pub = d_pub;
+-                K::dec_moe_route(r1, s0);
+-                K::dec_moe_route(r2, s0);
+-                ck(cudaStreamSynchronize(s0), "split route");
+-                K::DmPlan P2;
+-                ck(cudaMemcpy(&P2, d_plan, sizeof P2, cudaMemcpyDeviceToHost), "plan");
+-                const auto q3 = down((const uint8_t*) d_xq2, q1.size());
+-                size_t bad2 = std::memcmp(P.counts, P2.counts, sizeof P.counts) != 0;
+-                for (int g = 0; g <= P.counts[0]; ++g) bad2 += P.start[g] != P2.start[g] || (g < P.counts[0] && P.ptr[g] != P2.ptr[g]);
+-                for (int e = 0; e < P.counts[1]; ++e) bad2 += P.dst[e] != P2.dst[e] || P.tok[e] != P2.tok[e];
+-                for (int i = 0; i < n; ++i) bad2 += P.kind[i] != P2.kind[i];
+-                bad2 += std::memcmp(q3.data(), q2.data(), q2.size()) != 0;
+-                bad2 += std::memcmp(ring0.data(), h_rings + 5, ring0.size()) != 0;
+-                if (nc > 0) bad2 += std::memcmp(xm0.data(), h_x + (size_t) 5 * MT * H, xm0.size()) != 0;
+-                if (np > 0) bad2 += std::memcmp(xqm0.data(), h_xq + 5 * xq_stride, xqm0.size()) != 0;
+-                bad2 += h_words[0] != w0 || h_words[16] != w16;
+-                cudaFree(d_pub);
+-                std::snprintf(what, sizeof what, "split route T=%d", T);
+-                report(what, l, bad2, (size_t) 6);
+-            }
+-            {   // split route with pre-quantized inline IEEE q8_1 (skip_xq: 1-CTA mode 1 + direct copy mode 2)
+-                std::memset(h_rings + 5, 0, sizeof(K::DmRing));
+-                std::memset(h_x + (size_t) 5 * MT * H, 0, (size_t) T * H * 4);
+-                std::memset(h_xq + 5 * xq_stride, 0, xq_stride);
+-                h_words[0] = h_words[16] = 0;
+-                ck(cudaMemsetAsync(d_plan, 0xee, sizeof(K::DmPlan), s0), "memset");
+-                ck(cudaMemcpyAsync(d_xq2, q2.data(), q2.size(), cudaMemcpyHostToDevice, s0), "pre-fill xq");
+-                K::DmRouteArgs r1 = ra, r2 = ra;
+-                r1.mode = 1; r1.skip_xq = true; r1.x = nullptr;   // mode 1 must not touch x when skip_xq is set
+-                r2.mode = 2; r2.skip_xq = true; r2.xq_pub = nullptr;
+-                K::dec_moe_route(r1, s0);
+-                K::dec_moe_route(r2, s0);
+-                ck(cudaStreamSynchronize(s0), "split route skip_xq");
+-                K::DmPlan P2;
+-                ck(cudaMemcpy(&P2, d_plan, sizeof P2, cudaMemcpyDeviceToHost), "plan");
+-                const auto q3 = down((const uint8_t*) d_xq2, q1.size());
+-                size_t bad_skip = std::memcmp(P.counts, P2.counts, sizeof P.counts) != 0;
+-                for (int g = 0; g <= P.counts[0]; ++g)
+-                    bad_skip += P.start[g] != P2.start[g] || (g < P.counts[0] && P.ptr[g] != P2.ptr[g]);
+-                for (int e = 0; e < P.counts[1]; ++e) bad_skip += P.dst[e] != P2.dst[e] || P.tok[e] != P2.tok[e];
+-                for (int i = 0; i < n; ++i) bad_skip += P.kind[i] != P2.kind[i];
+-                bad_skip += std::memcmp(q3.data(), q2.data(), q2.size()) != 0;
+-                bad_skip += std::memcmp(ring0.data(), h_rings + 5, ring0.size()) != 0;
+-                if (nc > 0) bad_skip += std::memcmp(xm0.data(), h_x + (size_t) 5 * MT * H, xm0.size()) != 0;
+-                if (np > 0) bad_skip += std::memcmp(xqm0.data(), h_xq + 5 * xq_stride, xqm0.size()) != 0;
+-                bad_skip += h_words[0] != w0 || h_words[16] != w16;
+-                std::snprintf(what, sizeof what, "split route skip_xq T=%d", T);
+-                report(what, l, bad_skip, (size_t) 6);
++                {
++                    h_rings[5] = K::DmRing{};
++                    std::memset(h_x + (size_t) 5 * MT * H, 0, (size_t) T * H * 4);
++                    std::memset(h_xq + 5 * xq_stride, 0, q1.size());
++                    h_words[0] = h_words[16] = 0;
++                    ck(cudaMemsetAsync(d_plan, 0xee, sizeof(K::DmPlan), s0), "memset");
++                    ck(cudaMemsetAsync(d_xq2, 0xee, q1.size(), s0), "memset");
++                    void* d_pub = dmal<uint8_t>(xq_stride);
++                    K::DmRouteArgs r1 = ra, r2 = ra;
++                    r1.mode = 1; r2.mode = 2; r2.xq_pub = d_pub;
++                    K::dec_moe_route(r1, s0);
++                    K::dec_moe_route(r2, s0);
++                    ck(cudaStreamSynchronize(s0), "split route");
++                    K::DmPlan P2;
++                    ck(cudaMemcpy(&P2, d_plan, sizeof P2, cudaMemcpyDeviceToHost), "plan");
++                    const auto q3 = down((const uint8_t*) d_xq2, q1.size());
++                    size_t bad2 = std::memcmp(P.counts, P2.counts, sizeof P.counts) != 0;
++                    for (int g = 0; g <= P.counts[0]; ++g) bad2 += P.start[g] != P2.start[g] || (g < P.counts[0] && P.ptr[g] != P2.ptr[g]);
++                    for (int e = 0; e < P.counts[1]; ++e) bad2 += P.dst[e] != P2.dst[e] || P.tok[e] != P2.tok[e];
++                    for (int i = 0; i < n; ++i) bad2 += P.kind[i] != P2.kind[i];
++                    bad2 += std::memcmp(q3.data(), q2.data(), q2.size()) != 0;
++                    bad2 += std::memcmp(ring0.data(), h_rings + 5, ring0.size()) != 0;
++                    if (nc > 0) bad2 += std::memcmp(xm0.data(), h_x + (size_t) 5 * MT * H, xm0.size()) != 0;
++                    if (np > 0) bad2 += std::memcmp(xqm0.data(), h_xq + 5 * xq_stride, xqm0.size()) != 0;
++                    bad2 += h_words[0] != w0 || h_words[16] != w16;
++                    cudaFree(d_pub);
++                    std::snprintf(what, sizeof what, "split route T=%d", T);
++                    report(what, l, bad2, (size_t) 6);
++                }
++                {   // split route with pre-quantized inline IEEE q8_1 (skip_xq: 1-CTA mode 1 + direct copy mode 2)
++                    h_rings[5] = K::DmRing{};
++                    std::memset(h_x + (size_t) 5 * MT * H, 0, (size_t) T * H * 4);
++                    std::memset(h_xq + 5 * xq_stride, 0, q1.size());
++                    h_words[0] = h_words[16] = 0;
++                    ck(cudaMemsetAsync(d_plan, 0xee, sizeof(K::DmPlan), s0), "memset");
++                    ck(cudaMemcpyAsync(d_xq2, q2.data(), q2.size(), cudaMemcpyHostToDevice, s0), "pre-fill xq");
++                    K::DmRouteArgs r1 = ra, r2 = ra;
++                    r1.mode = 1; r1.skip_xq = true; r1.x = nullptr;   // mode 1 must not touch x when skip_xq is set
++                    r2.mode = 2; r2.skip_xq = true; r2.xq_pub = nullptr;
++                    K::dec_moe_route(r1, s0);
++                    K::dec_moe_route(r2, s0);
++                    ck(cudaStreamSynchronize(s0), "split route skip_xq");
++                    K::DmPlan P2;
++                    ck(cudaMemcpy(&P2, d_plan, sizeof P2, cudaMemcpyDeviceToHost), "plan");
++                    const auto q3 = down((const uint8_t*) d_xq2, q1.size());
++                    size_t bad_skip = std::memcmp(P.counts, P2.counts, sizeof P.counts) != 0;
++                    for (int g = 0; g <= P.counts[0]; ++g)
++                        bad_skip += P.start[g] != P2.start[g] || (g < P.counts[0] && P.ptr[g] != P2.ptr[g]);
++                    for (int e = 0; e < P.counts[1]; ++e) bad_skip += P.dst[e] != P2.dst[e] || P.tok[e] != P2.tok[e];
++                    for (int i = 0; i < n; ++i) bad_skip += P.kind[i] != P2.kind[i];
++                    bad_skip += std::memcmp(q3.data(), q2.data(), q2.size()) != 0;
++                    bad_skip += std::memcmp(ring0.data(), h_rings + 5, ring0.size()) != 0;
++                    if (nc > 0) bad_skip += std::memcmp(xm0.data(), h_x + (size_t) 5 * MT * H, xm0.size()) != 0;
++                    if (np > 0) bad_skip += std::memcmp(xqm0.data(), h_xq + 5 * xq_stride, xqm0.size()) != 0;
++                    bad_skip += h_words[0] != w0 || h_words[16] != w16;
++                    std::snprintf(what, sizeof what, "split route skip_xq T=%d", T);
++                    report(what, l, bad_skip, (size_t) 6);
++                }
+             }
+ 
+             // tail: new = grouped into parts by the device plan, then dec_moe_combine reading the tiers' rows
+diff --git a/tools/test_bench_flags.py b/tools/test_bench_flags.py
+index 2f250e60d4e0..7dfd570ccc0f 100644
+--- a/tools/test_bench_flags.py
++++ b/tools/test_bench_flags.py
+@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
+ ENGINE = Path(os.environ.get("BASALT_BIN", ROOT / "bin" / "basalt"))
+ BENCH = Path(os.environ.get("BASALT_BENCH_BIN", ROOT / "bin" / "basalt-bench"))
+ # bench's own options that share an engine flag's name
+-BENCH_OWNED = {"--help", "--model", "--engine", "--spec", "--set", "--seed", "--gpu", "--gpu-mode", "--gpu-share"}
++BENCH_OWNED = {"--help", "--version", "--model", "--engine", "--spec", "--set", "--seed", "--gpu", "--gpu-mode", "--gpu-share"}
+ 
+ 
+ def engine_flags() -> list[str]:
+-- 
+2.56.1
+

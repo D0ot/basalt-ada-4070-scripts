@@ -1,0 +1,224 @@
+From 9c8c44391ff205a36db0306646037bf32d107fdb Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 23:00:53 +0000
+Subject: [PATCH 60/62] feat(qwen4exp): decouple BASALT_DEC_MOE_GLUE and skip
+ redundant dm_route q8_1
+
+- Add BASALT_DEC_MOE_GLUE=0|1 (default 1) to ablate dec_moe_glue independently from Half-1 inline IEEE block_q8_1 activation quantization.
+- Gate can_hcf1_q8 on hc8_ffn_q8_enabled() (BASALT_HC8_FFN_Q8) so inline IEEE q8_1 can also be toggled under BASALT_HC_FUSED=1 on 256-expert Qwen4-35B-A3B.
+- Keep gr1_q8 / hcf1_q8 active when dm is enabled even with BASALT_DEC_MOE_GLUE=0, and add DmRouteArgs::skip_xq so mode-1 dm_route launches 1 plan-only CTA while mode-2 copies mapped xq_m directly from v_.nat_xq_ without double-quantizing mixed.
+- Add split-route skip_xq bitwise parity checks to dec_moe_parity.
+---
+ .../models/qwen4exp/kernels/dec_moe.hpp       |  3 ++
+ src/models/qwen4exp/decode/verify/common.hpp  | 15 ++++++++--
+ .../qwen4exp/decode/verify/record_layer.cpp   | 13 +++++----
+ src/models/qwen4exp/kernels/dec_moe_host.cuh  |  3 +-
+ .../qwen4exp/kernels/dec_moe_kernels.cuh      |  7 ++---
+ src/platform/env.cpp                          |  1 +
+ .../qwen4exp/kernels/dec_moe_parity.cpp       | 29 +++++++++++++++++++
+ tests/platform/env_test.cpp                   |  8 ++---
+ 8 files changed, 62 insertions(+), 17 deletions(-)
+
+diff --git a/include/basalt/models/qwen4exp/kernels/dec_moe.hpp b/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
+index 7f76ad681e33..8c8986d86df8 100644
+--- a/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
++++ b/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
+@@ -65,6 +65,9 @@ struct DmRouteArgs {
+     /// the ring (header, mapped rows through `xq_pub`, doorbells), e.g. on a side stream beside a mode-1 launch
+     int mode = 0;
+     void* xq_pub = nullptr;          ///< device scratch like xq (mode 2)
++    /// True when `xq` already holds IEEE block_q8_1 rows from the Half-1 HC read: mode 1 launches 1 CTA (plan
++    /// only), and mode 0/2 copies mapped `xq_m` directly from `xq` without re-quantizing `x`.
++    bool skip_xq = false;
+     const uint16_t* sh_gw = nullptr; ///< device: the shared expert's BF16 gate row (n_embd), or null
+     float* sh_part = nullptr;        ///< device: its gate's partial sums, n_embd / 256 per token in order
+     unsigned long long* stats = nullptr;   ///< DM_WAIT_STATS (kDmStatWords, device) or null: the doorbell's time
+diff --git a/src/models/qwen4exp/decode/verify/common.hpp b/src/models/qwen4exp/decode/verify/common.hpp
+index 423410f50e5f..45756dfad562 100644
+--- a/src/models/qwen4exp/decode/verify/common.hpp
++++ b/src/models/qwen4exp/decode/verify/common.hpp
+@@ -92,9 +92,8 @@ inline bool hc8_inline_q8_enabled() {
+     return latch.get();
+ }
+ 
+-// BASALT_HC8_FFN_Q8 (default 1): fuse inline IEEE block_q8_1 quantization into hc8_up on Half-1 (MoE FFN, writing
+-// v_.nat_xq_) and unlock 40-layer dec_moe_glue on NE=256 (eliminating 2 dm_route_kernel launches + 2 inter-stream
+-// event waits per layer); set BASALT_HC8_FFN_Q8=0 for zero-rebuild A/B ablation against the v11 route+grouped path.
++// BASALT_HC8_FFN_Q8 (default 1): fuse inline IEEE block_q8_1 quantization into the Half-1 MoE FFN read (hc8_up_q8
++// or hc_fused_a3b, writing v_.nat_xq_). Set BASALT_HC8_FFN_Q8=0 to fall back to FP32 mixed + dm_route q8_1.
+ inline bool hc8_ffn_q8_enabled() {
+     static basalt::platform::EnvLatch latch([] {
+         return basalt::platform::env_bool("BASALT_HC8_FFN_Q8", true);
+@@ -102,4 +101,14 @@ inline bool hc8_ffn_q8_enabled() {
+     return latch.get();
+ }
+ 
++// BASALT_DEC_MOE_GLUE (default 1): fuse CUDA0 VRAM group planning and peer/CPU ring publication into dec_moe_glue
++// when Half-1 writes inline IEEE block_q8_1 rows; set BASALT_DEC_MOE_GLUE=0 to ablate dec_moe_glue independently
++// while preserving Half-1 inline IEEE q8_1 (dm_route skips redundant re-quantization via DmRouteArgs::skip_xq).
++inline bool dec_moe_glue_enabled() {
++    static basalt::platform::EnvLatch latch([] {
++        return basalt::platform::env_bool("BASALT_DEC_MOE_GLUE", true);
++    });
++    return latch.get();
++}
++
+ }  // namespace basalt::core::verify_detail
+diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
+index 48f7653f4d2c..01e12b656d5b 100644
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -252,18 +252,20 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+     // the ring on its own stream, forked after the router, joined where the side branch is
+     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
+     ring_fork = pk_ring;
+-    const bool can_gr1_q8 = !dec_hc_ffn && (N % 32 == 0) && v_.nat_xq_ != nullptr && hc8_ffn_q8_enabled();
+-    const bool can_hcf1_q8 = dec_hc_ffn && NE == 256 && v_.nat_xq_ != nullptr && hc_fused_q8_rows_ok();
++    const bool ffn_inline_q8 = hc8_ffn_q8_enabled();
++    const bool can_gr1_q8 = !dec_hc_ffn && (N % 32 == 0) && v_.nat_xq_ != nullptr && ffn_inline_q8;
++    const bool can_hcf1_q8 = dec_hc_ffn && NE == 256 && v_.nat_xq_ != nullptr && hc_fused_q8_rows_ok() && ffn_inline_q8;
+     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
+     glue_on = false;
+-    if (pk_ring && v_.dm_->ptab0 != nullptr && router_multi &&
++    if (dec_moe_glue_enabled() && pk_ring && v_.dm_->ptab0 != nullptr && router_multi &&
+         ((dec_hc_ffn && NE == 512 && hc_fused_q8_rows_ok()) || ((can_hcf1_q8 || can_gr1_q8) && NE == 256))) {
+         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
+         if (!glue_on) note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
+     }
+-    const bool gr1_q8 = can_gr1_q8 && (glue_on || (!dm && basalt::kernels::cpu::expert_layout().native));
+-    const bool hcf1_q8 = can_hcf1_q8 && (glue_on || (!dm && basalt::kernels::cpu::expert_layout().native));
++    const bool native_pack = basalt::kernels::cpu::expert_layout().native;
++    const bool gr1_q8 = can_gr1_q8 && (dm || native_pack);
++    const bool hcf1_q8 = can_hcf1_q8 && (dm || native_pack);
+     // the read's router items also dot the shared expert's gate input and write its q8_1 rows (hc_fused_read only):
+     // on !dec_hc_ffn, shared_expert_multi runs concurrently on sh_stream using its own disjoint v_.sh_xq_ scratch.
+     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
+@@ -365,6 +367,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
+         ra.stats = v_.dm_->wstat;
+         ra.peer_cap = 0;
+         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
++        ra.skip_xq = gr1_q8 || hcf1_q8;
+         PdlScope pr(false);   // after the router's kernel: a plain launch
+         if (glue_on) {   // counted when hc_fused_read runs the 512-expert router concurrently; direct after standalone router
+             const bool counted_pub = routed;
+diff --git a/src/models/qwen4exp/kernels/dec_moe_host.cuh b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+index 5c13d7827298..f3e36bd529fb 100644
+--- a/src/models/qwen4exp/kernels/dec_moe_host.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_host.cuh
+@@ -10,7 +10,8 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
+         basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
+         std::exit(1);
+     }
+-    const dim3 grid((unsigned) dec_moe_route_blocks(a.n_tok, a.n_embd));
++    const bool plan_only = (a.mode == 1 && a.skip_xq && a.sh_gw == nullptr);
++    const dim3 grid((unsigned) (plan_only ? 1 : dec_moe_route_blocks(a.n_tok, a.n_embd)));
+     dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+     check("dec_moe_route");
+ }
+diff --git a/src/models/qwen4exp/kernels/dec_moe_kernels.cuh b/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
+index e34e238b8535..56615823db84 100644
+--- a/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
+@@ -114,11 +114,10 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
+     } else {
+         const long long i = (long long) (blockIdx.x - 1) * kDmThreads + tid;
+         const long long nv = (long long) a.n_tok * a.n_embd;
+-        void* xq = plan ? a.xq : a.xq_pub;
++        void* xq = (plan || a.skip_xq) ? a.xq : a.xq_pub;
+         if (i < nv) {   // n_embd is a multiple of 256: whole warps
+-            const float xi = a.x[i];
+-            if (plan || npeers > 0 || a.rows) q8_1_store(xi, (block_q8_1*) xq, i);
+-            if (pub && s_ncpu > 0) a.x_m[i] = xi;
++            if (!a.skip_xq && (plan || npeers > 0 || a.rows)) q8_1_store(a.x[i], (block_q8_1*) xq, i);
++            if (pub && s_ncpu > 0) a.x_m[i] = a.x[i];
+         }
+         if (plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
+             __shared__ float s_gp[kDmThreads / 32];
+diff --git a/src/platform/env.cpp b/src/platform/env.cpp
+index 2e5233bd63f5..69de2db40b93 100644
+--- a/src/platform/env.cpp
++++ b/src/platform/env.cpp
+@@ -139,6 +139,7 @@ constexpr EngineKnobSpec kEngineKnobs[] = {
+     {"BASALT_BM3_ZHA_POOL", nullptr, KnobKind::Int, INT_MIN, INT_MAX, 0.0, 0.0},
+     {"BASALT_BM3_ZHA_RECENT", nullptr, KnobKind::Int, INT_MIN, INT_MAX, 0.0, 0.0},
+     {"BASALT_BM3_ZHA_STICK", nullptr, KnobKind::Float, 0, 0, -1e9, 1e9},
++    {"BASALT_DEC_MOE_GLUE", nullptr, KnobKind::Bool, 0, 0, 0.0, 0.0},
+     {"BASALT_DF2_DYN_HEAD", nullptr, KnobKind::Bool, 0, 0, 0.0, 0.0},
+     {"BASALT_DFLASH2_GRAPH", nullptr, KnobKind::Bool, 0, 0, 0.0, 0.0},
+     {"BASALT_DFLASH2_HEAD", nullptr, KnobKind::Dflash2Head, 0, 0, 0.0, 0.0},
+diff --git a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+index 3f2d4a026da8..65069f4b1a1e 100644
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -945,6 +945,35 @@ int main(int argc, char** argv) {
+                 std::snprintf(what, sizeof what, "split route T=%d", T);
+                 report(what, l, bad2, (size_t) 6);
+             }
++            {   // split route with pre-quantized inline IEEE q8_1 (skip_xq: 1-CTA mode 1 + direct copy mode 2)
++                std::memset(h_rings + 5, 0, sizeof(K::DmRing));
++                std::memset(h_x + (size_t) 5 * MT * H, 0, (size_t) T * H * 4);
++                std::memset(h_xq + 5 * xq_stride, 0, xq_stride);
++                h_words[0] = h_words[16] = 0;
++                ck(cudaMemsetAsync(d_plan, 0xee, sizeof(K::DmPlan), s0), "memset");
++                ck(cudaMemcpyAsync(d_xq2, q2.data(), q2.size(), cudaMemcpyHostToDevice, s0), "pre-fill xq");
++                K::DmRouteArgs r1 = ra, r2 = ra;
++                r1.mode = 1; r1.skip_xq = true; r1.x = nullptr;   // mode 1 must not touch x when skip_xq is set
++                r2.mode = 2; r2.skip_xq = true; r2.xq_pub = nullptr;
++                K::dec_moe_route(r1, s0);
++                K::dec_moe_route(r2, s0);
++                ck(cudaStreamSynchronize(s0), "split route skip_xq");
++                K::DmPlan P2;
++                ck(cudaMemcpy(&P2, d_plan, sizeof P2, cudaMemcpyDeviceToHost), "plan");
++                const auto q3 = down((const uint8_t*) d_xq2, q1.size());
++                size_t bad_skip = std::memcmp(P.counts, P2.counts, sizeof P.counts) != 0;
++                for (int g = 0; g <= P.counts[0]; ++g)
++                    bad_skip += P.start[g] != P2.start[g] || (g < P.counts[0] && P.ptr[g] != P2.ptr[g]);
++                for (int e = 0; e < P.counts[1]; ++e) bad_skip += P.dst[e] != P2.dst[e] || P.tok[e] != P2.tok[e];
++                for (int i = 0; i < n; ++i) bad_skip += P.kind[i] != P2.kind[i];
++                bad_skip += std::memcmp(q3.data(), q2.data(), q2.size()) != 0;
++                bad_skip += std::memcmp(ring0.data(), h_rings + 5, ring0.size()) != 0;
++                if (nc > 0) bad_skip += std::memcmp(xm0.data(), h_x + (size_t) 5 * MT * H, xm0.size()) != 0;
++                if (np > 0) bad_skip += std::memcmp(xqm0.data(), h_xq + 5 * xq_stride, xqm0.size()) != 0;
++                bad_skip += h_words[0] != w0 || h_words[16] != w16;
++                std::snprintf(what, sizeof what, "split route skip_xq T=%d", T);
++                report(what, l, bad_skip, (size_t) 6);
++            }
+ 
+             // tail: new = grouped into parts by the device plan, then dec_moe_combine reading the tiers' rows
+             ck(cudaMemsetAsync(d_parts, 0xff, (size_t) K::kDmCap * H * 4, s0), "memset");
+diff --git a/tests/platform/env_test.cpp b/tests/platform/env_test.cpp
+index 03dc062aede3..9dd50e8aed8f 100644
+--- a/tests/platform/env_test.cpp
++++ b/tests/platform/env_test.cpp
+@@ -151,23 +151,23 @@ int main() {
+ 
+     // 9. Startup active overrides summary (silent when clean, deterministic when set).
+     unset_env(kVar);
+-    unset_env("BASALT_HC8_ATTN_Q8");
++    unset_env("BASALT_DEC_MOE_GLUE");
+     unset_env("BASALT_HC8_FFN_Q8");
+     env_bump_epoch_for_testing();
+     const std::string clean = active_engine_env_overrides();
+-    set_env("BASALT_HC8_ATTN_Q8", "0");
++    set_env("BASALT_DEC_MOE_GLUE", "0");
+     set_env("BASALT_HC8_FFN_Q8", "false");
+     set_env("BASALT_BF16_MMA", "1");
+     set_env("BASALT_QSA_DEC_TC", "1");
+     set_env("BASALT_NVFP4_VBIAS", "0");
+     const std::string active = active_engine_env_overrides();
+-    check(active.find("BASALT_HC8_ATTN_Q8=0") != std::string::npos &&
++    check(active.find("BASALT_DEC_MOE_GLUE=0") != std::string::npos &&
+           active.find("BASALT_HC8_FFN_Q8=false") != std::string::npos &&
+           active.find("BASALT_BF16_MMA=1") != std::string::npos &&
+           active.find("BASALT_QSA_DEC_TC=1") != std::string::npos &&
+           active.find("BASALT_NVFP4_VBIAS=0") != std::string::npos,
+           "active_engine_env_overrides lists user-set engine variables");
+-    unset_env("BASALT_HC8_ATTN_Q8");
++    unset_env("BASALT_DEC_MOE_GLUE");
+     unset_env("BASALT_HC8_FFN_Q8");
+     unset_env("BASALT_BF16_MMA");
+     unset_env("BASALT_QSA_DEC_TC");
+-- 
+2.56.1
+

@@ -42,8 +42,8 @@ paired with an INT8 (Q8_0) quantized per_layer_token_embd.weight Engram table:
            the Q8_0 Engram table and generating the 8-bit `hc8` hyper-connection section.
   Stage 4: Full cryptographic read-back verification (`convert.py --verify`) checking every section's
            2 MiB alignment + SHA-256 and every source tensor's SHA-256.
-  Stage 5: Generates auditable artifacts (`docs/basalt_ada_gsq_model_prep_manifest.json` and
-           `docs/basalt_ada_gsq_model_prep_report.md`) with an 8-point PASS/FAIL invariant checklist.
+  Stage 5: Generates auditable artifacts (`docs/reports/basalt_ada_gsq_model_prep_manifest_<sha>.json` and
+           `docs/reports/basalt_ada_gsq_model_prep_report_<sha>.md`) with an 8-point PASS/FAIL invariant checklist.
 
 Required inputs:
   --gguf <FILE.gguf>          GSQ-RCO shard-1 trunk GGUF (read-only)
@@ -62,8 +62,8 @@ Options:
   --name <NAME>               Explicit model name in meta (default: auto-derived from GGUF header + stem)
   --runner <manual|agent>     Record execution actor in audit report (default: manual)
   --workers <N>               Verification thread/worker count (default: 16)
-  --report <FILE.md>          Markdown audit report output (default: docs/basalt_ada_gsq_model_prep_report.md)
-  --manifest <FILE.json>      JSON audit manifest output (default: docs/basalt_ada_gsq_model_prep_manifest.json)
+  --report <FILE.md>          Markdown audit report output (default: docs/reports/basalt_ada_gsq_model_prep_report_<sha>.md)
+  --manifest <FILE.json>      JSON audit manifest output (default: docs/reports/basalt_ada_gsq_model_prep_manifest_<sha>.json)
   --dry-run                   Run Stage 1 + Stage 2 (`convert.py --dry-run`) and write pre-flight report without packing
   --skip-unit-tests           Skip converter unit test gate in Stage 2
   --force                     Overwrite existing `--out` .basalt file
@@ -179,7 +179,7 @@ DM_PAIRS = load_dm_pairs(basalt_dir / "src" / "models" / "qwen4exp" / "kernels" 
 
 g_trunk = GGUFFile(trunk_p)
 g_eng = GGUFFile(engram_p) if (engram_p and not no_ple) else None
-src_model = S.SourceModel([trunk_p] if g_eng is None else [trunk_p, engram_p])
+src_model = S.SourceModel([trunk_p] if g_eng is None else [trunk_p, engram_p], allow_missing_ple=no_ple)
 kv = g_trunk.metadata
 arch = kv.get("general.architecture")
 if arch != "qwen4exp":

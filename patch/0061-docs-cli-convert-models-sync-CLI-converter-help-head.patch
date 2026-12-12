@@ -1,0 +1,621 @@
+From dbb309db855b0cafa94bfb24f61e35e21e6c1542 Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Thu, 10 Dec 2026 23:09:54 +0000
+Subject: [PATCH 61/62] docs(cli,convert,models): sync CLI/converter help,
+ header comments, check scripts, and v20 docs
+
+---
+ AGENTS.md                                     |  2 +-
+ CONTRIBUTING.md                               |  8 ++---
+ README.md                                     | 11 ++++---
+ docs/building.md                              |  7 ++--
+ docs/model-file/qwen38-flash-next.md          | 14 ++++++++
+ docs/models/bailingmoe3.md                    |  4 +--
+ docs/models/qwen38-flash-next.md              | 25 +++++++++-----
+ include/basalt/kernels/iq_kernels.hpp         | 12 +++----
+ include/basalt/kernels/native_mmvq.hpp        |  5 ++-
+ .../models/qwen4exp/kernels/dense_tc.hpp      |  4 +--
+ .../qwen4exp/kernels/s2_expert_grouped.hpp    | 13 +++-----
+ include/basalt/models/qwen4exp/options.hpp    |  8 ++---
+ serve/tests/test_config.py                    |  2 +-
+ src/models/qwen4exp/flags.cpp                 |  2 +-
+ .../qwen4exp/kernels/s2_expert_grouped.cu     |  7 ++--
+ src/program/cli/help.cpp                      | 33 +++++++++++++------
+ tests/kernels/iq_multi_parity.cpp             |  4 +--
+ tests/kernels/mmvq_multi_parity.cpp           |  3 +-
+ tools/convert/convert.py                      | 33 ++++++++++---------
+ 19 files changed, 115 insertions(+), 82 deletions(-)
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 7db7690593b2..a7de319aea3a 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -1,6 +1,6 @@
+ # AGENTS.md
+ 
+-Basalt is a local inference engine built for NVIDIA Blackwell (sm_120) on Linux and Windows x64. A model runs on one Blackwell GPU, optionally with more GPUs as peer expert tiers, and, for the mixture-of-experts models, system RAM holding the rest (a dense model runs fully on one GPU). The C++/CUDA engine is in `src/` and `include/`, each model's own code under `src/models/<model>`, and the Python server with an OpenAI- and Anthropic-compatible API is in `serve/`.
++Basalt-Ada is a local inference engine targeting NVIDIA Ada Lovelace (`sm_89`) alongside upstream Blackwell (`sm_120`) paths on Linux and Windows x64. A model runs on one GPU, optionally with more GPUs as peer or split tiers, and, for mixture-of-experts models, system RAM and NVMe SSD holding colder experts (a dense model runs on one GPU). The C++/CUDA engine is in `src/` and `include/`, each model's own code under `src/models/<model>`, and the Python server with an OpenAI- and Anthropic-compatible API is in `serve/`.
+ 
+ ## Rules
+ 
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index 72d329f039d2..dc68693fa60f 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -1,10 +1,10 @@
+-# Contributing to Basalt
++# Contributing to Basalt-Ada
+ 
+-Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below exists to keep its models fast and correct on that one target.
++Basalt-Ada adapts Basalt (NVIDIA Blackwell `sm_120`) for NVIDIA Ada Lovelace (`sm_89`) GPUs while keeping shared abstractions clean across Linux and Windows x64.
+ 
+ ## Scope
+ 
+-- **CUDA on Blackwell (sm_120) only.** No ROCm/HIP, no AMD, no Intel/SYCL/oneAPI, no Apple/Metal, no CPU-only main path (a CPU fallback is fine where the GPU path is the default, like the experts held in RAM or `--vision cpu`), and no older NVIDIA architectures (Hopper sm_90 and earlier). No compatibility layers or `#if` branches for them. Pull requests adding another backend or architecture will be closed.
++- **CUDA on NVIDIA Ada Lovelace (`sm_89`) and Blackwell (`sm_120`).** No ROCm/HIP, no AMD, no Intel/SYCL/oneAPI, no Apple/Metal, and no CPU-only main path (a CPU tier or fallback is fine where the GPU path is the default, like experts held in RAM or `--vision cpu`).
+ - **Linux and Windows x64 are both supported.** CI compiles and CPU-tests Windows on every pull request. Windows-only issues get a `windows` label.
+ - **Engine code is platform-neutral.** No OS or compiler names and no raw OS calls outside the platform layer; a missing seam is added there with a Linux and a Windows body. See [platforms](docs/platforms.md).
+ - **Engine log lines carry their level.** A line to stderr goes through `include/basalt/log.hpp` (`basalt::log::info`, `warn` or `error`), which writes `basalt <area>: [warning: |error: ]<text>`; the server and the terminal read the level from that marker and never from the words. A warning is a fallback or a lost function, an error is a failure or a refusal, everything else is info. `tools/check_stderr_logging.sh` fails when engine code names stderr anywhere else. Lines are terse facts (what was decided, its value, at most the flag to change it), and the text of lines the server parses does not change.
+@@ -12,7 +12,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
+ - **One fast path.** No per-user tuning flags or alternative kernels selected at run time. A change that wins replaces the old path; a change that doesn't win isn't merged. A/B and diagnostic flags are off by default and are not documented as settings. User-facing settings are limited to model, context, multi-GPU and serving options.
+ - **No shims and no dead code.** A removed or renamed flag, option, field or code path is simply gone: no alias, no fallback, no "was retired" message. The normal unknown-flag error covers it. Code nothing uses is deleted in its own commit.
+ - **Defaults are measured.** A default, or an automatic pick that replaces one, changes only after a measured run on hardware where it is picked.
+-- **No environment-variable knobs.** Everything the engine reads is a command-line flag or a config entry; diagnostics (profiling, timing, logs) are flags too, off by default.
++- **Latched platform environment overrides only.** User-facing settings are command-line flags or config entries. Any diagnostic or A/B `BASALT_*` override must be read once at startup through `include/basalt/platform/env.hpp` (`basalt::platform::env_*_latched`, or `serve/engine/env.py` in Python) — never via raw `std::getenv` / `_dupenv_s` in model or kernel code — and registered in `src/platform/env.cpp` so active overrides are logged at startup (`basalt env: active overrides: ...`).
+ - **Decode comes first.** A prefill gain never costs decode speed; every prefill change shows a decode number too.
+ 
+ ## Code structure
+diff --git a/README.md b/README.md
+index 44d1e0c03797..54680d511032 100644
+--- a/README.md
++++ b/README.md
+@@ -26,7 +26,7 @@ A model's attention/recurrent trunk, dense layers, KV cache, drafter, and hottes
+ ### What Basalt-Ada Adds
+ - **Native `sm_89` CUDA Kernels:** Ada-tuned zero-copy VRAM MMQ prefill (`LDG` weight pointers), IEEE-exact fused SwiGLU-MMQ quantization, register-cached prompt router, fused `N=2048/NE=256/K=8` verify router, DP4A/MMA MoE decode, fused GDN/QSA/MLA/KDA paths, `Q6_K/Q6_K` decode pair, and bit-exact multi-token AVX2 `Q6_K` CPU dot products.
+ - **Extended Model Support:**
+-  - **Qwen4-35B-A3B (`qwen4exp`):** Dynamic geometry (`HV=32`), 160M-row `Q5_1` Engram/PLE streaming from NVMe, **DFlash2** block-diffusion drafting (`--drafter dflash2 --spec 8` with mapped `Q8_0` listed draft-vocab head + 1,024-entry dynamic context ring, online-calibrated adaptive confidence window, and async CPU/GPU draft overlap) plus `Q8_0` MTP, dynamic GPU Vision, and 1M native context.
++  - **Qwen4-35B-A3B (`qwen4exp`):** Dynamic geometry (`HV=32`, `top_k=8`), 160M-row Engram/PLE streaming with shared `--ple-model` packs (`--ple-io auto`, 4M-row cache), `--kv nvfp4` (`576 B/cell` + `--qsa-idx fp8` `144 B/block`), **DFlash2** block-diffusion drafting (`--drafter dflash2 --spec 8`, including dual-slot 16-row verify windows under `--parallel 2`) plus `Q8_0` MTP, dynamic GPU Vision, and 1M native context.
+   - **Qwen3.6-35B-A3B-MTP (`qwen35moe`):** `HV=32` GDN prefill/decode, MTP drafting, `--kv k8v4`, `--zha` sparse far-KV decode, and dynamic GPU Vision.
+   - **Ling-3.2-Air (`bailingmoe3`):** 124B total / 5.1B active hybrid KDA + MLA-ZHA model with mixed per-layer expert quantizations, MTP drafting, and dynamic Vision (`ling3vl`).
+ - **Elastic VRAM KV + `k8v4` on 12 GB Cards:** Elastic KV dynamically trades VRAM expert slots for KV cells as context grows, allowing **Qwen4-35B-A3B `UD-Q5_K_XL` (41.8 GiB)** to run **512K context + dynamic GPU Vision** on a single 12 GB RTX 4070 SUPER (`--kv k8v4`).
+@@ -40,8 +40,8 @@ Basalt-Ada ships **9 built-in architectures** (select with `-DBASALT_MODELS=...`
+ 
+ | Model Family | Arch ID | Tested / Supported Packs &amp; Formats | Native Context | KV Modes | Speculative Drafting | Vision | Guide |
+ | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+-| **Qwen4-35B-A3B** | `qwen4exp` | Unsloth `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q8_0` + `DFlash2` / `Q8_0` MTP | 1,048,576 | `fp16`, `int8`, `k8v4`, `q4_0` | DFlash2 / MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
+-| **Qwen3.8-Flash-Next** | `qwen4exp` | `NVFP4-DQ6_K`, `GSQ-RCO`, Unsloth `UD-*`, `Q8_0` | 262,144 (YaRN+) | `fp16`, `int8`, `k8v4`, `q4_0` | MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
++| **Qwen4-35B-A3B** | `qwen4exp` | `GSQ-RCO`, `UD-IQ4_XS`, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q8_0` + `DFlash2` / `Q8_0` MTP | 1,048,576 | `fp16`, `int8`, `k8v4`, `nvfp4`, `q4_0` | DFlash2 / MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
++| **Qwen3.8-Flash-Next** | `qwen4exp` | `NVFP4-DQ6_K`, `GSQ-RCO`, Unsloth `UD-*`, `Q8_0` | 262,144 (YaRN+) | `fp16`, `int8`, `k8v4`, `nvfp4`, `q4_0` | MTP (`--spec 8`) | Image + Video | [guide](docs/models/qwen38-flash-next.md) |
+ | **Qwen3.6-35B-A3B-MTP** | `qwen35moe` | GGUF (`UD-IQ4_NL`, `Q4_K_M`, etc.) + MTP + `mmproj` | 262,144 | `fp16`, `int8`, `k8v4`, `q4_0` | MTP | Image | — |
+ | **Ling-3.2-Air** (124B-A5.1B) | `bailingmoe3` | GGUF (`IQ1_M`, `IQ2_XXS`, `IQ2_S`, `Maya-S`) | 262,144 | `fp8`, `fp16` | MTP | Image | [guide](docs/models/bailingmoe3.md) |
+ | **Inkling 2 Mini** (series) | `inkling2` | `NVFP4-MX8`, `UD-Q4_K_XL`, `GSQ-RCO`, `Caveling`, `Ember`, `Swift`, `Unbound-v3` | 1,048,576 | `fp16`, `fp8`, `int8`, `nvfp4` | DSpark / DFlash 2 | Image | [guide](docs/models/inkling2.md) |
+@@ -65,18 +65,19 @@ Basalt-Ada ships **9 built-in architectures** (select with `-DBASALT_MODELS=...`
+ Run from an **x64 Native Tools Command Prompt** (or after calling `vcvars64.bat`):
+ 
+ ```powershell
+-git clone https://github.com/KurrynDev13/Basalt-Ada && cd Basalt-Ada
++git clone https://github.com/D0ot/Basalt-Ada && cd Basalt-Ada
+ 
+ cmake -S . -B build-ada -G Ninja `
+   -DCMAKE_BUILD_TYPE=Release `
+   -DCMAKE_CUDA_ARCHITECTURES=89 `
++  -DBASALT_VERSION=0.5.7-v20 `
+   "-DBASALT_MODELS=qwen4exp;qwen35moe;bailingmoe3;inkling2"
+ 
+ cmake --build build-ada -j
+ pip install -r requirements.txt
+ ```
+ 
+-> Use `-DBASALT_MODELS=all` to compile every architecture. On Linux, omit `-G Ninja` (or keep it if `ninja` is installed). Binaries are placed in `bin/` (`basalt.exe`, `basalt-bench.exe`, `basalt-probe.exe`, `basalt-vision.exe`).
++> Use `-DBASALT_MODELS=all` to compile every architecture, and optional `-DBASALT_VERSION=<ver>` to stamp a custom build version reported by `--version` across `basalt`, `basalt-bench`, `basalt-probe`, and `basalt-vision` (placed in `bin/`).
+ 
+ ---
+ 
+diff --git a/docs/building.md b/docs/building.md
+index 6772ceec2c82..c18c078e552e 100644
+--- a/docs/building.md
++++ b/docs/building.md
+@@ -13,7 +13,7 @@ The build commands are in the [README](../README.md). Windows: [platforms](platf
+ The build fetches nothing. The ggml and llama.cpp parts Basalt uses (quantization formats, CPU dot products, MMQ) are in `src/` and
+ `include/basalt/ggml/`, under the MIT licence in `THIRD_PARTY_LICENSES`.
+ 
+-`-DWERROR=ON` makes project warnings errors (CI sets it on Linux).
++`-DWERROR=ON` makes project warnings errors (CI sets it on Linux). `-DBASALT_VERSION=<string>` overrides the default CMake project version stamped into `basalt --version`, `basalt-bench --version`, `basalt-probe --version`, and `basalt-vision --version`.
+ 
+ ## Building only some models
+ 
+@@ -22,12 +22,15 @@ all: its C++ and CUDA sources, its kernels and its tests are skipped, which is m
+ 
+ | Model | Id |
+ | --- | --- |
+-| Qwen3.8-Flash-Next | `qwen4exp` |
++| Qwen4-35B-A3B / Qwen3.8-Flash-Next | `qwen4exp` |
+ | DeepSeek-V4.1-Flash | `deepseek41` |
+ | Qwen3.8-27B | `qwen35` |
++| Qwen3.6-35B-A3B-MTP | `qwen35moe` |
+ | Hy4-flash | `hy4flash` |
+ | Inkling 2 Mini | `inkling2` |
+ | ERNIE-5.5-Flash | `ernie55` |
++| Gemma 4 | `gemma4` |
++| Ling-3.2-Air | `bailingmoe3` |
+ 
+ ```sh
+ cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next only
+diff --git a/docs/model-file/qwen38-flash-next.md b/docs/model-file/qwen38-flash-next.md
+index 59f558322772..d7bfec1c6276 100644
+--- a/docs/model-file/qwen38-flash-next.md
++++ b/docs/model-file/qwen38-flash-next.md
+@@ -53,3 +53,17 @@ hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6 --local-dir
+ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-NVFP4.basalt --checkpoint fp4-local \
+     --out Qwen3.8-FN-FP4-Local.basalt --name "Qwen3.8-Flash-Next FP4-Local"
+ ```
++
++## Qwen4-35B-A3B shared-PLE (`--no-ple`) & DFlash2 grafting (`--into`)
++
++When storing several trunk quantizations of **Qwen4-35B-A3B** (`GSQ-RCO`, `UD-IQ4_XS`, `UD-Q4_K_XL`, `UD-Q5_K_XL`), pass `--no-ple` during conversion to omit `per_layer_token_embd.weight` from each trunk pack and share one standalone PLE file at runtime via `--ple-model PLE-Q8_0.basalt`:
++
++```sh
++python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
++    --mmproj mmproj-BF16.gguf --mtp-source mtp-Q8_0.gguf --no-ple \
++    --out Qwen4-35B-A3B-UD-Q4_K_XL.basalt
++
++# Graft RadixArk's DFlash2 block drafter in place (reversible via --roll-back)
++python3 tools/convert/convert.py --into Qwen4-35B-A3B-UD-Q4_K_XL.basalt \
++    --dflash2 Qwen4-35B-A3B-Dflash2 --undo-dir undo_dflash2
++```
+diff --git a/docs/models/bailingmoe3.md b/docs/models/bailingmoe3.md
+index 9974b2f4269e..191ee775e77e 100644
+--- a/docs/models/bailingmoe3.md
++++ b/docs/models/bailingmoe3.md
+@@ -117,7 +117,7 @@ Phase 4 adds:
+ ### Phase 5 — Opt-in Dynamic MLA-ZHA Leaves (`BASALT_BM3_ZHA`)
+ 
+ For 128k–262k context on 12 GiB VRAM, exact `--kv fp8` across all 7 MLA layers takes `1,008 MiB` VRAM at 262k. Phase 5 adds opt-in **Dynamic MLA-ZHA Leaves**:
+-- **Calibration (`tools/calibrate_zha_mla.py`):** extracts `blk.{l}.attn_k_b.weight` for the 7 MLA layers (`5,11,17,23,29,35,41`), computes SVD reference vectors in `c_KV` space, and writes a `.zhar` profile (pre-calibrated: [ling-3.2-air-mla.zhar](file:///d:/Basalt-Ada/data/profiles/ling-3.2-air-mla.zhar)).
++- **Calibration (`tools/calibrate_zha_mla.py`):** extracts `blk.{l}.attn_k_b.weight` for the 7 MLA layers (`5,11,17,23,29,35,41`), computes SVD reference vectors in `c_KV` space, and writes a `.zhar` profile (pre-calibrated: [ling-3.2-air-mla.zhar](../../data/profiles/ling-3.2-air-mla.zhar)).
+ - **Dynamic Host Leaves + VRAM Pool (`zha_mla.cu`, `zha_mla_state.cpp`):** stores compressed FP8 leaves (`576` B/tok/layer) in dynamically growing 64k pinned host steps (`252 MiB` at ≤64k → `504 MiB` at 128k → `1,008 MiB` at 262k), keeps a `1,728`-row VRAM ring + `384`-chunk clock-cache pool + dynamic `1,024`-chunk VRAM summaries (`~192 MiB` VRAM at 262k, saving `~816 MiB` vs exact FP8) with VMM demand-mapped prompt scoring scratch (`0 MiB` during decode).
+ - **Opt-in Environment Variables:**
+   - `BASALT_BM3_ZHA=d:\Basalt-Ada\data\profiles\ling-3.2-air-mla.zhar`
+@@ -211,7 +211,7 @@ Wired `ExpertTier::publish_held()` + `held_tabs()` into `group_router_select_f32
+ `Ling-3.2-Air` (`BailingMoeV3VL`) uses a 27-layer `qwen3_moe_vit` vision tower (`hidden=1152`, `ffn=4304`, `heads=16`, `patch=16`, `merge=2`) with a `ling3vl` projector (`mm.input_norm` + `4608 -> 2560` GELU-erf + `2560 -> 2560`):
+ - **Pack & Converter (`tools/convert/arch/bailingmoe3.py`, `tools/convert/convert.py`):** bundles the projector GGUF as `vision/mmproj` via `--into PACK.basalt --mmproj FILE.gguf --undo-dir DIR`.
+ - **Encoder (`src/vision/encoder_cuda.cu`):** adds `ling3vl` merger dimensions and F16-to-BF16/F32 weight staging alongside dynamic VRAM borrowing from `ExpertTier` (`shrink` / `lend` / `reclaim` / `grow`).
+-- **M-RoPE (`mla.cu`, `zha_mla.cu`, `session.cpp`):** implements `[24 H/W interleaved, 8 T]` 3D rotary positions (`rope.dimension_sections = [8, 12, 12, 0]`) across both exact and MLA-ZHA KV paths plus `rope_delta_` tracking for post-image text and MTP, and sets `in_engine_vision = True` in [serve/models/bailingmoe3.py](file:///d:/Basalt-Ada/serve/models/bailingmoe3.py).
++- **M-RoPE (`mla.cu`, `zha_mla.cu`, `session.cpp`):** implements `[24 H/W interleaved, 8 T]` 3D rotary positions (`rope.dimension_sections = [8, 12, 12, 0]`) across both exact and MLA-ZHA KV paths plus `rope_delta_` tracking for post-image text and MTP, and sets `in_engine_vision = True` in [serve/models/bailingmoe3.py](../../serve/models/bailingmoe3.py).
+ - **Verification:** `bailingmoe3_kernels_parity` (`41/41`, including `mla_mrope_3d_parity: max_err=3.8e-7`), `bailingmoe3_meta_test`, `bailingmoe3_math_test`, and end-to-end `--vision --spec 3 --draft-experts 64 --route-prior 0.08` on a synthetic 256×256 PNG (encoded 64 rows in `305 ms`, accurately identifying `"A red circle on the left"` and `"A blue square on the right"`).
+ 
+ 
+diff --git a/docs/models/qwen38-flash-next.md b/docs/models/qwen38-flash-next.md
+index 449846434ef0..ffb9059d64f7 100644
+--- a/docs/models/qwen38-flash-next.md
++++ b/docs/models/qwen38-flash-next.md
+@@ -1,7 +1,6 @@
+-# Qwen3.8-Flash-Next
++# Qwen4-35B-A3B & Qwen3.8-Flash-Next (`qwen4exp`)
+ 
+-Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and
+-quality: [precision](../precision/qwen38-flash-next.md).
++Both **Qwen4-35B-A3B** (`HV=32`, `top_k=8`, 160M-row PLE/Engram, 1M native context) and **Qwen3.8-Flash-Next** (`HV=48`, `top_k=10`, 256K native context) share the `qwen4exp` adapter and run with `basalt serve PACK`. What they support next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen38-flash-next.md).
+ 
+ ## Pack
+ 
+@@ -17,8 +16,8 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
+ 
+ ## Memory
+ 
+-- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`
+-  and `k8v4` trade precision for VRAM ([precision](../precision/qwen38-flash-next.md#measured-costs)).
++- **Context & KV:** `--max-context`, default 8,192. `--kv fp16` (default), `int8` (1,056 B/cell), `k8v4` (816 B/cell: INT8 K + rotated Q4_0 V), `nvfp4` (576 B/cell unrotated E2M1 + UE4M3 on QSA and MTP; compatible with `--kv-resident`), and `q4_0` trade precision for VRAM ([precision](../precision/qwen38-flash-next.md#measured-costs)). `--qsa-idx auto|fp8|fp32` selects QSA sparse-indexer pooled key storage (`fp8` uses 144 B/block vs 512 B/block in `fp32`; `auto` defaults to `fp32` unless `BASALT_QSA_IDX_FP8=1`).
++- **PLE / Engram table:** `--ple-model FILE` reads `per_layer_token_embd.weight` from a shared `.basalt` or `.gguf` file so multiple trunk quantizations converted with `--no-ple` can share one table. `--ple-io auto` (Qwen4's default) mmaps the table in RAM when room remains above the reserve after placing experts, else falls back to `direct` 4 KiB reads with `--ple-row-cache 4194304` (`~544 MiB` for `Q8_0`).
+ - **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
+   conversation changes ([adaptive tier](../configuration/adaptive.md)).
+ - **RAM:** before the RAM copy, the checkpoint blocks of every slot are allocated (page-locked, so a checkpoint saves and
+@@ -56,10 +55,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
+ 
+ ## Drafting
+ 
+-On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the last accepted token plus up to 7 drafts).
+-`--spec 0` turns it off. `--suffix-draft` (default 3) also fills a window from an earlier repeat in the context. Output is exactly
+-plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
+-and prose least.
++On when the pack carries a **DFlash2** (`dflash2/*`) or **MTP** (`mtp/*`) drafter. `--drafter auto|dflash2|mtp` selects the drafter (`auto` prefers `dflash2` on single-GPU runs when attached, else `mtp`). `--spec N` sets the verify window (default 8: the last accepted token plus up to 7 drafts; `--spec 0` disables drafting). With `dflash2` and `--parallel 2 --spec 8` on 8-expert packs (`Qwen4-35B-A3B`), two concurrent 8-row blocks verify together in a single 16-row pass (`16 * 8 = 128 <= kDmCap`). `--suffix-draft` (default 3) also proposes tokens from earlier context repeats. Output under greedy or exact sampling matches plain decoding ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)).
+ 
+ ## Parallel slots
+ 
+@@ -76,6 +72,17 @@ Off by default. `--relaxed-drafting`, `--route-prior` and `--route-tail-skip` ea
+ warning. What they do and what they cost: [precision](../precision/qwen38-flash-next.md#relaxed-drafting); the two routing flags
+ work the same on every MoE model ([quality](../precision/quality.md#lossy-routing-flags)).
+ 
++## Diagnostic & Ablation Overrides (`sm_89`)
++
++Latched once at process start (`basalt env: active overrides: ...` on stderr when set):
++- `BASALT_DEC_MOE_GLUE=0|1` (default `1`): when Half-1 writes inline IEEE `q8_1` (`v_.nat_xq_`), fuse CUDA0 VRAM expert group planning into the gate/up launch (`dec_moe_glue`) with side-stream `mode=2` ring publication; `0` uses standalone `dec_moe_route` (`DmRouteArgs::skip_xq` reuses `v_.nat_xq_` without double quantization).
++- `BASALT_HC8_FFN_Q8=0|1` (default `1`) and `BASALT_HC8_ATTN_Q8=0|1` (default `1`): inline `block_q8_1` activation quantization inside Half-1 (`can_gr1_q8` / `can_hcf1_q8` via `hc8_gr` `hc8_up_q8` or `hc_fused_a3b`) and Half-0 (`gr0_q8`).
++- `BASALT_HC_FUSED=auto|0|1` and `BASALT_HC_FFN=auto|0|1`: Half-0 / Half-1 persistent `hc_fused_read` (`hc_fused` / `hc_fused_a3b`). `auto` enables on `sm_90+` or `>= 96`-SM `sm_89` GPUs (staying off on 46-SM RTX 4070 where high-occupancy `hc8_gr` runs); setting `BASALT_HC_FFN=1` enables Half-1 `hc_fused_read` independently of `BASALT_HC_FUSED`.
++- `BASALT_QSA_PREFILL_FP32=auto|0|1|<blocks>`: `--qsa-idx fp32` prefill scorer depth threshold (`auto` switches from BF16 MMA to 3xTF32 at 4,096 blocks / 262,144 tokens).
++- `BASALT_QSA_DEC_TC=0|1` (default `0`) and `BASALT_BF16_MMA=0|1` (default `0`): opt-in `sm_89` FP32-accumulated Tensor Core paths for decode/verify QSA and multi-row BF16 projections (default `0` preserves bitwise IEEE FP32 references).
++- `BASALT_NVFP4_VBIAS=0|1` (default `1`): `16x` exponent bias on `--kv nvfp4` V micro-block scales (`0` opts out).
++- Do not pass `--profile` during throughput A/B runs: `--profile` disables side-stream forks (`sh_fork`, `pk_ring`, `dec_moe_glue`) and PDL to isolate per-stage timers.
++
+ ## Limits
+ 
+ - **Two-card idle sleep** can drop the second card's experts until restart (seen at context 8,192 without elastic KV, not at 64K or
+diff --git a/include/basalt/kernels/iq_kernels.hpp b/include/basalt/kernels/iq_kernels.hpp
+index 97c73235acdd..d8a71d39366d 100644
+--- a/include/basalt/kernels/iq_kernels.hpp
++++ b/include/basalt/kernels/iq_kernels.hpp
+@@ -118,17 +118,15 @@ void native_grouped_set_mma_hint(bool on);
+ /// kernel (bitwise the same; not with v1).  Set before graph capture.
+ void native_grouped_set_gu2(int mode);
+ 
+-/// The bench only: the kernel layout (EXP_MODE values; -1 = the environment's) and the phase
+-/// (0 all, 1 gate/up + SwiGLU + quantize, 2 down).
++/// The bench only: select the kernel layout (-1 = default) and phase (0 all, 1 gate/up + SwiGLU + quantize, 2 down).
+ void native_expert_set_mode(int mode, int phase);
+ /// `iq_mmvq` and `native_expert_grouped` decode each weight part once and apply it to every column / entry;
+-/// true selects the older kernels that decode it again per column (OLD_IQ_MMVQ=1 at startup).  Both give
+-/// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.
++/// true selects the older per-column reference kernels for parity tests.  Both give bitwise the same results.
++/// Set before graph capture; captured graphs keep the kernels they captured.
+ void iq_set_old_kernels(bool old);
+ bool iq_old_kernels();
+-/// MMVQ_MMA=1 (read at startup; the setter overrides it, for tests): `iq_mmvq`'s IQ3_S calls of 2..8 columns
+-/// with n_in % 512 == 0 run on int8 tensor cores where the device has them (int8 MMA), never with the old kernels;
+-/// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.
++/// Toggle int8 tensor-core `iq_mmvq` for IQ3_S calls of 2..8 columns with n_in % 512 == 0 where the device has
++/// int8 MMA (never combined with `iq_set_old_kernels(true)`); bitwise the same results.  Set before graph capture.
+ void iq_set_mmvq_mma(bool on);
+ bool iq_mmvq_mma();
+ /// Whether the current device runs the tensor-core kernel.
+diff --git a/include/basalt/kernels/native_mmvq.hpp b/include/basalt/kernels/native_mmvq.hpp
+index 3e1b65f828ec..6949a94905f4 100644
+--- a/include/basalt/kernels/native_mmvq.hpp
++++ b/include/basalt/kernels/native_mmvq.hpp
+@@ -33,9 +33,8 @@ std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
+ void native_mmvq_set_multi_exact(bool exact);
+ bool native_mmvq_multi_exact();
+ 
+-// MMVQ_MMA=1 (read at startup; the setter overrides it, for tests): ncols > 1 IQ4_XS calls in exact mode
+-// run on int8 tensor cores where the device has them (int8 MMA), every column still bitwise equal to a
+-// single-column call. Set before graph capture; captured graphs keep the kernels they captured.
++// Toggle int8 tensor-core execution for ncols > 1 IQ4_XS calls in exact mode where the device supports
++// int8 MMA, keeping every column bitwise equal to a single-column call. Set before graph capture.
+ void native_mmvq_set_mma(bool on);
+ bool native_mmvq_mma();
+ // Whether the current device runs the tensor-core kernel.
+diff --git a/include/basalt/models/qwen4exp/kernels/dense_tc.hpp b/include/basalt/models/qwen4exp/kernels/dense_tc.hpp
+index 78ce2cc3de4a..c76b682cc147 100644
+--- a/include/basalt/models/qwen4exp/kernels/dense_tc.hpp
++++ b/include/basalt/models/qwen4exp/kernels/dense_tc.hpp
+@@ -14,8 +14,8 @@
+ // fixed by the shape (n_in, n_out) alone, so a column's value does not depend on how many columns ride along or where
+ // it sits.
+ //
+-// Weights are the GGUF row-major blocks; x_q8_1 holds ncols (1..8) columns of n_in / 32 q8_1 blocks.  n_in must be a
+-// multiple of 512, x_q8_1 16-byte aligned.  Needs thread-block clusters.
++// Weights are the GGUF row-major blocks; x_q8_1 holds ncols (1..16) columns of n_in / 32 q8_1 blocks.  n_in must be a
++// multiple of 512, x_q8_1 16-byte aligned.  Runs the 3-stage cp.async kernel on sm_89 and TMA/clusters on sm_90+.
+ #pragma once
+ 
+ #include <cstddef>
+diff --git a/include/basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp b/include/basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp
+index cd906b14dff9..aaad2909c5b9 100644
+--- a/include/basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp
++++ b/include/basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp
+@@ -105,14 +105,11 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
+                         int32_t* ent_tok, void* stream,
+                         const unsigned long long* ptr_table = nullptr, uint32_t* hit_counts = nullptr);
+ /// The per-hit kernels (`moe_hit_grouped_s2`, `_dev`, `_multi`) and the grouped ones (`moe_grouped_s2`)
+-/// were rewritten with bitwise-identical outputs: conflict-free staged activations, `hx` once per chunk, wide loads,
+-/// two rows per warp.  The previous kernels stay for A/B: `OLD_GROUPED=1` in the environment selects them,
+-/// and so does `moe_grouped_select_old(1)`; `0` forces the new ones, `-1` returns to the environment.  The environment
+-/// variable is read once, on first use; the kernel choice is made at each launch (so a captured graph keeps the
+-/// kernels chosen at capture).  Use `moe_grouped_select_old` to switch at runtime.  `GROUPED_PAIR_MIN_HITS=N`
+-/// (read once too) keeps the previous per-hit kernels below N hits of capacity; a forced choice overrides it.  The
+-/// new kernels also need 4-byte aligned activations and scratch, and the per-hit ones an 8-byte aligned arena and
+-/// slot size; otherwise the previous kernels run.
++/// run two rows per warp with staged activations, wide loads, and `hx` summed once per chunk, producing
++/// bitwise-identical outputs to the previous one-warp-per-row kernels.  `moe_grouped_select_old(1)` selects the
++/// previous kernels for parity tests (`0` or `-1` selects the default two-row-per-warp path).  The choice is read at
++/// each launch (captured graphs keep the kernels chosen at capture).  The default kernels require 4-byte aligned
++/// activations/scratch (and 8-byte aligned arena/slot size on per-hit calls), falling back automatically otherwise.
+ void moe_grouped_select_old(int old);
+ /// Which kernels the last call of the entry points above launched: 1 = new, 0 = previous, -1 = none since the
+ /// previous query (the query clears it).  For the parity test, which must know the path it compared was taken.
+diff --git a/include/basalt/models/qwen4exp/options.hpp b/include/basalt/models/qwen4exp/options.hpp
+index 218e375b0589..7aae9208acd7 100644
+--- a/include/basalt/models/qwen4exp/options.hpp
++++ b/include/basalt/models/qwen4exp/options.hpp
+@@ -59,12 +59,12 @@ struct Options : CommonOptions {
+     int64_t vram_segment_mib = 512;
+     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
+     int64_t prefill_chunk = 0;
+-    /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk
+-    /// routes to is streamed once per chunk, so a bigger chunk streams fewer bytes per token (the "ubatch" effect).
++    /// `--prefill auto`: the largest chunk (up to 65536 when streaming experts, 16384 when all fit in VRAM) whose
++    /// buffers the expert cache can lend.  Every expert a chunk routes to is streamed once per chunk.
+     bool prefill_auto = false;
+     bool prefill_given = false;   // --prefill on the command line
+-    /// Opt-in: the largest chunk `--prefill auto` may take - 8192 by default; `--prefill auto:16384` or
+-    /// `auto:32768` lets it go further, never past the context
++    /// Ceiling for `--prefill auto:N` (`8192`, `16384`, `32768`, or `65536`; bare `auto` sets `prefill_auto_fit`
++    /// with a `65536` ceiling), never past the context.
+     int64_t prefill_auto_max = 8192;
+     bool prefill_auto_fit = false;   // a bare `auto`: the ceiling is what the lend can fund (see auto_ceiling)
+     /// Validation: batch only positions [0, P) and run the rest of the prompt through the token path (teacher-forced),
+diff --git a/serve/tests/test_config.py b/serve/tests/test_config.py
+index a7fa7e340124..1ad2b9ab64ff 100644
+--- a/serve/tests/test_config.py
++++ b/serve/tests/test_config.py
+@@ -611,7 +611,7 @@ class EveryOption(unittest.TestCase):
+         known = engine_flags_of(engine_bin)
+         self.assertEqual(known, set(flags))
+         for flag, takes_value in flags.items():
+-            if flag == "--help":                           # the server answers its own help
++            if flag in ("--help", "--version"):            # the server/CLI answers help and version directly
+                 continue
+             if flag[2:] in server:                         # the server's own: --model, --vision, ...
+                 with self.assertRaises(ValueError, msg=flag):
+diff --git a/src/models/qwen4exp/flags.cpp b/src/models/qwen4exp/flags.cpp
+index ee3ea73ca474..7f01196b8483 100644
+--- a/src/models/qwen4exp/flags.cpp
++++ b/src/models/qwen4exp/flags.cpp
+@@ -17,7 +17,7 @@
+ namespace basalt::models::qwen4exp {
+ namespace {
+ constexpr float kRelaxedDraftingDefault = 0.5f;
+-constexpr int kTopK = 10;                // the routed experts per token
++constexpr int kTopK = 10;                // upper bound on routed experts per token (10 on Flash-Next, 8 on Qwen4-35B)
+ constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log probability
+ }  // namespace
+ 
+diff --git a/src/models/qwen4exp/kernels/s2_expert_grouped.cu b/src/models/qwen4exp/kernels/s2_expert_grouped.cu
+index 0da9ffd8a026..679df0364256 100644
+--- a/src/models/qwen4exp/kernels/s2_expert_grouped.cu
++++ b/src/models/qwen4exp/kernels/s2_expert_grouped.cu
+@@ -199,7 +199,7 @@ __global__ void down_kernel(const uint8_t* __restrict__ blob_base, const int32_t
+     if (lane == 0) out[(size_t) dst_index[h] * H + r] = s;
+ }
+ 
+-// ---- THE SAME INTEGERS FROM FEWER INSTRUCTIONS.  `OLD_GROUPED=1` keeps the kernels above.
++// ---- THE SAME INTEGERS FROM FEWER INSTRUCTIONS.  `moe_grouped_select_old(1)` selects the kernels above for parity tests.
+ //
+ // **INSIDE A CHUNK, WHICH CODE MEETS WHICH ACTIVATION IN A `dp4a` WORD IS FREE.**  `s = sum_e code_e * x_e` and
+ // `hx = sum_e x_e` are exact integer sums (|s| <= 32 * 3 * 128), so any grouping of the 32 products into words
+@@ -379,9 +379,8 @@ void check(const char* who, void* stream) {
+     (void) stream;
+ }
+ 
+-// The previous kernels stay selectable for A/B - `OLD_GROUPED=1` in the environment, or
+-// `moe_grouped_select_old` (the parity test runs both in one process).  The environment is read once, on first use;
+-// the choice is made at each launch, so a captured graph keeps the kernels it was captured with.
++// The previous kernels stay selectable via `moe_grouped_select_old` so the parity test can compare both paths in one
++// process.  The choice is evaluated at each launch, so a captured graph keeps the kernels it was captured with.
+ std::atomic<int> g_select_old{-1};
+ // Which kernels the last launch of an entry point used: 1 = new, 0 = previous, -1 = none since the last query.
+ std::atomic<int> g_last_path{-1};
+diff --git a/src/program/cli/help.cpp b/src/program/cli/help.cpp
+index 58fcd3887f4d..1af001fc1565 100644
+--- a/src/program/cli/help.cpp
++++ b/src/program/cli/help.cpp
+@@ -13,7 +13,10 @@ void usage() {
+                  "    for --model); --python defaults to .venv/bin/python in the source tree, else python3; the other\n"
+                  "    arguments go to the server.  It runs in the source tree; --model and --config paths are made absolute.\n"
+                  "basalt generate --model FILE.basalt --tokens \"1,2,3\" [options]\n"
++                 "basalt --version | --help\n"
+                  "\n"
++                 "  --version            print the build version (configured via -DBASALT_VERSION) and exit\n"
++                 "  --help, -h           print this usage summary and exit\n"
+                  "  --model FILE         the .basalt model file (required): the dense weights, experts, source tensors\n"
+                  "                       (embedding, PLE table, native projections, head), draft layer and 8-bit\n"
+                  "                       hyper-connection copies all come from it; the expert profile from\n"
+@@ -59,6 +62,8 @@ void usage() {
+                  "  --gpu-share A,B,..   the cards' relative shares, one positive number per card in the order of --gpu\n"
+                  "                       (like 3,1); not with one card\n"
+                  "  --gpu-plan           print the GPU choice as one JSON line and exit (no model needed)\n"
++                 "  --drafter auto|dflash2|mtp  Qwen4 drafter selection: auto (default, prefers dflash2 on one GPU when\n"
++                 "                       the pack carries it, else mtp), dflash2, or mtp\n"
+                  "  --mtp-window N       the drafter attends to the last N cells (default 32768; 0 = every cell)\n"
+                  "  --stop-eos           stop when the model emits an end-of-turn token\n"
+                  "  --eos-ids LIST       the end-of-turn token ids for --stop-eos (default the pack's); implies it\n"
+@@ -111,6 +116,7 @@ void usage() {
+                  "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"
+                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
+                  "                       give VRAM back to other programs between requests and take it back later\n"
++                 "  --vram-segment-mib N physical VMM segment size in MiB for --vram-elastic (default 512)\n"
+                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..64; a model\n"
+                  "                       that batches fewer slots refuses the start, naming its limit),\n"
+                  "                       each slot with its own session (VRAM like the main one; with --kv-resident\n"
+@@ -122,12 +128,12 @@ void usage() {
+                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
+                  "                       of the batched prompt path (default 64, 0 = off)\n"
+                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
+-                 "                       when it pays (default 3; 0 = MTP only)\n"
++                 "                       when it pays (default 3; 0 = model drafter only)\n"
+                  "  --spec N             speculative decoding: verify windows of at most N tokens (the last accepted\n"
+-                 "                       token plus up to N-1 MTP drafts, sized per window by the drafts' joint chance\n"
++                 "                       token plus up to N-1 drafter tokens, sized per window by the drafts' joint chance\n"
+                  "                       of acceptance against a threshold adapted per request); 0 or 1 = no\n"
+-                 "                       speculation (default: the pack's drafter decides, 8 with an MTP drafter\n"
+-                 "                       and 6 with a DSpark or DFly2 one; 0 without a drafter)\n"
++                 "                       speculation (default: the pack's drafter decides, 8 with an MTP or DFlash2\n"
++                 "                       drafter and 6 with a DSpark or DFly2 one; 0 without a drafter)\n"
+                  "  --draft-experts N    a DSpark drafter keeps each stage's N most routed experts by the shipped ranking\n"
+                  "                       (32, 64, 96 or 128; default 32; 0 = all)\n"
+                  "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"
+@@ -156,11 +162,13 @@ void usage() {
+                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
+                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
+                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
++                 "  --loop PATH          Qwen4 opt-in looped-core adapter directory or safetensors file\n"
++                 "  --loop-depth N       looped-core passes (default 0 = adapter's num_passes); contrastive controls:\n"
++                 "                       --loopcd-omega F (0 = off), --loopcd-ref first|penult, --loopcd-outlier-thresh F\n"
+                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\n"
+-                 "                       equal chunks of at most 16384 tokens (32768 for packs whose expert blobs\n"
+-                 "                       exceed 1.5 MiB, such as NVFP4), within\n"
+-                 "                       what the expert cache can lend (with --resident-experts the lent slots the\n"
+-                 "                       RAM copy backs, else 8192); auto:N (8192, 16384, 32768) sets the ceiling\n"
++                 "                       equal chunks up to 16384 when all experts fit in VRAM, or up to 65536 when\n"
++                 "                       experts stream from RAM or across cards (16384 for blobs under 1.5 MiB), within\n"
++                 "                       what the expert cache can lend; auto:N (8192, 16384, 32768, 65536) sets the ceiling\n"
+                  "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"
+                  "  --dump-mixed PATH    write the post-attention residual (n_embd, f32)\n"
+                  "  --stage-timing       per-stage KERNEL-COUNT shares.  NOT a time profile: an uncaptured\n"
+@@ -170,7 +178,8 @@ void usage() {
+                  "  --gpu-only-full      MEASURE: replay pre+post for all 48 layers plus the LM head, no pool.\n"
+                  "                       THE TRUE PER-TOKEN GPU FLOOR.  Quote this one, not --graph-only.\n"
+                  "  --stats              print the per-stage breakdown\n"
+-                 "  --profile            GPU stage times of the decode windows (serve path)\n"
++                 "  --profile            GPU stage times of the decode windows (serve path; disables side-stream\n"
++                 "                       forks and PDL, so do not use for throughput A/B comparisons)\n"
+                  "  --wait-stats         the host's wait times in the decode loop (serve path)\n"
+                  "  --decode-timing      one line per request: where its decode time went (serve path)\n"
+                  "  --draft-log FILE     one line per decode window for draft-policy study\n"
+@@ -236,7 +245,11 @@ void usage() {
+                  "  --resident-budget-gib N  the resident mode with at most N GiB of experts in RAM (hottest first;\n"
+                  "                       auto when not set: what fits);\n"
+                  "                       a budget that would leave less than the RAM floor free is refused, naming\n"
+-                 "                       the largest safe value.\n", (long long) basalt::program::kDefaultContext);
++                 "                       the largest safe value.\n"
++                 "\n"
++                 "  Environment: BASALT_* diagnostic and A/B overrides are latched once at startup via basalt::platform::env\n"
++                 "  and logged at startup as `basalt env: active overrides: ...` whenever any override is set.\n",
++                 (long long) basalt::program::kDefaultContext);
+ }
+ 
+ }  // namespace basalt::program::cli
+diff --git a/tests/kernels/iq_multi_parity.cpp b/tests/kernels/iq_multi_parity.cpp
+index 29dff3646ce9..475fc72a14a6 100644
+--- a/tests/kernels/iq_multi_parity.cpp
++++ b/tests/kernels/iq_multi_parity.cpp
+@@ -13,8 +13,8 @@
+ //     must not write included.  The UD file's down formats (MXFP4, IQ3_S) at its real 5120 x 2304 also run
+ //     against a double reference of the whole expert: dequantized weights, the kernel's own q8_1-rounded
+ //     activations, SwiGLU and its q8_1 rounding redone on the host.
+-// (3) iq_mmvq's IQ3_S columns on the tensor-core kernel (MMVQ_MMA, turned on here where the device has it)
+-//     against the old kernel, bitwise; with MMVQ_MMA=1 in the environment (1) takes it as well.
++// (3) iq_mmvq's IQ3_S columns on the tensor-core kernel (`iq_set_mmvq_mma(true)` where the device has it)
++//     against the old kernel, bitwise.
+ //
+ // NVFP4 blocks come in three scale profiles (narrow; pack-like block values with 2e-5..2e-4 tails; pack-like with scale
+ // bytes 0x7F, 0xFF, bit 7 set, 0 and subnormals), all of which every path must decode alike.
+diff --git a/tests/kernels/mmvq_multi_parity.cpp b/tests/kernels/mmvq_multi_parity.cpp
+index d26ff3ed6833..7f37c6fc462a 100644
+--- a/tests/kernels/mmvq_multi_parity.cpp
++++ b/tests/kernels/mmvq_multi_parity.cpp
+@@ -34,8 +34,7 @@
+ // bytes, its T-column call against the exact dp4a multi-column kernel (the setter off) and against T single-column
+ // calls (the ncols == 1 kernel, which the tensor-core path never replaces), bitwise, over row tails, rows of 1, 10,
+ // 16, 24 and 48 blocks, both block sizes the launcher picks, and weights / activations off their 8- and 16-byte
+-// alignment; the launch counter must move on every tensor-core call, or the check checked nothing.  With
+-// MMVQ_MMA=1 in the environment the sweeps above take it for their IQ4_XS case as well.
++// alignment; the launch counter must move on every tensor-core call, or the check checked nothing.
+ //
+ //     build/mmvq_multi_parity [--bench]      --bench: the dp4a and tensor-core kernels timed at the model's shapes
+ #include "basalt/kernels/iq_kernels.hpp"
+diff --git a/tools/convert/convert.py b/tools/convert/convert.py
+index df32faa93aaa..3785e172d0b4 100644
+--- a/tools/convert/convert.py
++++ b/tools/convert/convert.py
+@@ -7,7 +7,7 @@
+     python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
+         [--dense-q6k] [--name NAME] [--workers N] [--force]
+     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
+-    python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
++    python3 tools/convert/convert.py (--dspark FILE | --dfly FILE | --mtp-gguf GGUF | --mmproj FILE | --dflash2 DIR | --roll-back) --into PACK.basalt --undo-dir DIR
+     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
+         [--name NAME] [--workers N] [--force]
+     python3 tools/convert/convert.py --sections-from DEEPSEEK.basalt --checkpoint DIR --out MODEL.basalt [--stream-shards] \\
+@@ -22,7 +22,7 @@ Inputs
+                      (BASE's vocabulary must be the GGUF's); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A
+                      tensor with a section of its own (the Engram table) whose shard stops after its header is copied
+                      from BASE's section of the same tensor
+-  --mmproj FILE      the vision projector GGUF (required unless --no-vision)
++  --mmproj FILE      the vision projector GGUF (required unless --no-vision; also attaches vision/mmproj with --into)
+   --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
+                      weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
+   --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
+@@ -78,8 +78,8 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
+ From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkling2.py)
+   --checkpoint DIR   Thinking Machines' Inkling 2 checkpoint (NVFP4 / MXFP8 experts, BF16 dense projections and vision
+                      tower, mtp.safetensors beside the shards)
+-  --dflash2 DIR      a DFlash 2 block drafter for Inkling 2 (incoai/Inkling-2-Mini-DFlash2), embedded as dflash2.*
+-                     tensors in place of dspark.*
++  --dflash2 DIR      a DFlash 2 block drafter: embedded as dflash2.* with an Inkling 2 --checkpoint, or grafted into
++                     an existing qwen4exp pack with --into PACK.basalt --undo-dir DIR
+ 
+ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint_ernie55.py)
+   --checkpoint DIR   Baidu's ERNIE-5.5-Flash-Preview checkpoint (baidu/ERNIE-5.5-Flash-Preview): MXFP4 routed experts
+@@ -93,18 +93,21 @@ Dense requantization
+   experts' gate and up) is written as Q6_K; everything else is copied byte for byte. --checkpoint DIR quantizes from the
+   BF16 shards (each tensor is checked against the Q8_0 copy in PACK); without it the Q8_0 values are requantized.
+ 
+-Adding the drafter to a deepseek41 pack that exists
+-  --dspark FILE --into PACK.basalt --undo-dir DIR
+-                     writes dspark/gguf and a new meta past the file's end and replaces the header in one write: no other
+-                     section moves or changes. DIR (new) keeps the old header and meta;
++Grafting a drafter or vision projector onto an existing pack (--into)
++  (--dspark FILE | --dfly FILE | --mtp-gguf GGUF | --mmproj FILE | --dflash2 DIR) --into PACK.basalt --undo-dir DIR
++                     appends the new section(s) and an updated meta past the file's end and replaces the header in one
++                     write: no existing section moves or changes. DIR (new) keeps the old header and meta;
+   --roll-back --into PACK.basalt --undo-dir DIR
+-                     puts them back and cuts the file to its old size.
++                     puts them back and truncates the file to its previous size.
+ 
+ Options
+   --name NAME        the model's name, reported by the server
+   --compat-bf16      convert small projections stored in another form to BF16 (round-to-nearest-even, recorded in
+                      meta.conversions)
+   --no-vision        leave out the vision projector
++  --no-ple           qwen4exp: omit per_layer_token_embd.weight from the pack (supply --ple-model at runtime)
++  --workers N        worker processes for parallel conversion, quantization and --verify (default: 16)
++  --dry-run          with --gguf (including --nvfp4): print planned section offsets and sizes without writing --out
+   --force            overwrite --out
+ 
+ Every mode writes a version 2 file; its `hc8` section is computed from the file's own hyper-connection matrices
+@@ -1014,7 +1017,7 @@ def main():
+                          "else from the checkpoint or the GGUF")
+     ap.add_argument("--gguf", action="append", metavar="FILE",
+                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
+-    ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
++    ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision; or attach as vision/mmproj with --into)")
+     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
+     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
+@@ -1024,7 +1027,7 @@ def main():
+     ap.add_argument("--nvfp4", action="store_true",
+                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
+     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
+-    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly or --mtp-gguf: add it to this pack, whose other sections stay as they are")
++    ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --mtp-gguf, --mmproj, --dflash2 or --roll-back: graft onto or restore this pack in place")
+     ap.add_argument("--mtp-gguf", metavar="GGUF", help="with --into and --undo-dir: attach quantized MTP dense tensors from source GGUF as mtp/gguf")
+     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
+     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
+@@ -1047,12 +1050,12 @@ def main():
+                     help="with --checkpoint and --sections-from: Q8_0 projections instead of Q6_K")
+     ap.add_argument("--stream-shards", action="store_true",
+                     help="with --checkpoint and a deepseek41 --sections-from: shards arrive in file order and are deleted once used")
+-    ap.add_argument("--workers", type=int, default=16, help="with --checkpoint: converter processes")
++    ap.add_argument("--workers", type=int, default=16, help="worker processes for conversion, requantization and --verify (default: 16)")
+     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
+                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
+                     "--checkpoint: Google's assistant drafter added as assistant.* tensors")
+-    ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
+-                    "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
++    ap.add_argument("--dflash2", metavar="DIR", help="DFlash 2 block drafter directory (safetensors + config.json): "
++                    "embedded with an inkling2 --checkpoint, or attached to a qwen4exp pack with --into and --undo-dir")
+     ap.add_argument("--head", choices=("fp8", "nvfp4"),
+                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
+                          "(default) or to NVFP4")
+@@ -1060,7 +1063,7 @@ def main():
+                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+     ap.add_argument("--force", action="store_true", help="overwrite --out")
+     ap.add_argument("--dry-run", action="store_true",
+-                    help="with --gguf: print every section's offset and size and write nothing")
++                    help="with --gguf (including --nvfp4): print every section's offset and size and write nothing")
+     a = ap.parse_args()
+     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
+         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
+-- 
+2.56.1
+
