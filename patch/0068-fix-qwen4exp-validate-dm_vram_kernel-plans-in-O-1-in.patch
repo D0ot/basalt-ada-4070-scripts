@@ -1,0 +1,78 @@
+From 2caa98db54a63c8e772596776496ed4921d0763f Mon Sep 17 00:00:00 2001
+From: Baoyuan Geng <geng.baoyuan@gmail.com>
+Date: Mon, 14 Dec 2026 02:36:16 +0800
+Subject: [PATCH 68/70] fix(qwen4exp): validate dm_vram_kernel plans in O(1)
+ including start[0] and gptr
+
+Replace the per-thread serial group scan in dm_vram_kernel with a parallel __syncthreads_or check across tid < ng, add missing sm.start[tid] < 0 and sm.gptr[tid] == 0 checks in overflow-safe order, and add malformed-plan guard coverage in dec_moe_parity.
+---
+ src/models/qwen4exp/kernels/dec_moe.cuh       |  8 +++---
+ .../qwen4exp/kernels/dec_moe_parity.cpp       | 26 +++++++++++++++++++
+ 2 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/src/models/qwen4exp/kernels/dec_moe.cuh b/src/models/qwen4exp/kernels/dec_moe.cuh
+index a659d4f3941f..3aa7ebbf55e6 100644
+--- a/src/models/qwen4exp/kernels/dec_moe.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe.cuh
+@@ -1435,6 +1435,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
+                                                              const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                              float* gate, float* up, float* out, unsigned int* sync) {
+     __shared__ DmShared sm;
++    static_assert(kDmCap <= kDmThreads, "one thread per group validates sm.start/gptr in O(1)");
+     const int tid = threadIdx.x;
+     const int raw_ng = plan->counts[0];
+     const int ng = raw_ng <= kDmCap ? raw_ng : kDmCap;
+@@ -1448,9 +1449,10 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_kernel(const DmPlan* __res
+     }
+     if (tid == 0) sm.ng = ng;
+     __syncthreads();
+-    bool bad = raw_ng < 0 || raw_ng > kDmCap;
+-    for (int g = 0; g < ng; ++g)
+-        bad |= (sm.start[g + 1] - sm.start[g] > kDmMaxEnt) || (sm.start[g + 1] < sm.start[g]) || (sm.start[g + 1] > kDmCap);
++    const bool my_bad = (tid == 0 && (raw_ng < 0 || raw_ng > kDmCap)) ||
++                        (tid < ng && (sm.gptr[tid] == 0ull || sm.start[tid] < 0 || sm.start[tid + 1] < sm.start[tid] ||
++                                      sm.start[tid + 1] > kDmCap || (sm.start[tid + 1] - sm.start[tid] > kDmMaxEnt)));
++    const bool bad = __syncthreads_or(my_bad) != 0;
+     if (!bad)
+         dm_experts<TG, TD>(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x);
+     if (dm_arrive(sync, gridDim.x, sync + 1, ng)) sync[0] = 0u;
+diff --git a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+index b95e14ea8b0b..7671f958422a 100644
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -1571,6 +1571,32 @@ int main(int argc, char** argv) {
+                     const auto b3 = down(d_p3, (size_t) n * H);
+                     std::snprintf(what, sizeof what, "fused VRAM T=%d (%d groups)", T, P.counts[0]);
+                     report(what, l, ndiff_rows(a3, b3, rows), rows.size() * H);
++                    if (T == 1) {   // malformed device plans must be skipped safely without writing out or sticking sync
++                        K::DmPlan* d_bad = dmal<K::DmPlan>(1);
++                        size_t bad_guard = 0;
++                        const std::vector<float> sentinel((size_t) n * H, 1.25f);
++                        for (int tc = 0; tc < 5; ++tc) {
++                            K::DmPlan bp = P;
++                            const unsigned long long nonnull_ptr = (P.counts[0] > 0 && P.ptr[0] != 0ull)
++                                                                       ? P.ptr[0]
++                                                                       : (unsigned long long) (uintptr_t) d_xq2;
++                            if (tc == 0) bp.counts[0] = -1;
++                            else if (tc == 1) bp.counts[0] = K::kDmCap + 1;
++                            else if (tc == 2) { bp.counts[0] = 1; bp.start[0] = -1; bp.start[1] = 0; bp.ptr[0] = nonnull_ptr; }
++                            else if (tc == 3) { bp.counts[0] = 1; bp.start[0] = 0; bp.start[1] = K::kVerifyMaxT + 1; bp.ptr[0] = nonnull_ptr; }
++                            else { bp.counts[0] = 1; bp.start[0] = 0; bp.start[1] = 1; bp.ptr[0] = 0ull; }
++                            ck(cudaMemcpyAsync(d_bad, &bp, sizeof bp, cudaMemcpyHostToDevice, s0), "bad plan");
++                            ck(cudaMemcpyAsync(d_p3, sentinel.data(), sentinel.size() * 4, cudaMemcpyHostToDevice, s0), "sentinel");
++                            K::dec_moe_vram(L, d_bad, d_xq2, d_vscr, d_p3, d_vsync, s0);
++                            ck(cudaStreamSynchronize(s0), "bad vram");
++                            const auto got_p = down(d_p3, sentinel.size());
++                            unsigned int sync0 = 1u;
++                            ck(cudaMemcpy(&sync0, d_vsync, 4, cudaMemcpyDeviceToHost), "sync0");
++                            bad_guard += (std::memcmp(got_p.data(), sentinel.data(), sentinel.size() * 4) != 0) + (sync0 != 0u);
++                        }
++                        cudaFree(d_bad);
++                        report("fused VRAM malformed-plan guard", l, bad_guard, (size_t) 5);
++                    }
+                 }
+                 int cc_major = 0;
+                 ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "cc_major");
+-- 
+2.56.1
+
