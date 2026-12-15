@@ -11,6 +11,7 @@ Basalt-Ada/
 *.swp
 .DS_Store
 docs/basalt_ada_test_results_*.md
+tests/scratch/
 __pycache__/
 *.pyc
 *_patches.tgz
