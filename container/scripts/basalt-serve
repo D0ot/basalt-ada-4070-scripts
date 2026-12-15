@@ -246,9 +246,15 @@ if [[ -n "${BASALT_MODEL:-}" || -n "${BASALT_PLE_MODEL:-}" ]]; then
       exit 1
     fi
   fi
-  if [[ -n "${BASALT_PLE_MODEL:-}" && "${BASALT_PLE_MODEL}" != "self" && ! -f "$BASALT_PLE_MODEL" ]]; then
-    echo "[basalt-serve] BASALT_PLE_MODEL not found: $BASALT_PLE_MODEL" >&2
-    exit 1
+  if [[ -n "${BASALT_PLE_MODEL:-}" && "${BASALT_PLE_MODEL}" != "self" ]]; then
+    if [[ ! -f "$BASALT_PLE_MODEL" ]]; then
+      echo "[basalt-serve] BASALT_PLE_MODEL not found: $BASALT_PLE_MODEL" >&2
+      exit 1
+    fi
+    if [[ ! -r "$BASALT_PLE_MODEL" ]]; then
+      echo "[basalt-serve] BASALT_PLE_MODEL is not readable inside container (check mount UID/permissions): $BASALT_PLE_MODEL" >&2
+      exit 1
+    fi
   fi
   if [[ -n "${BASALT_MODEL:-}" ]]; then
     MODEL_BASE="$(basename "$BASALT_MODEL")"
