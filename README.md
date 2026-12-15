@@ -16,7 +16,7 @@
 | :--- | :--- |
 | **内层引擎上游锚点与历史真值** | 基于 `KurrynDev13/Basalt-Ada@620095845f86` 线性演进，双仓 `1:1` 同名分支对齐（提交历史直接查 `git -C Basalt-Ada log`，外层不镜像内层 commit 清单） |
 | **提交粒度与仓库边界** | **外层已彻底移除 `patch/`**（不再放置任何 `.patch`）；内外双仓均执行**按功能/修复细粒度拆分且单 Commit 自身完整不 broken** |
-| **隔离构建目标 (`build_targets_qwen4.txt`)** | **88 个目标**（5 个核心可执行程序 + 83 个 C++20/AVX-512 与 `sm_89` CUDA Parity 测试） |
+| **隔离构建目标 (`build_targets_qwen4.txt`)** | **92 个目标**（5 个核心可执行程序 + 87 个 C++20/AVX-512 与 `sm_89` CUDA Parity 测试） |
 | **生产无损配置矩阵 (`configs/`)** | **12 套正交 v2 JSON**（`iq4 / gsq / q5` × `256k / 512k / 1m / dual`，锁死 `rd=0.0`, `vision="off"`, `ple-io="direct"`） |
 | **硬件与量化覆盖真值表** | `RTX 4070 12GB` (`sm_89`, 46 SMs, 36 MiB L2, `gpu_unlock` 2× FP32-acc MMA) · [量化快路径矩阵](docs/active/quant_support_matrix.md) · [八大不变量](docs/active/invariants_and_sm89.md) |
 <!-- END AUTO-STATE -->
