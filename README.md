@@ -12,9 +12,9 @@
 - **`UD-Q5_K_XL + 共享 Q8_0 Engram`**（API 别名 `qwen4-35b-a3b-ud-q5_k_xl`）：5-bit 高精度技术调研与深度学习主力包。支持 `256K`（`int8`）、`512K`（`nvfp4 + fp32`，14K PPL `-0.92%`）、`1M` 双层流式（`~2,852` 显存热槽，`0` SSD 溢出）与 `q5-dual` 双并发（`3,336` 槽，`struct+struct` `207.2 / 274.8 tok/s`，`code+code` `178.6 / 221.4 tok/s`，`conv+conv` `154.6 tok/s`）。
 
 <!-- BEGIN AUTO-STATE -->
-| 实时同步维度（`sync-iter.py` 单一事实源） | 当前核验状态 |
+| 结构化同步维度（`sync-iter.py` 单一事实源） | 当前核验状态 |
 | :--- | :--- |
-| **内层引擎基线 / 上游根锚点** | `Basalt-Ada@ee485a6da39a`（相对 `KurrynDev13/Basalt-Ada@620095845f86` 线性栈 **78 笔提交**，双仓 `1:1` 同名分支对齐；子系统索引见 [commit_catalog.md](docs/active/commit_catalog.md)） |
+| **内层引擎上游锚点与历史真值** | 基于 `KurrynDev13/Basalt-Ada@620095845f86` 线性演进，双仓 `1:1` 同名分支对齐（提交历史直接查 `git -C Basalt-Ada log`，外层不镜像内层 commit 清单） |
 | **提交粒度与仓库边界** | **外层已彻底移除 `patch/`**（不再放置任何 `.patch`）；内外双仓均执行**按功能/修复细粒度拆分且单 Commit 自身完整不 broken** |
 | **隔离构建目标 (`build_targets_qwen4.txt`)** | **88 个目标**（5 个核心可执行程序 + 83 个 C++20/AVX-512 与 `sm_89` CUDA Parity 测试） |
 | **生产无损配置矩阵 (`configs/`)** | **12 套正交 v2 JSON**（`iq4 / gsq / q5` × `256k / 512k / 1m / dual`，锁死 `rd=0.0`, `vision="off"`, `ple-io="direct"`） |
@@ -26,7 +26,6 @@
 - **现行有效技术真值（`docs/active/`）**：
   - [Qwen4 多量化 × 解锁版 RTX 4070 八大隐形假设与不变量](./docs/active/invariants_and_sm89.md)
   - [Qwen4 多量化五层算子快路径白名单矩阵（C++ 宏自动提取）](./docs/active/quant_support_matrix.md)
-  - [内层引擎提交栈按子系统分组速查目录](./docs/active/commit_catalog.md)
   - [当前主线综合实施摘要](./docs/active/current_iteration.md) · [微架构 AB/Profile 剖析摘要](./docs/active/current_results.md) · [双仓哈希实测账本归档目录（最新账本以目录内最新 `*_iteration20_*.md` 为唯一事实源）](./docs/reports/)
 - **常青指南与容器隔离（`docs/guides/` & `container/`）**：
   - [从零读懂 Qwen4-35B-A3B 架构、Basalt-Ada 与 CUDA 推理引擎演进的学习手册（按历史 `0001..0058` 补丁栈讲解；外层 `patch/` 已退役）](./docs/guides/qwen4_from_zero_guide.md)
@@ -97,7 +96,7 @@ curl -s http://127.0.0.1:8080/v1/status
 ./build-basalt.sh v20 --testing
 ./Basalt-Ada/build-v20/basalt-device --require-2x-tc
 
-# 2. 双仓元数据、内层提交目录、AUTO-STATE 状态块与 Markdown 链接完整性一键校验（<2 秒，不占 GPU）
+# 2. 双仓结构、量化快路径矩阵、AUTO-STATE 状态块与 Markdown 链接完整性一键校验（<2 秒，不占 GPU）
 ./scripts/sync-iter.py --check
 
 # 3. 审计任意 Qwen4-35B-A3B .basalt/.gguf 量化包是否 100% 命中五层算子快路径

@@ -27,7 +27,7 @@
 
 ### 1.2 Stage 3 背靠背 `v19` vs `v20` 实盘 HTTP AB 对照与三档引擎汇总
 
-在同机同配置 `configs/qwen4-gsq-dual.json` 与 `configs/qwen4-iq4-dual.json` 上使用完全一致的 5 组并发负载完成 `build-v19`（两拍宿主切片）与 `build-v20@491bcf08aa09`（原生单拍 16 行核 + 内层提交 `#0040` 优化）的背靠背同场实测（工作目录 `/tmp/basalt-iter20-final/ab_http/summary.json`）：
+在同机同配置 `configs/qwen4-gsq-dual.json` 与 `configs/qwen4-iq4-dual.json` 上使用完全一致的 5 组并发负载完成 `build-v19`（两拍宿主切片）与 `build-v20@491bcf08aa09`（原生单拍 16 行核 + 零栈帧优化）的背靠背同场实测（工作目录 `/tmp/basalt-iter20-final/ab_http/summary.json`）：
 
 | 预设与并发负载（`seed=42/43`, `rd=0.0`） | `v19` HTTP / 引擎 `tok/s`（行数 · `GPU-reach`） | `v20` HTTP / 引擎 `tok/s`（行数 · `GPU-reach`） | HTTP / 引擎净增幅 | **`GPU-reach` 净降幅** | `rows/s` 净增幅 |
 | :--- | :--- | :--- | :---: | :---: | :---: |
@@ -64,9 +64,9 @@ Stage 3 官测全量运行（`/tmp/basalt-iter20-final`）三档引擎批次汇�
 
 ### 1.3 `--profile` 逐阶段对比（`v19` → `v20 Run 1` → `v20 Run 2`）与核心算子微基准
 
-在 `gsq-dual` 热态 `struct_warm`（`512t/槽`, `avg ~15.0 rows/win`）下开启 `--profile` 逐阶段打点，清晰揭示初测（Run 1）不升反降与内层提交 `#0040`（Run 2）全面反超的精确毫秒归因：
+在 `gsq-dual` 热态 `struct_warm`（`512t/槽`, `avg ~15.0 rows/win`）下开启 `--profile` 逐阶段打点，清晰揭示初测（Run 1）不升反降与 `491bcf08aa09`（Run 2）全面反超的精确毫秒归因：
 
-| `gsq-dual` GPU 阶段（`ms/window`，`avg ~15.0 rows`） | `v19`（两拍切片） | `v20 Run 1`（原 `#0037..#0039`） | **`v20 Run 2`（终版 `#0040`）** | Run 2 相对 `v19` | Run 2 相对 Run 1 |
+| `gsq-dual` GPU 阶段（`ms/window`，`avg ~15.0 rows`） | `v19`（两拍切片） | `v20 Run 1`（初版单拍核） | **`v20 Run 2`（`491bcf08aa09` 调优后）** | Run 2 相对 `v19` | Run 2 相对 Run 1 |
 | :--- | ---: | ---: | ---: | :---: | :---: |
 | GDN `hc-read0`（30L `hc8_gr` + inline `q8_1`） | `2.01` | `2.51` (**`+0.50`** 劣化) | **`1.63`** | **`-0.38 ms`** | **`-0.88 ms`** |
 | GDN `out-proj`（含 `qkv+z+rec+out` 稠密 `dense_tc`） | `3.64` | `2.96` (`-0.68`) | **`2.90`** | **`-0.74 ms`** | `-0.06 ms` |
@@ -89,7 +89,7 @@ Stage 3 官测全量运行（`/tmp/basalt-iter20-final`）三档引擎批次汇�
 
 > **为什么 `15.1` 行 `GPU-reach` 实测降至 `14.91 ms`（`IQ4` `12.14 ms`）而非计划预估的 `~11.5–12.5 ms`？** `--profile` 明确指出：`GSQ-RCO` 在 `R = 15` 时的 **`VRAM hits`（路由 MoE 专家组算子）独占 `8.39 ms`（占非专家外其余 GPU 时间仅剩 `12.49 ms`）**——当行数从 `8` 翻倍至 `15` 时，单层窗口激活的去重 VRAM 专家命中数几乎翻倍（`~64 -> 118` 次/层窗），该部分属于 `native_expert_grouped` 而非稠密/HC/Head 核，在 `v20` 中已将非专家可压缩区间的冗余全部榨干（`-2.04 ms` `--profile` / `-2.53 ms` `GPU-reach`），同时精确锁定了 `iter/v21`（多行融合路由 MoE 专家核）的下一个最高 ROI 目标。
 
-### 1.4 实测定位并闭环修复的核心微架构问题（内层 `#0040`）
+### 1.4 实测定位并闭环修复的核心微架构问题（`491bcf08aa09`）
 
 详尽根因分析与 SASS/微架构归因见完整实施报告 [implementation_report.md](../archive/iterations/v20/implementation_report.md)，摘要如下：
 

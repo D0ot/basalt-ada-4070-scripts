@@ -7,9 +7,9 @@
 ## 0. 双仓实时同步状态（由 `./scripts/sync-iter.py` 自动维护）
 
 <!-- BEGIN AUTO-STATE -->
-| 实时同步维度（`sync-iter.py` 单一事实源） | 当前核验状态 |
+| 结构化同步维度（`sync-iter.py` 单一事实源） | 当前核验状态 |
 | :--- | :--- |
-| **内层引擎基线 / 上游根锚点** | `Basalt-Ada@ee485a6da39a`（相对 `KurrynDev13/Basalt-Ada@620095845f86` 线性栈 **78 笔提交**，双仓 `1:1` 同名分支对齐；子系统索引见 [commit_catalog.md](docs/active/commit_catalog.md)） |
+| **内层引擎上游锚点与历史真值** | 基于 `KurrynDev13/Basalt-Ada@620095845f86` 线性演进，双仓 `1:1` 同名分支对齐（提交历史直接查 `git -C Basalt-Ada log`，外层不镜像内层 commit 清单） |
 | **提交粒度与仓库边界** | **外层已彻底移除 `patch/`**（不再放置任何 `.patch`）；内外双仓均执行**按功能/修复细粒度拆分且单 Commit 自身完整不 broken** |
 | **隔离构建目标 (`build_targets_qwen4.txt`)** | **88 个目标**（5 个核心可执行程序 + 83 个 C++20/AVX-512 与 `sm_89` CUDA Parity 测试） |
 | **生产无损配置矩阵 (`configs/`)** | **12 套正交 v2 JSON**（`iq4 / gsq / q5` × `256k / 512k / 1m / dual`，锁死 `rd=0.0`, `vision="off"`, `ple-io="direct"`） |
@@ -18,11 +18,11 @@
 
 ## 1. Agent 必读分层导航（防止历史归档污染上下文）
 
-1. **默认只读热区与常青区**：检索规格、补丁冲突域或量化支持范围时，优先查阅 [`docs/INDEX.md`](./docs/INDEX.md) 下的 **热区 `docs/active/`**：
+1. **默认只读热区与常青区**：检索规格、算子不变量或量化支持范围时，优先查阅 [`docs/INDEX.md`](./docs/INDEX.md) 下的 **热区 `docs/active/`**：
    - 八大隐形假设与 `sm_89` 算子物理边界：[`docs/active/invariants_and_sm89.md`](./docs/active/invariants_and_sm89.md)
    - Qwen4 多量化五层算子快路径白名单（C++ 宏直出）：[`docs/active/quant_support_matrix.md`](./docs/active/quant_support_matrix.md)
-   - 内层引擎提交栈按子系统分组目录：[`docs/active/commit_catalog.md`](./docs/active/commit_catalog.md)
    - 当前迭代综合摘要、微架构剖析与双仓哈希账本：[`docs/active/current_iteration.md`](./docs/active/current_iteration.md) · [`docs/active/current_results.md`](./docs/active/current_results.md) · [`docs/reports/`](./docs/reports/)
+   - 内层引擎实时提交历史直接以 `git -C Basalt-Ada log --oneline 620095845f86..HEAD` 为唯一事实源（外层不镜像内层 commit 清单）。
 2. **冷区默认免扫**：`docs/archive/` 存放 Iter 1–20 历史过程文件与原始 JSON 清单，除非排查跨代回退，否则**勿对其做全局搜索**。
 3. **进入内层改 C++/CUDA 前必读**：[`Basalt-Ada/AGENTS.md`](./Basalt-Ada/AGENTS.md) 与 [`Basalt-Ada/src/models/qwen4exp/AGENTS.md`](./Basalt-Ada/src/models/qwen4exp/AGENTS.md)（细化解锁版 `sm_89` 2×TC、`0 B` 栈帧与五层量化快路径红线）。
 
@@ -38,11 +38,11 @@
 3. **细粒度完整提交原则（外层已彻底移除 `patch/`）与 `./scripts/sync-iter.py` 同源闭环**：
    - **不再向外层仓库放置任何 `patch`**：外层仓库已删除 `patch/` 目录及全部 `patch/` 相关门禁；所有引擎变更直接通过内层 `Basalt-Ada` Git 仓库管理，严禁在外层新建 `patch/` 或放置任何 `.patch` / `.tgz` 文件。
    - **按功能细粒度拆分，禁止混放不同功能与修复，且单提交自身完整（禁止 Broken Commit）**：commits 按独立功能（`feat` / `perf` / `refactor`）与不同修复（`fix`）拆细并分开提交；**每一个 commit 单独检出时自身对项目均是“完整的”**，必须能正常编译、通过对应测试且绝不导致既有功能 broken。
-   - **每次内层新增/调整提交或外层更新配置后，运行**：
+   - **仅在变更外层目标清单/配置或内层五层量化快路径宏时，运行**：
      ```bash
      ./scripts/sync-iter.py --sync --check
      ```
-     直接从内层 Git 历史与 C++ 宏刷新 `commit_catalog.md` / `quant_support_matrix.md` 及 `AGENTS.md` / `README.md` 的 `AUTO-STATE` 状态块，校验外层零 `patch/` 边界并检查全部相对链接零死链。
+     从内层 C++/CUDA 宏刷新 `quant_support_matrix.md` 与 `AGENTS.md` / `README.md` 的结构化 `AUTO-STATE` 块，校验外层零 `patch/` 边界与全部相对链接零死链；普通内层引擎提交无需同步外层文档。
 4. **人工与本地 Agent 执行等价性及 `docs/reports/` 双仓哈希报告归档红线**：
    - 每轮 `iter/v<N>` 在 `tests/test-iter<N>.sh` 维护固定随机种子（`--seed 42`）、临时关闭落盘会话缓存（`--conversation-cache-disk-mib 0`）并如实记录 `--runner manual|agent` 的自包含验收套件。
    - 所有正式测试、能力守卫与打包报告统一输出至 **[`./docs/reports/`](./docs/reports/)**，并以 **`_<scripts_sha12>_<basalt_sha12>.md`**（外层与内层 12 位 commit hash）作为后缀命名；`docs/reports/` 是最新实测账本的唯一事实源，文档不硬编码易过期的报告文件名与门禁计数，杜绝无哈希报告同名覆盖或散落顶层 `docs/`。
@@ -53,10 +53,10 @@
 | :--- | :--- |
 | `build-basalt.sh` & `configs/build_targets_qwen4.txt` | **版本化隔离编译脚本与 88 目标单一事实源**（宿主机与容器 `basalt-build --tests` 共用，支持 `--use v20` 与 `--list`） |
 | `run-qwen4.sh` & `scripts/resolve-preset.sh` | **统一服务启动器与共享预设路由组件**（宿主机与容器 `basalt-serve` 共用 12 套正交 JSON 及全部零文件 CLI 叠加态） |
-| `scripts/sync-iter.py` | **双仓元数据同步器与离线防滞后门禁**（内层 Git 提交目录与量化矩阵生成、零外层 `patch/` 守卫、`AUTO-STATE` 刷新与 Markdown 死链检查） |
+| `scripts/sync-iter.py` | **双仓结构校验器与离线防滞后门禁**（量化快路径矩阵直出、零外层 `patch/` 守卫、结构化 `AUTO-STATE` 刷新与 Markdown 死链检查） |
 | `Basalt-Ada/tools/audit_pack_fastpaths.py` | **Qwen4 多量化五层算子快路径审计器**（校验 `.basalt`/`.gguf` 是否 100% 命中 `DM_PAIRS`/`dense_tc`/`moe_fused`/`vhead`） |
 | `configs/qwen4-{iq4,gsq,q5}-{256k,512k,1m,dual}.json` | **12 套正交 v2 生产配置**（锁死 `"vision": "off"`、`rd=0.0` 无损、共享 `Q8_0` Direct PLE + `4M` 行缓存） |
-| `docs/{INDEX.md, active/, guides/, reports/, archive/}` | **冷热分层文档与双哈希报告账本**（热区 5 份活跃规格、常青区 4 份指南、`reports/` 双仓 SHA 实测账本、`archive/` 按 `v01..v20` 冷归档） |
+| `docs/{INDEX.md, active/, guides/, reports/, archive/}` | **冷热分层文档与双哈希报告账本**（热区 4 份活跃规格、常青区 4 份指南、`reports/` 双仓 SHA 实测账本、`archive/` 按 `v01..v20` 冷归档） |
 | `tests/` | 确定性迭代门禁套件（`test-iter20.sh`）、跨代能力守卫（`test-capability-guard.py`）与 `1M` 3-Needle 长上下文评测（`bench-longctx.py`） |
 | `container/` | 无根 Podman + NVIDIA CDI 双容器开发与访客沙箱（参见 [`container/README.md`](./container/README.md)） |
 
@@ -73,7 +73,7 @@ python3 Basalt-Ada/tools/audit_pack_fastpaths.py --emit-matrix-md >/dev/null
 ./build-basalt.sh v20 --testing
 ./Basalt-Ada/build-v20/basalt-device --require-2x-tc
 
-# 3. 修改内层代码或外层文档后，一键从内层 Git 历史刷新文档状态块并执行零 patch/死链门禁
+# 3. 调整构建目标/配置或内层五层量化宏后，一键刷新文档矩阵并执行零 patch/死链门禁
 ./scripts/sync-iter.py --sync --check
 
 # 4. 日常启动服务

@@ -10,7 +10,6 @@
 | :--- | :--- | :--- |
 | **[`invariants_and_sm89.md`](active/invariants_and_sm89.md)** | `Qwen4-35B-A3B` 全量化 × `gpu_unlock` 2×TC RTX 4070 (`sm_89`) **八大隐形假设与系统不变量手册** | 架构/微架构契约变更时更新 |
 | **[`quant_support_matrix.md`](active/quant_support_matrix.md)** | `Qwen4-35B-A3B` 在 `dense_tc`、`dec_moe_glue` (`DM_PAIRS`/`DM_MIX`)、`moe_fused_iq`、`vhead`、`PleTable` **五层算子快路径白名单** | `sync-iter.py` 从内层 C++/CUDA 宏自动提取 |
-| **[`commit_catalog.md`](active/commit_catalog.md)** | 内层引擎全栈细粒度提交按子系统分组速查与线性序列明细（外层已移除 `patch/`） | `sync-iter.py` 从内层 `Basalt-Ada` Git 历史自动生成 |
 | **[`current_iteration.md`](active/current_iteration.md)** | 当前主线迭代（`iter/v20` 收敛态，含单拍 16 行核、`fix1/fix2` 缺陷闭环与双仓 Agent 治理）综合实施报告 | 每轮迭代切换时更新 |
 | **[`current_results.md`](active/current_results.md)** | 当前迭代 `v19` vs `v20` 同场 AB 对照与 `--profile` 微架构归因摘要（最新门禁账本见 `docs/reports/`） | 架构/性能基准变更时更新 |
 
@@ -21,7 +20,7 @@
 | **[`qwen4_from_zero_guide.md`](guides/qwen4_from_zero_guide.md)** | 从零读懂 Transformer、`Qwen4-35B-A3B` 五大架构改造、`sm_89` 物理账本与内层源码精读路线（按历史 `0001..0058` 补丁栈讲解；外层 `patch/` 已退役） |
 | **[`capability_and_historical_guard.md`](guides/capability_and_historical_guard.md)** | 跨代能力防退化与最初上游锚点（`620095845f86`）全词表 KLD / PPL 回溯验收手册 |
 | **[`gsq_model_prep_report.md`](guides/gsq_model_prep_report.md)** | ISTA-DASLab `GSQ-RCO-IQ3_XXS` + 独立共享 `Q8_0` Engram 流式打包与 27 段 SHA-256 校验规范 |
-| **[`upstream_pr_roadmap.md`](guides/upstream_pr_roadmap.md)** | 正交补丁栈向上游拆分回馈 PR 的分层路线参考 |
+| **[`upstream_pr_roadmap.md`](guides/upstream_pr_roadmap.md)** | 按功能主题向上游拆分回馈 PR 的分层路线参考 |
 
 ## 3. 双仓哈希实测报告区（`docs/reports/` — `_*_<scripts12>_<basalt12>.md`）
 

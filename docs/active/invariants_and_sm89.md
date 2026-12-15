@@ -1,12 +1,12 @@
 # `Qwen4-35B-A3B` 全量化 × 解锁版 `sm_89` RTX 4070 八大隐形假设与系统不变量手册
 
-本手册系统梳理了内层引擎补丁栈（相对 `620095845f86`）在演进过程中形成的 **8 大跨模块隐形假设与系统不变量（Invariants）**。任何参与 `iter/v20+` 开发的 Coding Agent 或维护者在修改算子、打包新量化权重或调整服务端生命周期前，必须逐条核对以下契约。
+本手册系统梳理了内层引擎（基于 `KurrynDev13/Basalt-Ada@620095845f86` 持续演进）形成的 **8 大跨模块隐形假设与系统不变量（Invariants）**。任何参与 `iter/v20+` 开发的 Coding Agent 或维护者在修改算子、打包新量化权重或调整服务端生命周期前，必须逐条核对以下契约。
 
 ## 1. `gpu_unlock` 双倍 FP32 累加 Tensor Core 算力基线与硬件画像推导
 - **物理前提**：消费级 Ada Lovelace（`sm_89`，RTX 4070 12 GB, `AD104`, 46 SMs, 36 MiB L2）在原厂驱动下将 `mma.sync.aligned.m16n8k16.row.col.f32.{bf16,f16}.{bf16,f16}.f32` 限制在半速（`~44.9 TFLOPS`, `~0.98 TFLOPS/SM`）；本工作站通过 `gpu_unlock` 解锁满血 **2× 速率（200 W 稳态 `89.82 TFLOPS`, `~1.95 TFLOPS/SM`）**。
 - **不变量与防退化门禁**：
   1. Prefill 核心路径（`block_scores_bf16_kernel`、NVFP4 `prompt_attn_warp_kernel`、`thin_kernel`）与 `dense_tc` 均以 2× FP32-acc MMA 为算力基线。每次驱动升级、内核热重载或跑分前，必须通过 `basalt-device --selftest`（或强门禁 `basalt-device --require-2x-tc`，已内置针对 iGPU 桌面 `P8` 210 MHz 待机态的自动升频预热重试）确认实测速率 `>= 1.40 TFLOPS/SM`（RTX 4070 上 `>= 64.4 TFLOPS`），防止硬件退回 1× 锁频态造成静默 50% 性能滑坡。
-  2. 解码侧 `BASALT_BF16_MMA=1` 与 `BASALT_QSA_DEC_TC=1`（内层提交 `#0050`）已解锁 BF16 常驻投影与 QSA Decode/Verify 的 FP32-acc MMA 路径；默认置 `0` 仅用于保持与历史 CUDA-core FP32 归约顺序的逐位对齐，不代表精度有损。
+  2. 解码侧 `BASALT_BF16_MMA=1` 与 `BASALT_QSA_DEC_TC=1` 已解锁 BF16 常驻投影与 QSA Decode/Verify 的 FP32-acc MMA 路径；默认置 `0` 仅用于保持与历史 CUDA-core FP32 归约顺序的逐位对齐，不代表精度有损。
   3. **禁止新增单 SKU 硬编码缓存魔数**：QSA 预填充打分窗口已改为由按设备序号原子缓存的 `cudaDevAttrL2CacheSize` 按 `2/3 L2`（限制在 `[8 MiB, 48 MiB]`，36 MiB L2 上恰为 `24 MiB`）动态推导（`qsa_select_plan.hpp` / `prefill/qsa.cpp`）。
 
 ## 2. `Qwen4-35B-A3B` 多量化变体的“五层快路径白名单”对称性契约

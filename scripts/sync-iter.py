@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Single-source-of-truth synchronizer and offline Stage-0 freshness gate for the Basalt-Ada dual-repo workspace.
 
-Git-native dual-repo governance (outer `patch/` directory has been retired and must not exist):
-  1. `--sync`: Regenerates `docs/active/commit_catalog.md` directly from `Basalt-Ada` Git history (`620095845f86..HEAD`),
-     regenerates `docs/active/quant_support_matrix.md` from live C++/CUDA kernel macros, and refreshes the
-     `<!-- BEGIN AUTO-STATE --> ... <!-- END AUTO-STATE -->` blocks inside `AGENTS.md` and `README.md`.
+Decoupled dual-repo governance (outer `patch/` directory has been retired and inner commit history stays in Basalt-Ada Git):
+  1. `--sync`: Regenerates `docs/active/quant_support_matrix.md` from live C++/CUDA kernel macros and refreshes the
+     `<!-- BEGIN AUTO-STATE --> ... <!-- END AUTO-STATE -->` structural blocks inside `AGENTS.md` and `README.md`
+     (without mirroring volatile inner HEAD SHAs or commit logs into outer docs).
   2. `--check`: Fast (<1s) read-only verification gate asserting outer `patch/` remains absent (zero outer `.patch`/`.tgz`
      files), target & preset counts, dual-repo branch parity, 3-tier `AGENTS.md` & symlinks,
-     `docs/{INDEX.md,active,guides,reports,archive}` layout, `AUTO-STATE` freshness, and `0` broken relative Markdown links.
+     `docs/{INDEX.md,active,guides,reports,archive}` layout, `AUTO-STATE` & `quant_support_matrix.md` freshness, and
+     `0` broken relative Markdown links.
 """
 from __future__ import annotations
 
@@ -54,161 +55,14 @@ def read_build_targets(root: pathlib.Path = ROOT) -> tuple[list[str], list[str]]
     return shipped, all_targets
 
 
-def _classify_commit(subject: str, files: list[str]) -> str:
-    """Classify an engine commit primarily by Conventional Commit scope and touched file paths."""
-    CAT_SPEC = "DFlash2 / MTP 无损投机解码"
-    CAT_QSA = "QSA 稀疏注意力 / 流式 NVFP4 KV / 1M RoPE"
-    CAT_MOE = "MoE 专家路由 / 融合预填充与解码"
-    CAT_DENSE = "稠密 Tensor Core / 超连接 hc8_gr / 16 列词表头"
-    CAT_SERVE = "持久化服务 / 共享 PLE / 弹性显存与会话快照"
-    CAT_TOOLS = "工具链 / 转换器 / Agent 规范与硬件门禁"
-
-    m_cc = re.match(r"^[a-z0-9_,/-]+(?:\(([^)]+)\))?!?:\s*(.*)$", subject.strip(), flags=re.I)
-    scope_tokens = {
-        tok.strip().lower()
-        for tok in (m_cc.group(1).split(",") if (m_cc and m_cc.group(1)) else [])
-        if tok.strip()
-    }
-    title_body = (m_cc.group(2) if m_cc else subject).lower()
-    lower_files = [f.lower() for f in files]
-
-    if scope_tokens and scope_tokens.issubset({"agents", "contributing", "docs", "tools", "convert", "sm_89", "device", "cmake", "platform", "cli"}):
-        if not any("kernels/" in f and not f.endswith("device.cu") for f in lower_files):
-            return CAT_TOOLS
-    if lower_files and all(
-        f.startswith(("tools/", "docs/", "cmake/")) or f.endswith(("agents.md", "contributing.md")) for f in lower_files
-    ):
-        return CAT_TOOLS
-
-    scores = {CAT_SPEC: 0, CAT_QSA: 0, CAT_MOE: 0, CAT_DENSE: 0, CAT_SERVE: 0, CAT_TOOLS: 0}
-    for f in lower_files:
-        if any(p in f for p in ("dflash2", "/mtp/", "src/spec/", "draft_policy", "gqa_attn")):
-            scores[CAT_SPEC] += 3
-        if any(p in f for p in ("qsa", "kv_stream", "kv_q4", "kv_q8", "kv_hybrid", "rope", "nvfp4_idx")):
-            scores[CAT_QSA] += 3
-        if any(p in f for p in ("dec_moe", "moe_fused", "pk_moe", "shared_expert", "router", "expert_grouped", "mmq")):
-            scores[CAT_MOE] += 3
-        if any(p in f for p in ("dense_tc", "hc8", "hc_fused", "fused_gr", "q6k_", "q80_", "q5k_head", "bf16_gemv", "native_head")):
-            scores[CAT_DENSE] += 3
-        if any(p in f for p in ("/serve/", "/conversation/", "ple_reader", "ngram", "loan", "expert_cache", "expert_tier")):
-            scores[CAT_SERVE] += 3
-        if f.startswith(("tools/", "cmake/", "docs/")) or any(
-            p in f for p in ("agents.md", "contributing.md", "cmakelists.txt", "device.cu", "device.hpp", "device_main.cpp")
-        ):
-            scores[CAT_TOOLS] += 3
-
-    for tok in scope_tokens:
-        if tok in {"dflash2", "mtp", "spec", "sampler"}:
-            scores[CAT_SPEC] += 4
-        elif tok in {"qsa", "kv", "nvfp4", "rope", "longctx"}:
-            scores[CAT_QSA] += 4
-        elif tok in {"moe", "dec_moe", "router", "mmq", "gsq"}:
-            scores[CAT_MOE] += 4
-        elif tok in {"dense_tc", "hc8", "hc_fused", "vhead", "bf16", "head"}:
-            scores[CAT_DENSE] += 4
-        elif tok in {"serve", "ple", "cache", "loan", "trim", "bcs"}:
-            scores[CAT_SERVE] += 4
-        elif tok in {"tools", "agents", "contributing", "docs", "convert", "device", "cmake", "platform", "cli"}:
-            scores[CAT_TOOLS] += 4
-
-    if max(scores.values()) > 0:
-        best_cat = max(scores, key=lambda k: scores[k])
-        if scores[best_cat] >= 3:
-            return best_cat
-
-    if any(k in title_body for k in ("dflash2", "mtp", "draftpolicy", "relaxed-drafting")):
-        return CAT_SPEC
-    if any(k in title_body for k in ("qsa", "nvfp4", "kv stream", "rope")):
-        return CAT_QSA
-    if any(k in title_body for k in ("moe", "router", "shared-expert", "sub-8")):
-        return CAT_MOE
-    if any(k in title_body for k in ("dense_tc", "hc8", "hc_fused", "vhead", "bf16")):
-        return CAT_DENSE
-    if any(k in title_body for k in ("serve", "ple", "conv_cache", "trim", "loan")):
-        return CAT_SERVE
-    return CAT_TOOLS
-
-
-def _read_inner_commits(bdir: pathlib.Path) -> list[tuple[int, str, str, list[str]]]:
-    raw = _git(
-        bdir,
-        "log",
-        "--reverse",
-        "--name-only",
-        "--format=___COMMIT___%H\t%s",
-        f"{UPSTREAM_ANCHOR}..HEAD",
-    ).stdout
-    entries: list[tuple[int, str, str, list[str]]] = []
-    idx = 0
-    for chunk in raw.split("___COMMIT___"):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
-        lines = chunk.splitlines()
-        hdr = lines[0]
-        full_sha, _, subject = hdr.partition("\t")
-        files = [ln.strip() for ln in lines[1:] if ln.strip()]
-        idx += 1
-        entries.append((idx, full_sha[:12], subject.strip(), files))
-    return entries
-
-
-def build_commit_catalog_md(bdir: pathlib.Path) -> str:
-    if not (bdir / ".git").exists():
-        raise RuntimeError(f"Inner repo not found at {bdir}")
-    commits = _read_inner_commits(bdir)
-    rows: list[tuple[int, str, str, str, int]] = []
-    by_cat: dict[str, list[int]] = {}
-
-    for num, sha12, subject, files in commits:
-        cat = _classify_commit(subject, files)
-        by_cat.setdefault(cat, []).append(num)
-        rows.append((num, sha12, cat, subject, len(files)))
-
-    lines = [
-        f"# Basalt-Ada 内层引擎提交栈子系统目录（`#0001..#{len(commits):04d}`）",
-        "",
-        f"> 本文件由 `./scripts/sync-iter.py --sync` 直接从内层 `Basalt-Ada` Git 线性提交历史（上游锚点 `KurrynDev13/Basalt-Ada@{UPSTREAM_ANCHOR[:12]}..HEAD`）生成；外层已彻底移除 `patch/` 目录，严禁手工编辑。",
-        "",
-        "## 1. 按子系统分组速查（Agent 改码前先查冲突域）",
-        "",
-        "| 子系统域 | 提交数量 | 涉及序号 |",
-        "| :--- | :---: | :--- |",
-    ]
-    for cat in sorted(by_cat):
-        nums = ", ".join(f"`{n:04d}`" for n in by_cat[cat])
-        lines.append(f"| **{cat}** | {len(by_cat[cat])} | {nums} |")
-
-    lines.extend([
-        "",
-        f"## 2. 全栈线性提交序列明细（共 {len(commits)} 笔细粒度自包含提交）",
-        "",
-        "| 序号 | 内层 Commit | 子系统域 | 改动文件数 | 主题摘要（Conventional Commits） |",
-        "| :---: | :---: | :--- | :---: | :--- |",
-    ])
-    for num, sha12, cat, subject, n_files in rows:
-        safe_subj = subject.replace("|", "\\|")
-        lines.append(f"| `{num:04d}` | `{sha12}` | {cat} | {n_files} | {safe_subj} |")
-    lines.append("")
-    return "\n".join(lines)
-
-
-def build_auto_state_block(root: pathlib.Path = ROOT, basalt_dir: pathlib.Path | None = None) -> str:
-    bdir = basalt_dir or (root / "Basalt-Ada")
+def build_auto_state_block(root: pathlib.Path = ROOT) -> str:
     cfgs = [p for p in sorted((root / "configs").glob("*.json")) if not p.name.endswith(".totals.json")]
     shipped, all_targets = read_build_targets(root)
-
-    if (bdir / ".git").exists():
-        inner_head = _git(bdir, "rev-parse", "--short=12", "HEAD").stdout.strip()
-        n_commits = int(_git(bdir, "rev-list", "--count", f"{UPSTREAM_ANCHOR}..HEAD").stdout.strip())
-    else:
-        inner_head = "unknown"
-        n_commits = 0
     return "\n".join([
         AUTO_BEGIN,
-        "| 实时同步维度（`sync-iter.py` 单一事实源） | 当前核验状态 |",
+        "| 结构化同步维度（`sync-iter.py` 单一事实源） | 当前核验状态 |",
         "| :--- | :--- |",
-        f"| **内层引擎基线 / 上游根锚点** | `Basalt-Ada@{inner_head}`（相对 `KurrynDev13/Basalt-Ada@{UPSTREAM_ANCHOR[:12]}` 线性栈 **{n_commits} 笔提交**，双仓 `1:1` 同名分支对齐；子系统索引见 [commit_catalog.md](docs/active/commit_catalog.md)） |",
+        f"| **内层引擎上游锚点与历史真值** | 基于 `KurrynDev13/Basalt-Ada@{UPSTREAM_ANCHOR[:12]}` 线性演进，双仓 `1:1` 同名分支对齐（提交历史直接查 `git -C Basalt-Ada log`，外层不镜像内层 commit 清单） |",
         "| **提交粒度与仓库边界** | **外层已彻底移除 `patch/`**（不再放置任何 `.patch`）；内外双仓均执行**按功能/修复细粒度拆分且单 Commit 自身完整不 broken** |",
         f"| **隔离构建目标 (`build_targets_qwen4.txt`)** | **{len(all_targets)} 个目标**（{len(shipped)} 个核心可执行程序 + {len(all_targets) - len(shipped)} 个 C++20/AVX-512 与 `sm_89` CUDA Parity 测试） |",
         f"| **生产无损配置矩阵 (`configs/`)** | **{len(cfgs)} 套正交 v2 JSON**（`iq4 / gsq / q5` × `256k / 512k / 1m / dual`，锁死 `rd=0.0`, `vision=\"off\"`, `ple-io=\"direct\"`） |",
@@ -269,8 +123,6 @@ def run_sync(root: pathlib.Path = ROOT, basalt_dir: pathlib.Path | None = None) 
     active_dir = root / "docs" / "active"
     active_dir.mkdir(parents=True, exist_ok=True)
 
-    (active_dir / "commit_catalog.md").write_text(build_commit_catalog_md(bdir), encoding="utf-8")
-
     auditor = bdir / "tools" / "audit_pack_fastpaths.py"
     if auditor.is_file():
         mat = subprocess.run(
@@ -281,13 +133,13 @@ def run_sync(root: pathlib.Path = ROOT, basalt_dir: pathlib.Path | None = None) 
         ).stdout
         (active_dir / "quant_support_matrix.md").write_text(mat, encoding="utf-8")
 
-    block = build_auto_state_block(root, bdir)
+    block = build_auto_state_block(root)
     for doc_name in ("AGENTS.md", "README.md"):
         p = root / doc_name
         if p.is_file() and not p.is_symlink():
             updated = _replace_auto_block(p.read_text(encoding="utf-8"), block, doc_name)
             p.write_text(updated, encoding="utf-8")
-    print("OK: Synchronized docs/active/{commit_catalog,quant_support_matrix}.md and AUTO-STATE blocks in AGENTS.md & README.md.")
+    print("OK: Synchronized docs/active/quant_support_matrix.md and AUTO-STATE blocks in AGENTS.md & README.md.")
 
 
 def run_check(root: pathlib.Path = ROOT, basalt_dir: pathlib.Path | None = None) -> int:
@@ -309,9 +161,7 @@ def run_check(root: pathlib.Path = ROOT, basalt_dir: pathlib.Path | None = None)
     if stray_patches:
         problems.append(f"Forbidden patch/tarball artifacts in outer repository: {[p.name for p in stray_patches]}")
 
-    exp_n = 0
     if (bdir / ".git").exists():
-        exp_n = int(_git(bdir, "rev-list", "--count", f"{UPSTREAM_ANCHOR}..HEAD").stdout.strip())
         outer_sym, outer_ref = _branch_info(root)
         inner_sym, inner_ref = _branch_info(bdir)
         if outer_sym and inner_sym:
@@ -359,8 +209,8 @@ def run_check(root: pathlib.Path = ROOT, basalt_dir: pathlib.Path | None = None)
     if loose_docs:
         problems.append(f"Loose top-level files in docs/ (expected only INDEX.md + active/guides/reports/archive): {loose_docs[:5]}")
 
-    # 5. Freshness of AUTO-STATE blocks & generated active catalogs
-    expected_block = build_auto_state_block(root, bdir)
+    # 5. Freshness of structural AUTO-STATE blocks & live kernel quant matrix
+    expected_block = build_auto_state_block(root)
     for doc_name in ("AGENTS.md", "README.md"):
         p = root / doc_name
         if p.is_file():
@@ -371,11 +221,6 @@ def run_check(root: pathlib.Path = ROOT, basalt_dir: pathlib.Path | None = None)
                     problems.append(f"{doc_name} AUTO-STATE block is out of sync (run ./scripts/sync-iter.py --sync)")
             except RuntimeError as exc:
                 problems.append(str(exc))
-
-    cat_path = root / "docs" / "active" / "commit_catalog.md"
-    if (bdir / ".git").exists():
-        if not cat_path.is_file() or cat_path.read_text(encoding="utf-8") != build_commit_catalog_md(bdir):
-            problems.append("docs/active/commit_catalog.md is missing or out of sync (run ./scripts/sync-iter.py --sync)")
 
     auditor = bdir / "tools" / "audit_pack_fastpaths.py"
     mat_path = root / "docs" / "active" / "quant_support_matrix.md"
@@ -400,17 +245,17 @@ def run_check(root: pathlib.Path = ROOT, basalt_dir: pathlib.Path | None = None)
         return 1
 
     print(
-        f"OK: Workspace sync check passed ({exp_n} inner commits, 0 outer patches, "
+        f"OK: Workspace sync check passed (0 outer patches, "
         f"{len(all_targets)} build targets, {len(cfgs)} configs, 3-tier AGENTS.md & docs/{{active,guides,reports,archive}} verified, 0 broken links)."
     )
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Synchronize and verify Basalt-Ada dual-repo metadata & docs (git-native, zero outer patches).")
+    ap = argparse.ArgumentParser(description="Synchronize and verify Basalt-Ada dual-repo metadata & docs (decoupled, zero outer patches).")
     ap.add_argument("--root", type=pathlib.Path, default=ROOT, help="Outer workspace root")
     ap.add_argument("--basalt-dir", type=pathlib.Path, default=None, help="Inner Basalt-Ada repo path")
-    ap.add_argument("--sync", action="store_true", help="Regenerate active catalogs and AUTO-STATE blocks from Basalt-Ada Git history")
+    ap.add_argument("--sync", action="store_true", help="Regenerate quant_support_matrix.md and structural AUTO-STATE blocks")
     ap.add_argument("--check", action="store_true", help="Run read-only freshness, zero-patch, and link integrity checks")
     args = ap.parse_args(argv)
 
