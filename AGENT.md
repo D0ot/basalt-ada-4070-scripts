@@ -58,8 +58,8 @@
 | `build-basalt.sh` | **版本化构建与切换脚本**（默认 `--testing` 编译含 `platform_env_test`、`dense_tc_parity`、`q6k_vhead_parity`、`hc8_parity`、`gr_parity`、`route_window_parity`、`qsa_seg_parity`、`dec_moe_parity` 在内的全部 **87 个目标**，支持 `--basalt-version <VER>`、`--use v20` 与 `--list`） |
 | `run-qwen4.sh` | **统一服务启动脚本**（面向 Coding / GSQ 超长上下文 / Q5 调研 / Hermes 双并发路由 **12 套正交 v2 JSON 配置**及 `*-nvfp4`、`*-dual-nvfp4`、`*-1m-256k`、`*-1m-fp8` 零文件 CLI 叠加态，自动优先选用当前分支构建目录） |
 | `configs/qwen4-{iq4,gsq,q5}-{256k,512k,1m,dual}.json` | **12 套精简正交 v2 生产配置**（全部锁定 `"vision": "off"`、`rd=0.0` 严格无损、共享 `Q8_0` Direct PLE + `4M` 行缓存） |
-| `docs/reports/*_<scripts12>_<basalt12>.md` | **双仓 12 位提交哈希绑定的测试与性能报告归档目录**（最新全量 `69/69` 账本：`docs/reports/basalt_ada_test_results_iteration20_f99cab019227_483a7d59daed.md`） |
-| `docs/basalt_ada_{deployment_plan,implementation_report}_iteration20.md` | **Iteration 20 方案规划与微架构/测试体系闭环报告（`patch/0037..0058`）** |
+| `docs/reports/*_<scripts12>_<basalt12>.md` | **双仓 12 位提交哈希绑定的测试与性能报告归档目录**（账本唯一事实源即本目录；最新账本以目录内最新归档为准，文档不硬编码易过期的文件名与门禁计数） |
+| `docs/basalt_ada_{deployment_plan,implementation_report}_iteration20.md` | **Iteration 20 方案规划与微架构/测试体系闭环报告（覆盖 `iter/v20` 引擎演进；历史 `patch/` 编号已退役）** |
 | `docs/archive/` | **`v15` 之前（`v1`–`v14`）全部历史部署规划、实施报告与专题评测冷归档** |
 | `tests/test-iter20.sh` | **Iteration 20 四阶段确定性门禁套件**（Stage 0 12 套配置校验、静态架构与 126 模块 Python / 12 二进制主机单测、Stage 1 全量微算子与 `363` 核 `0 B` 栈帧审计、Stage 2A `10/10` 双槽贪心逐位等价 + Stage 2B 单流 `512K` `+0 B` 隔离、Stage 3 实盘双并发 + `ov_active` + `SLEEP/WAKE`） |
 | `tests/test-capability-guard.py`、`docs/basalt_ada_capability_and_historical_guard.md` | **跨代能力防退化与最初上游 `620095845f86` 全词表 KLD/PPL 回溯验收套件与手册** |

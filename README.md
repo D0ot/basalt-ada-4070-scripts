@@ -13,10 +13,10 @@
 
 相关文档索引：
 - 开发构建、双仓版本对齐规范与维护红线：[AGENT.md](./AGENT.md)
-- 从零读懂 Qwen4-35B-A3B 架构、Basalt-Ada 与 `0001..0070` CUDA 补丁栈学习手册：[docs/qwen4_basalt_from_zero_guide.md](./docs/qwen4_basalt_from_zero_guide.md)
+- 从零读懂 Qwen4-35B-A3B 架构、Basalt-Ada 与 CUDA 推理引擎演进的学习手册（按历史 `0001..0058` 补丁栈讲解；外层 `patch/` 已退役）：[docs/qwen4_basalt_from_zero_guide.md](./docs/qwen4_basalt_from_zero_guide.md)
 - 能力防退化与最初上游根基线（`620095845f86`）跨代 KLD/PPL 回溯验收指南：[docs/basalt_ada_capability_and_historical_guard.md](./docs/basalt_ada_capability_and_historical_guard.md)
 - 无根 Podman 双容器隔离开发与访客 GPU 共享指南：[container/README.md](./container/README.md)
-- **Iteration 20 (`iter/v20`) `sm_89` 原生单拍 16 行验证核与微架构深调**：[方案规划](./docs/basalt_ada_deployment_plan_iteration20.md) · [实施与缺陷闭环报告](./docs/basalt_ada_implementation_report_iteration20.md) · [最新 `69/69` 实测账本 (`f99cab019227_483a7d59daed`)](./docs/reports/basalt_ada_test_results_iteration20_f99cab019227_483a7d59daed.md) · [初版官测账本](./docs/basalt_ada_test_results_iteration20.md)
+- **Iteration 20 (`iter/v20`) `sm_89` 原生单拍 16 行验证核与微架构深调**：[方案规划](./docs/basalt_ada_deployment_plan_iteration20.md) · [实施与缺陷闭环报告](./docs/basalt_ada_implementation_report_iteration20.md) · [实测账本归档目录（最新账本以目录内最新 `*_iteration20_*.md` 为准）](./docs/reports/) · [初版官测账本](./docs/basalt_ada_test_results_iteration20.md)
 - 近期核心迭代归档：
   - **Iter 19**（双槽 16 行无损 `DFlash2` 并发解码）：[方案](./docs/basalt_ada_deployment_plan_iteration19.md) · [报告](./docs/basalt_ada_implementation_report_iteration19.md) · [结果](./docs/basalt_ada_test_results_iteration19.md)
   - **Iter 18**（单趟 BF16 MMA 稀疏打分 + 2048×512 v2 融合 MoE 预填充）：[方案](./docs/basalt_ada_deployment_plan_iteration18.md) · [结果](./docs/basalt_ada_test_results_iteration18.md)
