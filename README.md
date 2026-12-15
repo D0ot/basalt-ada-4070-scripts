@@ -1,6 +1,6 @@
 # Basalt-Ada Local Workspace (`Qwen4-35B-A3B` · `iter/v20`)
 
-本目录为本地工作站（**NVIDIA GeForce RTX 4070 12 GB [`sm_89`, 46 SMs, `11,901 MHz` GDDR6X] + AMD Ryzen 9 9950X + 64 GB DDR5-6000**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（CUDA 13.2 / GCC 15.3，基于 `KurrynDev13/Basalt-Ada@620095845f86` + **Iteration 20 收敛的 70 枚正交纯文本主题补丁栈** `patch/0001..0070`）统一启动脚本、确定性验收套件与 **12 套正交场景化预设配置**（`256K / 512K / 1M / dual`）。全线默认锁定 `"vision": "off"`、**100% 严格无损 `relaxed-drafting = 0.0`**，以及统一外部共享 `Q8_0` Engram 表（`"ple-io": "direct"` + `"ple-row-cache": 4194304` 约 `544 MiB` 行缓存，单包省 `~14–20 GiB` 主机内存且零解码退化）：
+本目录为本地工作站（**NVIDIA GeForce RTX 4070 12 GB [`sm_89`, 46 SMs, `11,901 MHz` GDDR6X] + AMD Ryzen 9 9950X + 64 GB DDR5-6000**）部署的 [D0ot/Basalt-Ada](https://github.com/D0ot/Basalt-Ada)（CUDA 13.2 / GCC 15.3，基于 `KurrynDev13/Basalt-Ada@620095845f86` 演进至 **Iteration 20 (`iter/v20`)**）统一启动脚本、确定性验收套件与 **12 套正交场景化预设配置**（`256K / 512K / 1M / dual`）。全线默认锁定 `"vision": "off"`、**100% 严格无损 `relaxed-drafting = 0.0`**，以及统一外部共享 `Q8_0` Engram 表（`"ple-io": "direct"` + `"ple-row-cache": 4194304` 约 `544 MiB` 行缓存，单包省 `~14–20 GiB` 主机内存且零解码退化）：
 
 - **`GSQ-RCO-IQ3_XXS + 共享 Q8_0 Engram`**（API 别名 `qwen4-35b-a3b-gsq-rco-iq3_xxs`）：高驻留超长上下文、开放思考与双并发主力包（3.25-bpw RCO 异构专家）。
   - 单流 `512K`（`nvfp4 + fp32` 索引）：常驻 **`7,549` 个显存热专家槽**，`pp16384 = 7,161 tok/s`，严格无损 `tg struct = 529.2` / `conv = 277.4` / `prose = 225.8 tok/s`。
@@ -90,7 +90,7 @@ curl -s http://127.0.0.1:8080/v1/status
 ./build-basalt.sh --testing
 
 # 2. 运行 Iteration 20 四阶段确定性门禁（全量微算子/0B 栈审计 + 10 组双槽贪心逐位 + 单流 512K + 实盘 HTTP 双并发）
-./tests/test-iter20.sh --stage0-only   # 仅跑离线配置、64 补丁审计、静态架构门禁与 Python/C++20 主机单测（不占 GPU）
+./tests/test-iter20.sh --stage0-only   # 仅跑离线配置校验、静态架构门禁与 Python/C++20 主机单测（不占 GPU）
 ./tests/test-iter20.sh                 # 完整四阶段硬件验收（自动合成 docs/reports/basalt_ada_test_results_iteration20_<scripts12>_<engine12>.md）
 
 # 3. 跨代能力防退化与全词表 KLD/PPL 验收 / 有损 relaxed-drafting 独立精度评测
