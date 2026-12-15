@@ -138,7 +138,11 @@ if [[ ${#TARGETS[@]} -gt 0 ]]; then
   BUILD_CMD+=(--target "${TARGETS[@]}")
 fi
 
-echo "[basalt-build] Building (${#TARGETS[@]} targets: ${TARGETS[*]:-all default targets}, -j $JOBS) ..."
+if [[ ${#TARGETS[@]} -gt 0 ]]; then
+  echo "[basalt-build] Building (${#TARGETS[@]} targets: ${TARGETS[*]}, -j $JOBS) ..."
+else
+  echo "[basalt-build] Building (all default targets, -j $JOBS) ..."
+fi
 "${BUILD_CMD[@]}"
 
 if [[ "$SELFTEST" -eq 1 ]]; then
