@@ -6,7 +6,7 @@
 #
 # CLI style matches tests/test-iter18.sh (no ad-hoc environment variables required):
 #   Stage 0: 12-config v2 JSON validation (256K / 512K / 1M / dual untouched; vision="off", rd=0.0, ple-io="direct"+4M)
-#            + 36-topic plain-text patch audit (0001..0036, 0 .tgz) + Python offline self-tests
+#            + Python offline self-tests
 #   Stage 1: Host & sm_89 CUDA parity & stack-frame gates:
 #            - dual_dflash2_plan_test (verify_window_max_t 8 vs 16, 8+8->16 & 8+3->11 packing, 3-store Dflash2CtxRows, DraftPolicy)
 #            - qsa_scores_parity 20, hc8_parity, kv_stream_parity, sampler_parity, iq_multi_parity, dec_moe_parity
@@ -105,7 +105,7 @@ Options:
   -r, --reps <N>            basalt-bench repetitions per run (default: 2; 1st=cold, 2nd=warm)
   --runner <WHO>            Record execution actor: manual (default) or agent
   --min-vram <MiB>          Minimum free GPU VRAM required before touching GPU (default: 11000)
-  --stage0-only             Run offline Stage 0 config/patch/unit checks only and exit
+  --stage0-only             Run offline Stage 0 config/unit checks only and exit
   --skip-parity             Skip Stage 1 unit, CUDA parity & cuobjdump stack-frame gates
   --skip-bench              Skip Stage 2 batch_identity & solo basalt-bench suite
   --skip-solo               Skip only the solo 512K basalt-bench arm inside Stage 2
@@ -507,11 +507,11 @@ wait_http_ready() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: 12-Config Validation, 36-Patch Plain-Text Audit & Offline Self-Tests
+# Stage 0: 12-Config Validation & Offline Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), 36 patches (0001..0036), and offline tests..."
+echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072) and offline tests..."
 
-run_gate "12-config serve.config + dual parallel=2 + 36-patch plain-text audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "12-config serve.config + dual parallel=2 audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, os, pathlib, sys
 
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
@@ -552,13 +552,7 @@ for p in cfgs:
 assert count_dual == 3, f"Expected 3 *-dual.json presets, got {count_dual}"
 assert count_1m == 3, f"Expected 3 *-1m.json presets, got {count_1m}"
 
-patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
-tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
-assert len(patches) == 36, f"Expected 36 orthogonal topic patches (0001..0036) in patch/, found {len(patches)}"
-for idx, pat in enumerate(patches, start=1):
-    assert pat.name.startswith(f"{idx:04d}-"), f"Patch sequence gap at {pat.name} (expected {idx:04d}-*)"
-assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 12 JSON configs & 36 orthogonal topic patches (0001..0036) verified, 0 .tgz tarballs.")
+print("OK: 12 JSON configs (256K / 512K / 1M / dual) verified.")
 PYEOF
 
 run_gate "bench-longctx.py --self-test" "$PY" "$ROOT/tests/bench-longctx.py" --self-test

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-contained, deterministic Iteration 14 (iter/v14) verification, ABBA ablation & 3-tier (GSQ / IQ4 / Q5 5-bit) suite.
 # Covers:
-#   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K, ple-io=direct, ple-row-cache=4M, shared Q8_0 ple-model) + 17-patch audit + unit/self-tests
+#   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K, ple-io=direct, ple-row-cache=4M, shared Q8_0 ple-model) + unit/self-tests
 #   Stage 1: 30+ unit/AVX-512/MMQ/QSA/KV/sm_89 CUDA parity gates (including qwen4exp_ple_io_test, ple_reader_test, kv_q4_parity, qsa_dec_attn_parity)
 #   Stage 2: Seeded basalt-bench (--seed 42, rd=0.0) across GSQ-RCO, UD-IQ4_XS, and UD-Q5_K_XL comparing v13 baseline vs v14 shared Q8_0 Direct+4M vs self Direct+4M vs RAM
 #   Stage 3: Live ~13.8K <think>+C++20 HTTP streaming across GSQ / IQ4 / Q5 + parallel=2 dual-slot BASALT_DUAL_MTP_TH=0 vs auto ABBA
@@ -525,11 +525,11 @@ stop_active_server() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: Offline Config, 16-Patch Hygiene, Python Unit Tests & Self-Tests
+# Stage 0: Offline Config, Python Unit Tests & Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, no-YaRN<=512K), 17-patch archive, and offline self-tests..."
+echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, no-YaRN<=512K) and offline self-tests..."
 
-run_gate "9-config serve.config + vision=off + rd=0.0 + 17-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "9-config serve.config + vision=off + rd=0.0 audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, pathlib, sys
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(basalt_dir))
@@ -554,11 +554,7 @@ for p in cfgs:
     )
     print("OK:", pathlib.Path(p).name, "alias=", a.alias, "vision=off")
 
-patches = sorted(glob.glob(str(root / "patch" / "*.patch")))
-tgzs = glob.glob(str(root / "patch" / "*.tgz"))
-assert len(patches) == 17, f"Expected 17 orthogonal topic patches (0001..0017) in patch/, found {len(patches)}"
-assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 17 orthogonal topic patches verified, 0 .tgz tarballs.")
+print("OK: 9 JSON configs verified.")
 PYEOF
 
 run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end

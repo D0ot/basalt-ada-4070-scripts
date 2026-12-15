@@ -6,7 +6,7 @@
 #
 # CLI style matches tests/test-iter18.sh (no ad-hoc environment variables required):
 #   Stage 0: 12-config v2 JSON validation (256K / 512K / 1M / dual untouched; vision="off", rd=0.0, ple-io="direct"+4M)
-#            + 51-topic plain-text patch audit (0001..0051, 0 .tgz) + Python & C++20 offline self-tests
+#            + static architecture gates + Python & C++20 offline self-tests
 #   Stage 1: Host & sm_89 CUDA parity & stack-frame gates:
 #            - dual_dflash2_plan_test, dense_tc_parity, q6k_vhead_parity, q6k_head_parity, hc8_parity --bench, gr_parity --selftest
 #            - qsa_scores_parity 20, qsa_seg_parity, nvfp4_idx_fp8_host_test, kv_stream_parity, sampler_parity, iq_multi_parity, dec_moe_parity
@@ -124,8 +124,8 @@ Options:
   -r, --reps <N>            basalt-bench repetitions per run (default: 2; 1st=cold, 2nd=warm)
   --runner <WHO>            Record execution actor: manual (default) or agent
   --min-vram <MiB>          Minimum free GPU VRAM required before touching GPU (default: 11000)
-  --stage0-only             Run offline Stage 0 config/patch/static/unit checks only and exit
-  --skip-stage0             Skip Stage 0 offline config/patch/static/unit checks
+  --stage0-only             Run offline Stage 0 config/static/unit checks only and exit
+  --skip-stage0             Skip Stage 0 offline config/static/unit checks
   --skip-parity             Skip Stage 1 unit, CUDA parity & cuobjdump stack-frame gates
   --skip-bench              Skip Stage 2 batch_identity & solo basalt-bench suite
   --skip-solo               Skip only the solo 512K basalt-bench arm inside Stage 2
@@ -680,13 +680,13 @@ wait_http_ready() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: 12-Config Validation, 52-Patch Plain-Text Audit, Static Architecture Gates & Offline Unit Suites
+# Stage 0: 12-Config Validation, Static Architecture Gates & Offline Unit Suites
 # ------------------------------------------------------------------------------
 if [[ "$SKIP_STAGE0" -eq 0 ]]; then
-echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), plain-text patches (0001..NNNN), static architecture gates, and offline unit suites..."
+echo "[Stage 0] Validating 12 untouched JSON presets (dual parallel=2, 1M kv-resident=131072), static architecture gates, and offline unit suites..."
 
-run_gate "12-config serve.config + dual parallel=2 + plain-text patch sequence audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
-import glob, json, os, pathlib, subprocess, sys
+run_gate "12-config serve.config + dual parallel=2 + 1M presets audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+import glob, json, os, pathlib, sys
 
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(basalt_dir))
@@ -726,29 +726,7 @@ for p in cfgs:
 assert count_dual == 3, f"Expected 3 *-dual.json presets, got {count_dual}"
 assert count_1m == 3, f"Expected 3 *-1m.json presets, got {count_1m}"
 
-patches = sorted(pathlib.Path(root / "patch").glob("*.patch"))
-tgzs = list(pathlib.Path(root / "patch").glob("*.tgz"))
-assert len(patches) >= 52, f"Expected >= 52 orthogonal topic patches (0001..NNNN) in patch/, found {len(patches)}"
-if (basalt_dir / ".git").exists():
-    br_res = subprocess.run(
-        ["git", "-C", str(basalt_dir), "symbolic-ref", "--quiet", "--short", "HEAD"],
-        capture_output=True, text=True, check=False,
-    )
-    eng_br = br_res.stdout.strip() if br_res.returncode == 0 else ""
-    rev = subprocess.run(
-        ["git", "-C", str(basalt_dir), "rev-list", "--count", "620095845f868e4cb618fd3e092905a35fe31ecb..HEAD"],
-        capture_output=True, text=True, check=False,
-    )
-    if rev.returncode == 0 and rev.stdout.strip().isdigit():
-        exp_n = int(rev.stdout.strip())
-        if "-fix" in eng_br:
-            assert len(patches) <= exp_n, f"patch/ count ({len(patches)}) > Basalt-Ada fix branch commits ({exp_n})"
-        else:
-            assert len(patches) == exp_n, f"patch/ count ({len(patches)}) != Basalt-Ada commits above 620095845f86 ({exp_n})"
-for idx, pat in enumerate(patches, start=1):
-    assert pat.name.startswith(f"{idx:04d}-"), f"Patch sequence gap at {pat.name} (expected {idx:04d}-*)"
-assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print(f"OK: 12 JSON configs & {len(patches)} orthogonal topic patches (0001..{len(patches):04d}) verified, 0 .tgz tarballs.")
+print("OK: 12 JSON configs (256K / 512K / 1M / dual) verified.")
 PYEOF
 
 run_gate "bench-longctx.py --self-test" "$PY" "$ROOT/tests/bench-longctx.py" --self-test

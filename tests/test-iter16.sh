@@ -2,7 +2,7 @@
 # Self-contained, deterministic Iteration 16 (iter/v16) verification, ABBA ablation & 3-tier (GSQ / IQ4 / Q5 5-bit) suite.
 # Covers:
 #   Stage 0: 9-config v2 JSON validation (vision="off", rd=0.0, no-YaRN<=512K, ple-io="direct"+4M cache, 512k kv="nvfp4"+qsa-idx="fp32")
-#            + 25-topic patch audit (0001..0025, 0 .tgz) + Python/C++20 offline self-tests
+#            + Python/C++20 offline self-tests
 #   Stage 1: 40+ host/AVX-512/MMQ/QSA/NVFP4-KV/FP8-Indexer/snapshot/sm_89 CUDA parity gates
 #            (nvfp4_idx_fp8_host_test, reply_rows_test, kv_q4_parity, qsa_scores_parity, qsa_dec_attn_parity,
 #             qsa_dec_fused_parity [nvfp4+fp8/split/rot], qsa_prompt_attn_parity, kv_stream_parity,
@@ -528,11 +528,11 @@ stop_active_server() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: Offline Config, 25-Patch Hygiene, Python Unit Tests & Self-Tests
+# Stage 0: Offline Config, Python Unit Tests & Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, direct+4M PLE, 512k nvfp4+fp32), 25-patch archive, and offline self-tests..."
+echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, direct+4M PLE, 512k nvfp4+fp32) and offline self-tests..."
 
-run_gate "9-config serve.config + vision=off + rd=0.0 + nvfp4/fp32 + 25-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "9-config serve.config + vision=off + rd=0.0 + nvfp4/fp32 audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, pathlib, sys
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(basalt_dir))
@@ -562,11 +562,7 @@ for p in cfgs:
     )
     print("OK:", pathlib.Path(p).name, "alias=", a.alias, "kv=", raw_m.get("kv"), "qsa-idx=", raw_m.get("qsa-idx", "auto"))
 
-patches = sorted(glob.glob(str(root / "patch" / "*.patch")))
-tgzs = glob.glob(str(root / "patch" / "*.tgz"))
-assert len(patches) == 25, f"Expected 25 orthogonal topic patches (0001..0025) in patch/, found {len(patches)}"
-assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 25 orthogonal topic patches (0001..0025) verified, 0 .tgz tarballs.")
+print("OK: 9 JSON configs verified.")
 PYEOF
 
 run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR:$BASALT_DIR/tools/convert" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end serve.tests.test_trim

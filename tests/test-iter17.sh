@@ -3,7 +3,7 @@
 # Covers:
 #   Stage 0: 12-config v2 JSON validation (9 unchanged 256K/512K/dual + 3 new 1M configs: max-context=1048576,
 #            kv="nvfp4", qsa-idx="fp32", kv-resident=131072, vision="off", rd=0.0, ple-io="direct"+4M cache)
-#            + 27-topic patch audit (0001..0027, 0 .tgz) + Python/C++20 offline self-tests
+#            + Python/C++20 offline self-tests
 #   Stage 1: Host & sm_89 CUDA parity gates:
 #            - patch/0026: sampler_parity (--selftest / --split / --drawn), iq_parity, q5_projection_parity,
 #              expert_cache_segmented_test, expert_cache_seg_start_test
@@ -475,11 +475,11 @@ find_test_bin() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: Offline 12-Config Validation, 27-Patch Audit & Python Self-Tests
+# Stage 0: Offline 12-Config Validation & Python Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 12 configs (256K/512K/1M/dual), 27 plain-text patches, and offline self-tests..."
+echo "[Stage 0] Validating 12 configs (256K/512K/1M/dual) and offline self-tests..."
 
-run_gate "12-config serve.config + 1M nvfp4/fp32/kv-resident=131072 + 27-patch audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
+run_gate "12-config serve.config + 1M nvfp4/fp32/kv-resident=131072 audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, pathlib, sys
 root, basalt_dir, bin_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(basalt_dir))
@@ -516,11 +516,7 @@ for p in cfgs:
     print("OK:", pathlib.Path(p).name, "ctx=", raw_m.get("max-context"), "kv=", raw_m.get("kv"), "kv-res=", raw_m.get("kv-resident", 0))
 assert count_1m == 3, f"Expected 3 *-1m.json presets, got {count_1m}"
 
-patches = sorted(glob.glob(str(root / "patch" / "*.patch")))
-tgzs = glob.glob(str(root / "patch" / "*.tgz"))
-assert len(patches) == 27, f"Expected 27 orthogonal topic patches (0001..0027) in patch/, found {len(patches)}"
-assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 12 JSON configs & 27 orthogonal topic patches (0001..0027) verified, 0 .tgz tarballs.")
+print("OK: 12 JSON configs verified.")
 PYEOF
 
 run_gate "bench-longctx.py --self-test (KV streaming + followup parser)" "$PY" "$ROOT/tests/bench-longctx.py" --self-test

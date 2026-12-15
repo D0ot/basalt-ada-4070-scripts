@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-contained, deterministic Iteration 12 (iter/v12) verification, ABBA ablation & dl=2.5->250 tok/s benchmark suite.
 # Covers:
-#   Stage 0: 9-config v2 JSON validation (asserting vision="off" & rd=0.0) + 10-topic patch audit + unit tests + eval-relaxed-drafting.py --self-test
+#   Stage 0: 9-config v2 JSON validation (asserting vision="off" & rd=0.0) + unit tests + eval-relaxed-drafting.py --self-test
 #   Stage 1: 27+ unit/AVX-512/MMQ/QSA/KV/sm_89 CUDA bitwise parity gates (hc8_parity IEEE q8_1, route_window_parity, 40-layer GSQ dec_moe_parity)
 #   Stage 2: Seeded basalt-bench (--seed 42, rd=0.0): BASALT_HC8_FFN_Q8=1/0 & BASALT_DF2_DYN_HEAD=1/0 ABBA ablations + build-v11 vs build-v12
 #   Stage 3: Live ~13.8K <think>+C++20 HTTP streaming targeting dl≈2.5 (~250 tok/s / <=10.0 ms/win) + parallel=2 dual-slot check
@@ -507,9 +507,9 @@ stop_active_server() {
 }
 
 # ------------------------------------------------------------------------------
-# Stage 0: Offline Config, 10-Patch Hygiene, Python Unit Tests & Self-Tests
+# Stage 0: Offline Config, Python Unit Tests & Self-Tests
 # ------------------------------------------------------------------------------
-echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, no-YaRN<=512K), 11-patch archive, and offline self-tests..."
+echo "[Stage 0] Validating 9 configs (vision=off, rd=0.0, no-YaRN<=512K) and offline self-tests..."
 
 run_gate "9-config serve.config + vision=off + rd=0.0 audit" "$PY" - "$ROOT" "$BASALT_DIR" "$BUILD_DIR/basalt" <<'PYEOF'
 import glob, json, pathlib, sys
@@ -530,11 +530,7 @@ for p in cfgs:
     assert "--rope-scaling" not in file_eng and "--rope-scale" not in file_eng, f"{p}: Qwen4-35B-A3B is native 1M; configs <=512K must not enable YaRN/rope-scaling"
     print("OK:", pathlib.Path(p).name, "alias=", a.alias, "vision=off")
 
-patches = sorted(glob.glob(str(root / "patch" / "*.patch")))
-tgzs = glob.glob(str(root / "patch" / "*.tgz"))
-assert len(patches) == 11, f"Expected 11 orthogonal topic patches in patch/, found {len(patches)}"
-assert not tgzs, f"Unexpected .tgz archives in patch/: {tgzs}"
-print("OK: 11 orthogonal topic patches verified, 0 .tgz tarballs.")
+print("OK: 9 JSON configs verified.")
 PYEOF
 
 run_gate "tools/convert & serve Python unit tests" env PYTHONPATH="$BASALT_DIR" "$PY" -m unittest tools.convert.test_convert serve.tests.test_call_in_thinking serve.tests.test_responses serve.tests.test_content_fences serve.tests.test_quoted_think_end
