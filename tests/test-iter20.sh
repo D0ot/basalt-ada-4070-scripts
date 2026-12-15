@@ -105,12 +105,12 @@ usage() {
 Usage: ./tests/test-iter20.sh [options]
 
 Self-contained Iteration 20 (iter/v20) Native Single-Beat 16-Row sm_89 Verify Kernels verification suite:
-  - patch/0037: Native single-beat 1..16-col sm_89 MMA kernels for dense_tc & dense_tc_pair across all 9 quant types
-  - patch/0038: Native single-beat 1..16-col q6k_vhead, q6k_head_mmvq & q6k_head_mmvq_rows_multi (+0 B solo arena delta)
-  - patch/0039: Native single-beat 1..16-row hc8_gr_read_multi (inline FTZ/IEEE q8_1), fused_gr_read_multi & bf16_mmvf_multi
-  - patch/0040: Fix gr_parity linkage, eliminate sm_89 stack spills (353/353 0 B), and optimize 16-row hc8_gr/bf16_mmvf/dense_tc
-  - patch/0041..0044: Fix folded admit_draft, /v1/trim synchronous dual spill, QSA 1M L2/FP32 select plan, persistent DraftPolicy cost inheritance, wide sampler tail clamp, and sm_89/gcc-15 zero-warning build
-  - patch/0045..0051: Fix ConversationCache value eviction & multi-slot protection, think_open/thinking-loop soft-stop & v2 config paths, DFlash2/MTP slot safety & q4_0/k8v4 alignment guards, 1M 4-part pure-FP32 RoPE + NVFP4 V-bias, dm_down_item KC preload + 16-row router, and opt-in sm_89 TC QSA/BF16 projections
+  - Native single-beat 1..16-col sm_89 MMA kernels for dense_tc & dense_tc_pair across all 9 quant types
+  - Native single-beat 1..16-col q6k_vhead, q6k_head_mmvq & q6k_head_mmvq_rows_multi (+0 B solo arena delta)
+  - Native single-beat 1..16-row hc8_gr_read_multi (inline FTZ/IEEE q8_1), fused_gr_read_multi & bf16_mmvf_multi
+  - Zero-stack sm_89 microarchitecture tuning (363/363 0 B hot-kernel audit) and optimized 16-row hc8_gr/bf16_mmvf/dense_tc
+  - Service & 1M precision hardening: folded admit_draft, /v1/trim synchronous dual spill, QSA 1M L2/FP32 select plan, persistent DraftPolicy, value eviction, 4-part pure-FP32 1M RoPE, NVFP4 V-bias, and opt-in sm_89 TC QSA/BF16 projections
+  - Unified latched basalt::platform::env, gpu_unlock 2xTC basalt-device probe, 5-tier fastpath auditor, and decoupled 3-tier AGENTS.md / sync-iter.py checks
 
 Options:
   --build                   Run `./build-basalt.sh <detected-ver> --testing` if missing or engine commit changed
